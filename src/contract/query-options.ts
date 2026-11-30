@@ -9,8 +9,8 @@ type SupportedOptions = StoreOptions<any> | MutationOptions;
  * the operation has no input.
  *
  * The returned object is a frozen shallow copy with the same option fields and
- * a private Aeolia brand. Prefer this helper when an options object could be
- * mistaken for operation input, especially when the options object is empty.
+ * a private Aeolia brand. Use this helper to pass options as the sole argument;
+ * unbranded objects in that position are operation input.
  * For an inputless query or mutation, a second options argument may override
  * matching fields in the branded object. The helper does not validate
  * operation-specific option values; the graph validates them when called.
@@ -27,18 +27,25 @@ export function queryOptions<T extends SupportedOptions>(
 } {
   if (!isObject(options) || typeof options === "function" || Array.isArray(options))
     throw new TypeError("queryOptions expects an options object.");
+
   return Object.freeze({ ...options, [queryOptionsBrand]: true }) as Readonly<T> & {
     readonly [queryOptionsBrand]: true;
   };
 }
 
-export function hasQueryOptionsBrand(value: unknown): value is {
+export function hasQueryOptionsBrand(
+  value: unknown,
+  afterRead?: () => void,
+): value is {
   readonly [queryOptionsBrand]: true;
 } {
-  return (
-    isObject(value) &&
-    typeof value !== "function" &&
-    Object.hasOwn(value, queryOptionsBrand) &&
-    (value as { readonly [queryOptionsBrand]?: unknown })[queryOptionsBrand] === true
-  );
+  if (!isObject(value) || typeof value === "function") return false;
+  const hasBrand = Object.hasOwn(value, queryOptionsBrand);
+
+  afterRead?.();
+  if (!hasBrand) return false;
+  const brand = (value as { readonly [queryOptionsBrand]?: unknown })[queryOptionsBrand];
+
+  afterRead?.();
+  return brand === true;
 }
