@@ -440,7 +440,7 @@ function bindQueryOperation<Q extends AnyQuery, V>(
           throw new TypeError("Query arguments must be an array.");
 
         admission = beginTransferAdmission(state, definition, binding, input);
-        const call = normalizeQueryCall(input, callOptions, argumentCount > 1, assertCall);
+        const call = normalizeQueryCall(input, callOptions, assertCall);
         const selectedOptions =
           call.options === undefined ? undefined : copyOptions(call.options, assertCall);
 

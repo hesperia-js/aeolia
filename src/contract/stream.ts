@@ -1767,7 +1767,7 @@ export function createPositionedStoreSession<T>(
       graph: state.graph,
       kind: "stream",
       definition,
-      ...(binding === undefined ? {} : { binding: binding.handle }),
+      ...(binding === undefined ? {} : { binding }),
     });
 
     if (detached) addPendingPositionedStore(state, binding, runtime);

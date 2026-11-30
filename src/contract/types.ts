@@ -332,19 +332,6 @@ function matchesOptions(
   });
 }
 
-function hasOptionFields(value: unknown, checks: OptionChecks, afterRead?: () => void): boolean {
-  if (!isObject(value) || typeof value === "function" || Array.isArray(value)) return false;
-
-  for (const [field] of checks) {
-    const found = Object.hasOwn(value, field);
-
-    afterRead?.();
-    if (found) return true;
-  }
-
-  return false;
-}
-
 const valueOptionValidators = {
   abortSignal: isAbortSignal,
   initial: (_value: unknown) => true,
@@ -443,11 +430,6 @@ export function isStoreOptions(
   afterRead?: () => void,
 ): value is StoreOptions<unknown> {
   return matchesOptions(value, storeOptionChecks, afterRead);
-}
-
-/** Recognizes the options-only call form, including malformed option values. */
-export function hasStoreOptionFields(value: unknown, afterRead?: () => void): boolean {
-  return hasOptionFields(value, storeOptionChecks, afterRead);
 }
 
 /** Context supplied to a query, mutation, or stream callback. */
@@ -1419,11 +1401,6 @@ export function isMutationOptions(
   return matchesOptions(value, mutationOptionChecks, afterRead, cleanup);
 }
 
-/** Recognizes the options-only call form, including malformed option values. */
-export function hasMutationOptionFields(value: unknown, afterRead?: () => void): boolean {
-  return hasOptionFields(value, mutationOptionChecks, afterRead);
-}
-
 /** Any executable query, mutation, or stream declaration. */
 export type OperationDefinition =
   | QueryDefinition<any, any, any, any>
@@ -1539,7 +1516,7 @@ export type MemberOf<D> =
         ([I] extends [void | undefined]
           ? (() => QueryStore<T, QueryProgressOf<D>>) &
               ((
-                options: StoreOptions<T> | BrandedOperationOptions<StoreOptions<T>>,
+                options: BrandedOperationOptions<StoreOptions<T>>,
               ) => QueryStore<T, QueryProgressOf<D>>)
           : {}) &
         ([I] extends [void | undefined]
@@ -1552,9 +1529,7 @@ export type MemberOf<D> =
       ? ((input: I, options?: MutationOptions) => Promise<R>) &
           ([I] extends [void | undefined]
             ? (() => Promise<R>) &
-                ((
-                  options: MutationOptions | BrandedOperationOptions<MutationOptions>,
-                ) => Promise<R>)
+                ((options: BrandedOperationOptions<MutationOptions>) => Promise<R>)
             : {}) &
           ([I] extends [void | undefined]
             ? (

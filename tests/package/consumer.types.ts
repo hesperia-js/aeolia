@@ -586,6 +586,9 @@ function typecheckOnly(): void {
   const streamed = graph.api.stream({ id: "1" });
   const inferredQuery = graph.api.inferredInputlessQuery();
 
+  // @ts-expect-error A sole unbranded object is input, not query options.
+  graph.api.inferredInputlessQuery({ initial: 2 });
+  graph.api.inferredInputlessQuery(undefined, { initial: 2 });
   graph.api.inferredInputlessQuery(queryOptions({}));
   graph.api.inferredInputlessQuery(queryOptions({ initial: 2 }));
   graph.api.inferredInputlessQuery(queryOptions({ initial: 2 }), { revalidateAfterMs: 20 });
@@ -597,6 +600,9 @@ function typecheckOnly(): void {
   graph.api.inferredInputlessQuery(queryOptions({ initial: "wrong" }));
   const inferredMutation = graph.api.inferredInputlessMutation();
 
+  // @ts-expect-error A sole unbranded object is input, not mutation options.
+  graph.api.inferredInputlessMutation({ abortSignal: new AbortController().signal });
+  graph.api.inferredInputlessMutation(undefined, { abortSignal: new AbortController().signal });
   graph.api.inferredInputlessMutation(queryOptions({}));
   graph.api.inferredInputlessMutation(queryOptions({}), {
     abortSignal: new AbortController().signal,
@@ -1318,7 +1324,16 @@ function bindingTypesOnly(): void {
   });
 
   ping.member();
+  // @ts-expect-error A sole unbranded object is not bound query options.
+  ping.member({ initial: "waiting" });
+  ping.member(queryOptions({ initial: "waiting" }));
   ping.member(queryOptions({ initial: "waiting" }), { revalidateAfterMs: 1 });
+  // @ts-expect-error Progress calls require branded options in the sole argument.
+  callQueryWithProgress(ping.member, [{ initial: "waiting" }], []);
+  callQueryWithProgress(ping.member, [queryOptions({ initial: "waiting" })], []);
+  callQueryWithProgress(graph.api.inputlessQuery, [queryOptions({ initial: 1 })], []);
+  // @ts-expect-error Raw progress calls also require the brand.
+  callQueryWithProgress(graph.api.inputlessQuery, [{ initial: 1 }], []);
   const unknown = bindOperation(graph, unknownInputQuery, {
     context,
     profile: {},
@@ -1436,6 +1451,9 @@ function mutationBindingTypesOnly(): void {
   const options = queryOptions<BindingMutationOptions<typeof ping>>({ optimistic: [] });
 
   inputless.member();
+  // @ts-expect-error A sole unbranded object is not bound mutation options.
+  inputless.member({ optimistic: [] });
+  inputless.member(options);
   inputless.member(options, { optimistic: [] });
   const required = bindOperation(graph, unknown, {
     context,

@@ -214,7 +214,7 @@ describe("bound mutation options and capability validation", () => {
         dispatchEvent: selected.signal.dispatchEvent.bind(selected.signal),
         throwIfAborted: () => undefined,
       };
-      const fourth = inputless.member({ abortSignal: structural });
+      const fourth = inputless.member(undefined, { abortSignal: structural });
 
       expect(backend.pending("empty")[0]!.aborted).toBe(false);
       backend.resolve(backend.pending("empty")[0]!, "four");

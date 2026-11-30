@@ -24,10 +24,13 @@ must be a boolean, equality and effect callbacks must be functions, and each
 optimistic map entry must pair a non-empty store key with a producer function.
 Store keys must be non-empty strings; Aeolia preserves their exact spelling.
 
-Use `queryOptions({...})` for options passed as the first argument. It brands a
-shallow-frozen copy; the operation validates the final options after applying
-any second-argument overrides. An empty options object and explicitly
-`undefined` optional fields are valid. Additional properties are ignored.
+Raw and bound queries and mutations treat an unbranded first argument as
+operation input, even if it has fields such as `initial` or `optimistic`. For an
+options-only call, pass `queryOptions(options)` or use `(undefined, options)`
+when the operation accepts `undefined` input. `queryOptions` brands a
+shallow-frozen copy. Options in the second argument override branded options
+before validation. Empty options objects and explicitly `undefined` optional
+fields are valid. Additional properties are ignored.
 Cancellation signals and read-only maps are checked by their interfaces, so
 they do not need to share the current runtime's constructors.
 
@@ -728,6 +731,11 @@ rules. Creating a scope without publishing an operation does not exclude it.
 These APIs track native lifecycle facts. They do not authorize an external
 write, commit a transaction, or prove that a server action has finished.
 
+The AE-09 performance advisory applies to bursts of overlapping work at one
+query address. Admission and retirement bookkeeping copy the current address
+roster as it changes. If many superseded requests remain unsettled at once, the
+total copying cost can grow quadratically with the size of the burst.
+
 ## Resetting graph state
 
 `graph.reset()` starts a new state epoch while preserving the graph, API, store
@@ -825,9 +833,10 @@ before the cohort joined are not replayed. If progress
 delivery is already active, the seeds are queued and can arrive after the query
 member returns.
 
-Pass the genuine raw or bound query member and its original argument tuple. The
-helper uses the member's normal argument handling, including branded options and
-second-argument precedence, and returns that call's genuine `QueryStore`.
+Pass the genuine raw or bound query member and its original argument tuple. For
+an options-only call, use `[queryOptions(options)]` or `[undefined, options]`
+when the query accepts `undefined` input. The helper returns that call's genuine
+`QueryStore`.
 
 The optional fourth argument is a synchronous acquisition authority check. Aeolia
 calls it while preparing the cohort and before admitting a new request. If it

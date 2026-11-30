@@ -171,9 +171,11 @@ jobs:
           if ($env:RUNNER_ARCH -ne "X64") { throw "Unsupported Chrome for Testing architecture" }
           if ($env:RUNNER_OS -eq "Linux") {
             $platform = "linux64"
+            $expectedArchiveHash = "9223832977a13db3646201b1341c1f9cf08afa3ceae92540116d7b0c062364fb"
             $relativeExecutable = "chrome-linux64/chrome"
           } elseif ($env:RUNNER_OS -eq "Windows") {
             $platform = "win64"
+            $expectedArchiveHash = "5f6ec40206407112702e163bf694d07f9fdc8ccbd346c70ce61fa62f716493f9"
             $relativeExecutable = "chrome-win64/chrome.exe"
           } else {
             throw "Unsupported Chrome for Testing platform"
@@ -185,6 +187,9 @@ jobs:
           $archive = Join-Path $destination "chrome.zip"
           Invoke-WebRequest -Uri $url -OutFile $archive -MaximumRedirection 0
           $archiveHash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($archiveHash -ne $expectedArchiveHash) {
+            throw "Chrome archive SHA-256 mismatch: expected $expectedArchiveHash, got $archiveHash"
+          }
           if ($env:RUNNER_OS -eq "Linux") {
             & unzip -q $archive -d $destination
             if ($LASTEXITCODE -ne 0) { throw "Chrome archive extraction failed" }

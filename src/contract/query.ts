@@ -102,7 +102,6 @@ export function callQueryWithProgress<T, P>(
   args:
     | readonly []
     | readonly [input: undefined, options?: StoreOptions<T>]
-    | readonly [options: StoreOptions<T>]
     | readonly [
         options: ReturnType<typeof queryOptions<StoreOptions<T>>>,
         overrides?: StoreOptions<T>,

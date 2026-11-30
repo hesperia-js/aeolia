@@ -51,7 +51,9 @@ shows each selected test group as a separate step.
   the full suite.
 
 Installed-package checks exercise the candidate archive in Bun, Node, and Chromium
-on both operating systems. Full behavioral runs enforce the contributor guide's
+on both operating systems. CI checks the Chrome for Testing archive against
+Aeolia's SHA-256 pin for each platform before extraction. Update both pins when
+changing the browser version. Full behavioral runs enforce the contributor guide's
 90% line and function coverage minimum and retain reports as workflow artifacts
 for 14 days. Selected runs do not produce whole-project coverage claims.
 
