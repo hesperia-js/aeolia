@@ -24,8 +24,6 @@ import type {
   ValueOptions,
 } from "./types.ts";
 import {
-  hasMutationOptionFields,
-  hasStoreOptionFields,
   isMutationOptions,
   isStoreOptions,
   isValueOptions,
@@ -737,7 +735,7 @@ function buildApi<C extends Contract>(state: GraphRuntimeState<C>, tree: Operati
 
             admission = beginTransferAdmission(state, definition, undefined, input);
             assertCall();
-            const call = normalizeQueryCall(input, options, argumentCount > 1, assertCall);
+            const call = normalizeQueryCall(input, options, assertCall);
 
             finishAdmission();
             assertCall();
@@ -796,7 +794,6 @@ function buildApi<C extends Contract>(state: GraphRuntimeState<C>, tree: Operati
             const call = normalizeMutationCall(
               input,
               options,
-              args.length > 1,
               () => assertGraphOpen(state),
               (cleanup) => physicalCleanup(state.retirement, cleanup),
             );
@@ -870,7 +867,6 @@ function copyOptionFields(target: object, source: object | undefined, afterRead:
 export function normalizeQueryCall(
   input: unknown,
   options: unknown,
-  hasSecondArgument: boolean,
   afterRead: () => void,
 ): {
   readonly input: unknown;
@@ -892,9 +888,6 @@ export function normalizeQueryCall(
     copyOptionFields(merged, input, afterRead);
     copyOptionFields(merged, options as object | undefined, afterRead);
     callOptions = merged;
-  } else if (!hasSecondArgument && hasStoreOptionFields(input, afterRead)) {
-    callInput = undefined;
-    callOptions = input;
   }
 
   if (callOptions === undefined) return { input: callInput };
@@ -905,7 +898,6 @@ export function normalizeQueryCall(
 export function normalizeMutationArguments(
   input: unknown,
   options: unknown,
-  hasSecondArgument: boolean,
   afterRead: () => void,
 ): { readonly input: unknown; readonly options?: unknown } {
   let callInput = input;
@@ -924,9 +916,6 @@ export function normalizeMutationArguments(
     copyOptionFields(merged, input, afterRead);
     copyOptionFields(merged, options as object | undefined, afterRead);
     callOptions = merged;
-  } else if (!hasSecondArgument && hasMutationOptionFields(input, afterRead)) {
-    callInput = undefined;
-    callOptions = input;
   }
 
   return { input: callInput, options: callOptions };
@@ -935,14 +924,13 @@ export function normalizeMutationArguments(
 function normalizeMutationCall(
   input: unknown,
   options: MutationOptions | undefined,
-  hasSecondArgument: boolean,
   afterRead: () => void,
   cleanup: (action: () => void) => void,
 ): {
   readonly input: unknown;
   readonly options?: MutationOptions;
 } {
-  const call = normalizeMutationArguments(input, options, hasSecondArgument, afterRead);
+  const call = normalizeMutationArguments(input, options, afterRead);
 
   if (call.options === undefined) return { input: call.input };
 

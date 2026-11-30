@@ -433,14 +433,14 @@ export function resetGraph<C extends Contract>(state: GraphRuntimeState<C>): Pro
 
       for (const members of context.streamBindings.values())
         for (const binding of members.values()) binding.addresses.clear();
+    }
 
-      for (const runtime of state.stores.values()) {
-        const address = runtime.readerScope?.address;
+    for (const runtime of state.stores.values()) {
+      const address = runtime.readerScope?.address;
 
-        if (address !== undefined) {
-          address.operations.clear();
-          address.guard = {};
-        }
+      if (address !== undefined) {
+        address.operations.clear();
+        address.guard = {};
       }
     }
 

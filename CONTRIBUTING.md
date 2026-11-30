@@ -65,6 +65,9 @@ in source maps.
 
 The private `tools/build` workspace owns tsdown and its stable TypeScript peer.
 The root TypeScript dependency checks first-party code and emits declarations.
+It pins the TypeScript 7.1 beta for the Milestone 3 integration. The optional
+consumer peer accepts stable TypeScript from 6.0 onward and the exact beta used
+here.
 
 TypeScript emits declarations separately to preserve namespace types. A `.d.ts`
 file may have no matching `.js` when its implementation is bundled into a chunk.

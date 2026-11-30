@@ -220,7 +220,6 @@ export type BoundMutationMember<M extends AnyMutation, R> = ((
 ) => Promise<R>) &
   ([MutationInput<M>] extends [void | undefined]
     ? (() => Promise<R>) &
-        ((options: BindingMutationOptions<M>) => Promise<R>) &
         ((
           options: BrandedBindingMutationOptions<M>,
           overrides?: BindingMutationOptions<M>,
@@ -461,7 +460,7 @@ export function bindMutationOperation<M extends AnyMutation, R>(
           )
             throw cancellation;
         };
-        const call = normalizeMutationArguments(args[0], args[1], args.length > 1, assertAttempt);
+        const call = normalizeMutationArguments(args[0], args[1], assertAttempt);
 
         assertAttempt();
 

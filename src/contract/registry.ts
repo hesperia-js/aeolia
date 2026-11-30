@@ -13,7 +13,7 @@ import { Fault } from "../fault.ts";
 import type { QueryBinding, TypedTarget } from "./query-binding.ts";
 import type { Unsubscribe } from "../fault.ts";
 import { assertGraphOpen, assertStoreOpen, reportContinuationError } from "./faults.ts";
-import { noteTransferChange } from "./query-policy.ts";
+import { noteTransferChange } from "./transfer-epoch.ts";
 import type {
   BindingAddressRuntime,
   BindingContextRuntime,

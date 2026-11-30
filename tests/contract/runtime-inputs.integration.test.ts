@@ -71,12 +71,11 @@ it.each(invalidValueOptions)(
       const invokeQuery = graph.api.query as (...args: unknown[]) => unknown;
       const invokeStream = graph.api.stream as (...args: unknown[]) => unknown;
 
-      expect(() => invokeQuery(options)).toThrow(TypeError);
       expect(() => invokeQuery(queryOptions(options as never))).toThrow(TypeError);
       expect(() => invokeQuery(undefined, options)).toThrow(TypeError);
       expect(() => invokeStream(undefined, options)).toThrow(TypeError);
       expect(calls).toStrictEqual([]);
-      expect(graph.api.query({ initial: 7 }).value.get()).toBe(7);
+      expect(graph.api.query(undefined, { initial: 7 }).value.get()).toBe(7);
     } finally {
       graph.dispose();
     }
@@ -117,7 +116,6 @@ it.each([
   try {
     const invoke = graph.api.mutation as (...args: unknown[]) => unknown;
 
-    expect(() => invoke(options)).toThrow(TypeError);
     expect(() => invoke(queryOptions(options as never))).toThrow(TypeError);
     expect(() => invoke(undefined, options)).toThrow(TypeError);
     expect(calls).toStrictEqual([]);
@@ -131,7 +129,7 @@ it("rejects malformed revalidation options without changing the ready store", ()
   const graph = createGraph({ contract });
 
   try {
-    const store = graph.api.query({ initial: 7 });
+    const store = graph.api.query(undefined, { initial: 7 });
 
     calls.length = 0;
     expect(() => store.revalidate({ abortSignal: {} as AbortSignal })).toThrow(TypeError);
@@ -240,11 +238,11 @@ it.each([-1, Infinity, NaN])(
     const graph = createGraph({ contract });
 
     try {
-      expect(() => graph.api.query({ initial: 1, snapshot: false, revalidateAfterMs })).toThrow(
-        Fault,
-      );
+      expect(() =>
+        graph.api.query(undefined, { initial: 1, snapshot: false, revalidateAfterMs }),
+      ).toThrow(Fault);
       expect(calls).toStrictEqual([]);
-      expect(graph.api.query({ initial: 2, snapshot: true }).value.get()).toBe(2);
+      expect(graph.api.query(undefined, { initial: 2, snapshot: true }).value.get()).toBe(2);
     } finally {
       graph.dispose();
     }
