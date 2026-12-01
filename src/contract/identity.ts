@@ -7,7 +7,7 @@
  * required. A bound query additionally distinguishes context, declaration and
  * profile; its physical Store.identity is separate from this logical key.
  */
-export type StoreKey = string & { readonly __storeKey: unique symbol };
+export type StoreKey = string & { readonly __storeKey: unique symbol }
 
 /**
  * Opaque identity of one physical graph store, shared by its caller wrappers.
@@ -16,23 +16,23 @@ export type StoreKey = string & { readonly __storeKey: unique symbol };
  */
 export interface StoreIdentity {
   /** @internal Nominal identity brand; there is no public constructor. */
-  readonly __storeIdentity: unique symbol;
+  readonly __storeIdentity: unique symbol
 }
 
 /** Store-local visible-value ordering, independent of request generations. */
-export type ValueRevision = number & { readonly __valueRevision: unique symbol };
+export type ValueRevision = number & { readonly __valueRevision: unique symbol }
 
 /** @internal Reserve the next exact revision before changing native state. */
 export function nextValueRevision(current: ValueRevision): ValueRevision {
   if (!Number.isSafeInteger(current) || current < 0 || current >= Number.MAX_SAFE_INTEGER)
-    throw new RangeError("Store value revision exhausted");
+    throw new RangeError('Store value revision exhausted')
 
-  return (current + 1) as ValueRevision;
+  return (current + 1) as ValueRevision
 }
 
 /** Checks the non-empty string identity without normalizing it. */
 export function isStoreKey(value: unknown): value is StoreKey {
-  return typeof value === "string" && value.length > 0;
+  return typeof value === 'string' && value.length > 0
 }
 
 /**
@@ -41,7 +41,7 @@ export function isStoreKey(value: unknown): value is StoreKey {
  * A graph ID is useful for correlating backend work with its graph, but it is
  * not a handle for accessing another graph.
  */
-export type GraphId = string & { readonly __graphId: unique symbol };
+export type GraphId = string & { readonly __graphId: unique symbol }
 
 /**
  * Monotonically increasing ordering token for requests, writes, emissions,
@@ -51,7 +51,7 @@ export type GraphId = string & { readonly __graphId: unique symbol };
  * uses generations to discard a late result after newer work has started or
  * state has been written, emitted, or adopted.
  */
-export type Generation = number & { readonly __generation: unique symbol };
+export type Generation = number & { readonly __generation: unique symbol }
 
 /**
  * Brands a non-empty string as a store key.
@@ -62,10 +62,10 @@ export type Generation = number & { readonly __generation: unique symbol };
  */
 export function storeKey(value: string): StoreKey {
   if (!isStoreKey(value)) {
-    throw new TypeError("StoreKey must be a non-empty string");
+    throw new TypeError('StoreKey must be a non-empty string')
   }
 
-  return value;
+  return value
 }
 
 /**
@@ -80,7 +80,7 @@ export function storeKey(value: string): StoreKey {
  * but has none active, `revalidating` has a committed value with a request
  * active, and `failed` records the latest failed request.
  */
-export type StoreStatus = "empty" | "fetching" | "ready" | "stale" | "revalidating" | "failed";
+export type StoreStatus = 'empty' | 'fetching' | 'ready' | 'stale' | 'revalidating' | 'failed'
 
 /**
  * Lifecycle of the shared source behind one keyed stream store.
@@ -91,4 +91,4 @@ export type StoreStatus = "empty" | "fetching" | "ready" | "stale" | "revalidati
  * a later member call can open a new session. `failed` records a source or
  * iterator error and likewise permits a later member call to reopen.
  */
-export type StreamStatus = "empty" | "opening" | "live" | "stale" | "closed" | "failed";
+export type StreamStatus = 'empty' | 'opening' | 'live' | 'stale' | 'closed' | 'failed'

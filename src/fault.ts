@@ -5,19 +5,19 @@
  * rendering that may also include the names in `involved`.
  */
 export type FaultKind =
-  | "cycle"
-  | "cross-graph"
-  | "async-compute"
-  | "watcher-read"
-  | "watcher-write"
-  | "write-forbidden"
-  | "propagation"
-  | "disposed"
-  | "contract"
-  | "snapshot"
-  | "encoding"
-  | "equals"
-  | "prediction";
+  | 'cycle'
+  | 'cross-graph'
+  | 'async-compute'
+  | 'watcher-read'
+  | 'watcher-write'
+  | 'write-forbidden'
+  | 'propagation'
+  | 'disposed'
+  | 'contract'
+  | 'snapshot'
+  | 'encoding'
+  | 'equals'
+  | 'prediction'
 
 /**
  * Idempotent handle returned by a reactive or fault subscription.
@@ -25,7 +25,7 @@ export type FaultKind =
  * Calling the function removes the subscription. Calling it more than once is
  * safe and has no further effect.
  */
-export type Unsubscribe = () => void;
+export type Unsubscribe = () => void
 
 /**
  * Structured defect raised by Aeolia's reactive graph and public operations.
@@ -37,10 +37,10 @@ export type Unsubscribe = () => void;
  */
 export class Fault extends Error {
   /** Machine-readable category for this failure. */
-  readonly kind: FaultKind;
+  readonly kind: FaultKind
 
   /** Graph-local names or identifiers associated with this failure. */
-  readonly involved: readonly string[];
+  readonly involved: readonly string[]
 
   /**
    * Create a fault with an optional list of involved names or identifiers.
@@ -53,20 +53,20 @@ export class Fault extends Error {
    * the message and retain on the fault.
    */
   constructor(kind: FaultKind, involved: readonly string[] = []) {
-    const names = [...involved];
-    const suffix = names.length === 0 ? "" : `: ${names.join(", ")}`;
+    const names = [...involved]
+    const suffix = names.length === 0 ? '' : `: ${names.join(', ')}`
 
-    super(`${kind}${suffix}`);
-    this.name = "Fault";
-    this.kind = kind;
-    this.involved = Object.freeze(names);
+    super(`${kind}${suffix}`)
+    this.name = 'Fault'
+    this.kind = kind
+    this.involved = Object.freeze(names)
 
     // Keep `instanceof Fault` reliable when transpilation targets older hosts.
-    Object.setPrototypeOf(this, new.target.prototype);
+    Object.setPrototypeOf(this, new.target.prototype)
   }
 }
 
-const faultChannels = new WeakMap<object, (observer: (fault: Fault) => void) => Unsubscribe>();
+const faultChannels = new WeakMap<object, (observer: (fault: Fault) => void) => Unsubscribe>()
 
 /**
  * Register an internal fault channel for a graph-like owner.
@@ -83,7 +83,7 @@ export function __registerFaultChannel(
   graph: object,
   register: (observer: (fault: Fault) => void) => Unsubscribe,
 ): void {
-  faultChannels.set(graph, register);
+  faultChannels.set(graph, register)
 }
 
 /**
@@ -92,7 +92,7 @@ export function __registerFaultChannel(
  * @param graph - Owner whose channel should be removed.
  */
 export function __unregisterFaultChannel(graph: object): void {
-  faultChannels.delete(graph);
+  faultChannels.delete(graph)
 }
 
 /**
@@ -111,8 +111,8 @@ export function __unregisterFaultChannel(graph: object): void {
  * @returns A handle that removes this observer when called.
  */
 export function onFault(graph: object, observer: (fault: Fault) => void): Unsubscribe {
-  const register = faultChannels.get(graph);
+  const register = faultChannels.get(graph)
 
-  if (register === undefined) throw new TypeError("The graph does not expose a fault channel");
-  return register(observer);
+  if (register === undefined) throw new TypeError('The graph does not expose a fault channel')
+  return register(observer)
 }

@@ -1,4 +1,4 @@
-import { Signal, afterPropagation, createObserver, withoutWrites } from "../../src/index.ts";
+import { Signal, afterPropagation, createObserver, withoutWrites } from '../../src/index.ts'
 
 function accepts<T>(_value: T): void {}
 
@@ -9,44 +9,44 @@ function acceptsProposalSurface(
     options?: Signal.SignalOptions<T>,
   ) => Signal<T>,
 ): void {
-  void State;
-  void Computed;
+  void State
+  void Computed
 }
 
-acceptsProposalSurface(Signal.State, Signal.Computed);
+acceptsProposalSurface(Signal.State, Signal.Computed)
 
-const state = new Signal.State(1);
+const state = new Signal.State(1)
 const computed = new Signal.Computed(function (): number {
-  accepts<Signal.Computed<number>>(this);
-  return state.get() * 2;
-});
+  accepts<Signal.Computed<number>>(this)
+  return state.get() * 2
+})
 
 const watcher = new Signal.subtle.Watcher(function (): void {
-  accepts<Signal.subtle.Watcher>(this);
-});
+  accepts<Signal.subtle.Watcher>(this)
+})
 
-watcher.watch(state, computed);
-const pending: Signal<unknown>[] = watcher.getPending();
-const sources: Signal<unknown>[] = Signal.subtle.introspectSources(computed);
-const sinks: (Signal<unknown> | Signal.subtle.Watcher)[] = Signal.subtle.introspectSinks(state);
+watcher.watch(state, computed)
+const pending: Signal<unknown>[] = watcher.getPending()
+const sources: Signal<unknown>[] = Signal.subtle.introspectSources(computed)
+const sinks: (Signal<unknown> | Signal.subtle.Watcher)[] = Signal.subtle.introspectSinks(state)
 
-void pending;
-void sources;
-void sinks;
+void pending
+void sources
+void sinks
 
 const observer = createObserver({
-  notify(this: import("../../src/index.ts").Observer): void {
-    void this;
+  notify(this: import('../../src/index.ts').Observer): void {
+    void this
   },
-});
-const tracked: number = observer.track(() => state.get());
-const invalidated: boolean = observer.check();
-const cancelAfterPropagation = afterPropagation(() => undefined);
+})
+const tracked: number = observer.track(() => state.get())
+const invalidated: boolean = observer.check()
+const cancelAfterPropagation = afterPropagation(() => undefined)
 
-observer.dispose();
-cancelAfterPropagation();
-void tracked;
-void invalidated;
+observer.dispose()
+cancelAfterPropagation()
+void tracked
+void invalidated
 withoutWrites(() => {
-  void state.get();
-});
+  void state.get()
+})

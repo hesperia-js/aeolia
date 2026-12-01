@@ -1,8 +1,8 @@
-import type { MutationOptions, StoreOptions } from "./types.ts";
-import { isObject } from "../utils.ts";
-import { queryOptionsBrand } from "./symbols.ts";
+import type { MutationOptions, StoreOptions } from './types.ts'
+import { isObject } from '../utils.ts'
+import { queryOptionsBrand } from './symbols.ts'
 
-type SupportedOptions = StoreOptions<any> | MutationOptions;
+type SupportedOptions = StoreOptions<any> | MutationOptions
 
 /**
  * Mark query or mutation options for use in the first argument position when
@@ -23,29 +23,29 @@ type SupportedOptions = StoreOptions<any> | MutationOptions;
 export function queryOptions<T extends SupportedOptions>(
   options: T,
 ): Readonly<T> & {
-  readonly [queryOptionsBrand]: true;
+  readonly [queryOptionsBrand]: true
 } {
-  if (!isObject(options) || typeof options === "function" || Array.isArray(options))
-    throw new TypeError("queryOptions expects an options object.");
+  if (!isObject(options) || typeof options === 'function' || Array.isArray(options))
+    throw new TypeError('queryOptions expects an options object.')
 
   return Object.freeze({ ...options, [queryOptionsBrand]: true }) as Readonly<T> & {
-    readonly [queryOptionsBrand]: true;
-  };
+    readonly [queryOptionsBrand]: true
+  }
 }
 
 export function hasQueryOptionsBrand(
   value: unknown,
   afterRead?: () => void,
 ): value is {
-  readonly [queryOptionsBrand]: true;
+  readonly [queryOptionsBrand]: true
 } {
-  if (!isObject(value) || typeof value === "function") return false;
-  const hasBrand = Object.hasOwn(value, queryOptionsBrand);
+  if (!isObject(value) || typeof value === 'function') return false
+  const hasBrand = Object.hasOwn(value, queryOptionsBrand)
 
-  afterRead?.();
-  if (!hasBrand) return false;
-  const brand = (value as { readonly [queryOptionsBrand]?: unknown })[queryOptionsBrand];
+  afterRead?.()
+  if (!hasBrand) return false
+  const brand = (value as { readonly [queryOptionsBrand]?: unknown })[queryOptionsBrand]
 
-  afterRead?.();
-  return brand === true;
+  afterRead?.()
+  return brand === true
 }

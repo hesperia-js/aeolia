@@ -1,6 +1,6 @@
-import type { Readable } from "../reactive.ts";
-import type { Unsubscribe } from "../fault.ts";
-import { isAbortSignal, isObject } from "../utils.ts";
+import type { Readable } from '../reactive.ts'
+import type { Unsubscribe } from '../fault.ts'
+import { isAbortSignal, isObject } from '../utils.ts'
 import type {
   GraphId,
   StoreIdentity,
@@ -8,11 +8,11 @@ import type {
   StoreStatus,
   StreamStatus,
   ValueRevision,
-} from "./identity.ts";
-import { isStoreKey } from "./identity.ts";
-import { affectedBrand } from "./symbols.ts";
-import type { queryOptionsBrand } from "./symbols.ts";
-export type { Readable } from "../reactive.ts";
+} from './identity.ts'
+import { isStoreKey } from './identity.ts'
+import { affectedBrand } from './symbols.ts'
+import type { queryOptionsBrand } from './symbols.ts'
+export type { Readable } from '../reactive.ts'
 export type {
   Generation,
   GraphId,
@@ -21,33 +21,36 @@ export type {
   StoreStatus,
   StreamStatus,
   ValueRevision,
-} from "./identity.ts";
+} from './identity.ts'
 
 /** A coherent borrowed visible value, or an invalidated capture with no value. */
 export type StoreCapture<T> =
   | {
-      /** Authority or visible revision changed during the read. */
-      readonly kind: "changed";
-    }
+    /** Authority or visible revision changed during the read. */
+    readonly kind: 'changed'
+  }
   | ({
-      /** This capture describes one unchanged native value revision. */
-      readonly kind: "stable";
-      /** Physical identity of the captured native entry. */
-      readonly identity: StoreIdentity;
-      /** Store-local visible-value ordering at capture. */
-      readonly valueRevision: ValueRevision;
-    } & (
-      | {
-          /** No base or effective prediction is present. */
-          readonly present: false;
-        }
-      | {
-          /** A value is present, even when that value is undefined. */
-          readonly present: true;
-          /** Borrowed authored value; its object graph is neither cloned nor frozen. */
-          readonly value: T;
-        }
-    ));
+    /** This capture describes one unchanged native value revision. */
+    readonly kind: 'stable'
+
+    /** Physical identity of the captured native entry. */
+    readonly identity: StoreIdentity
+
+    /** Store-local visible-value ordering at capture. */
+    readonly valueRevision: ValueRevision
+  } & (
+    | {
+      /** No base or effective prediction is present. */
+      readonly present: false
+    }
+    | {
+      /** A value is present, even when that value is undefined. */
+      readonly present: true
+
+      /** Borrowed authored value; its object graph is neither cloned nor frozen. */
+      readonly value: T
+    }
+    ))
 
 /**
  * The graph-owned value for one physical entry.
@@ -59,13 +62,13 @@ export type StoreCapture<T> =
  */
 export interface Store<T> {
   /** Physical identity shared across caller wrappers, reset and collection. */
-  readonly identity: StoreIdentity;
+  readonly identity: StoreIdentity
 
   /** Authored logical key; different bound entries may have the same key. */
-  readonly key: StoreKey;
+  readonly key: StoreKey
 
   /** The graph that owns this store. */
-  readonly graph: GraphId;
+  readonly graph: GraphId
 
   /**
    * The visible value, including active predictions over the committed base.
@@ -74,14 +77,14 @@ export interface Store<T> {
    * configuration, or after collection of an unobserved keyed store. Reading
    * does not initiate a backend call.
    */
-  readonly value: Readable<T | undefined>;
+  readonly value: Readable<T | undefined>
 
   /**
    * Visible presence, including a present `undefined` or an effective prediction.
    * Reads touch retention; live observers retain metadata without fetching or
    * arming freshness/recovery. Presence does not imply request readiness.
    */
-  readonly available: Readable<boolean>;
+  readonly available: Readable<boolean>
 
   /**
    * Commits a local value and advances the store generation.
@@ -95,7 +98,7 @@ export interface Store<T> {
    * Synchronous observer, equality, or propagation failures may also be
    * rethrown to the caller.
    */
-  set(value: T): void;
+  set(value: T): void
 
   /**
    * Computes and commits a value from the committed base.
@@ -109,7 +112,7 @@ export interface Store<T> {
    * Synchronous updater, observer, equality, or propagation failures may also
    * be rethrown to the caller.
    */
-  update(next: (current: T | undefined) => T): void;
+  update(next: (current: T | undefined) => T): void
 }
 
 /**
@@ -140,16 +143,16 @@ export interface QueryStore<T, P = never> extends Store<T> {
    *
    * @returns A promise for the committed query value.
    */
-  readonly ready: Promise<T>;
+  readonly ready: Promise<T>
 
   /** Whether this caller currently has a fetching or revalidating request. */
-  readonly pending: Readable<boolean>;
+  readonly pending: Readable<boolean>
 
   /** The latest shared query failure, or `undefined` when none is recorded. */
-  readonly error: Readable<unknown>;
+  readonly error: Readable<unknown>
 
   /** The lifecycle status for this query caller. */
-  readonly status: Readable<StoreStatus>;
+  readonly status: Readable<StoreStatus>
 
   /**
    * Read-only metadata for the current query execution's accepted progress.
@@ -159,7 +162,7 @@ export interface QueryStore<T, P = never> extends Store<T> {
    * retention, arm freshness, or change committed values. The snapshot is not
    * included in graph snapshots or adoption.
    */
-  readonly progress: Readable<QueryProgressSnapshot<P>>;
+  readonly progress: Readable<QueryProgressSnapshot<P>>
 
   /**
    * Starts a fresh request for this caller's input and key.
@@ -184,7 +187,7 @@ export interface QueryStore<T, P = never> extends Store<T> {
    * request is being started.
    * @throws TypeError if the cancellation options are malformed.
    */
-  revalidate(options?: { readonly abortSignal?: AbortSignal }): Promise<void>;
+  revalidate(options?: { readonly abortSignal?: AbortSignal }): Promise<void>
 }
 
 /**
@@ -206,13 +209,13 @@ export interface StreamStore<T> extends Store<T> {
    * restored positioned reader has an admitted boundary and fails on a reported
    * gap. Closing or failing ends the wait even if the session delivered no value.
    */
-  readonly pending: Readable<boolean>;
+  readonly pending: Readable<boolean>
 
   /** The latest shared stream failure, or `undefined` when none is recorded. */
-  readonly error: Readable<unknown>;
+  readonly error: Readable<unknown>
 
   /** The lifecycle status for the shared keyed stream source. */
-  readonly status: Readable<StreamStatus>;
+  readonly status: Readable<StreamStatus>
 }
 
 /**
@@ -223,34 +226,34 @@ export interface StreamStore<T> extends Store<T> {
  */
 export interface CreateStoreInput<T, N extends string> {
   /** The non-empty store name and graph-local key. */
-  readonly name: N;
+  readonly name: N
 
   /** The value used when the declared store is first materialized. */
-  readonly initial: T;
+  readonly initial: T
 
   /**
    * Equality used to suppress equivalent committed and visible updates.
    *
    * @defaultValue `Object.is`
    */
-  readonly equals?: (a: NoInfer<T>, b: NoInfer<T>) => boolean;
+  readonly equals?: (a: NoInfer<T>, b: NoInfer<T>) => boolean
 
   /**
    * Whether committed values are included in realm snapshots.
    *
    * @defaultValue `false`
    */
-  readonly snapshot?: boolean;
+  readonly snapshot?: boolean
 }
 
 /** Checks declaration fields without evaluating equality or initial data. */
 export function isCreateStoreInput(value: unknown): value is CreateStoreInput<unknown, string> {
   return (
-    isNamedDeclaration(value) &&
-    isStoreKey(value.name) &&
-    "initial" in value &&
-    matchesOptions(value, valueSemanticsChecks)
-  );
+    isNamedDeclaration(value)
+    && isStoreKey(value.name)
+    && 'initial' in value
+    && matchesOptions(value, valueSemanticsChecks)
+  )
 }
 
 /**
@@ -261,11 +264,11 @@ export function isCreateStoreInput(value: unknown): value is CreateStoreInput<un
  */
 export interface StoreDefinition<T, N extends string = string> extends CreateStoreInput<T, N> {
   /** Discriminator identifying this declaration as a store. */
-  readonly kind: "store";
+  readonly kind: 'store'
 }
 
 export function isStoreDefinition(value: unknown): value is StoreDefinition<unknown> {
-  return isCreateStoreInput(value) && "kind" in value && value.kind === "store";
+  return isCreateStoreInput(value) && 'kind' in value && value.kind === 'store'
 }
 
 /**
@@ -285,7 +288,7 @@ export interface ValueOptions<T> {
    * request's signal. For a stream, the first opener's signal owns the shared
    * session; a later joiner cannot replace it.
    */
-  readonly abortSignal?: AbortSignal;
+  readonly abortSignal?: AbortSignal
 
   /**
    * Optional initial committed value for a keyed query or stream store.
@@ -293,14 +296,14 @@ export interface ValueOptions<T> {
    * The first explicit configuration establishes the key's value identity;
    * later incompatible configuration for the same key is a contract fault.
    */
-  readonly initial?: T;
+  readonly initial?: T
 
   /**
    * Equality used when the keyed store compares committed or visible values.
    *
    * @defaultValue `Object.is`
    */
-  readonly equals?: (a: NoInfer<T>, b: NoInfer<T>) => boolean;
+  readonly equals?: (a: NoInfer<T>, b: NoInfer<T>) => boolean
 
   /**
    * Whether committed values for this keyed store are included in snapshots.
@@ -309,13 +312,13 @@ export interface ValueOptions<T> {
    *
    * @defaultValue `true` for query and stream stores when omitted everywhere.
    */
-  readonly snapshot?: boolean;
+  readonly snapshot?: boolean
 }
 
 type OptionChecks = readonly (readonly [
   string,
   (value: unknown, afterRead?: () => void, cleanup?: (action: () => void) => void) => boolean,
-])[];
+])[]
 
 function matchesOptions(
   value: unknown,
@@ -323,38 +326,38 @@ function matchesOptions(
   afterRead?: () => void,
   cleanup?: (action: () => void) => void,
 ): boolean {
-  if (!isObject(value) || typeof value === "function" || Array.isArray(value)) return false;
+  if (!isObject(value) || typeof value === 'function' || Array.isArray(value)) return false
   return checks.every(([field, check]) => {
-    const option: unknown = Reflect.get(value, field);
+    const option: unknown = Reflect.get(value, field)
 
-    afterRead?.();
-    return option === undefined || check(option, afterRead, cleanup);
-  });
+    afterRead?.()
+    return option === undefined || check(option, afterRead, cleanup)
+  })
 }
 
 const valueOptionValidators = {
   abortSignal: isAbortSignal,
   initial: (_value: unknown) => true,
-  equals: (value: unknown) => typeof value === "function",
-  snapshot: (value: unknown) => typeof value === "boolean",
-} satisfies Record<keyof ValueOptions<unknown>, (value: unknown) => boolean>;
-const valueOptionChecks = Object.entries(valueOptionValidators);
+  equals: (value: unknown) => typeof value === 'function',
+  snapshot: (value: unknown) => typeof value === 'boolean',
+} satisfies Record<keyof ValueOptions<unknown>, (value: unknown) => boolean>
+const valueOptionChecks = Object.entries(valueOptionValidators)
 const valueSemanticsChecks = Object.entries({
   equals: valueOptionValidators.equals,
   snapshot: valueOptionValidators.snapshot,
 } satisfies Record<
-  keyof Pick<ValueOptions<unknown>, "equals" | "snapshot">,
+  keyof Pick<ValueOptions<unknown>, 'equals' | 'snapshot'>,
   (value: unknown) => boolean
->);
+>)
 
 function isNamedDeclaration(value: unknown): value is { readonly name: string } {
   return (
-    isObject(value) &&
-    typeof value !== "function" &&
-    !Array.isArray(value) &&
-    "name" in value &&
-    typeof value.name === "string"
-  );
+    isObject(value)
+    && typeof value !== 'function'
+    && !Array.isArray(value)
+    && 'name' in value
+    && typeof value.name === 'string'
+  )
 }
 
 /** Validates value options; the caller's arbitrary initial data remains unknown. */
@@ -362,23 +365,23 @@ export function isValueOptions(
   value: unknown,
   afterRead?: () => void,
 ): value is ValueOptions<unknown> {
-  return matchesOptions(value, valueOptionChecks, afterRead);
+  return matchesOptions(value, valueOptionChecks, afterRead)
 }
 
 /** Validates the cancellation-only options accepted by explicit revalidation. */
 export function isCancellationOptions(
   value: unknown,
   afterRead?: () => void,
-): value is Pick<ValueOptions<unknown>, "abortSignal"> {
-  if (!isObject(value) || typeof value === "function" || Array.isArray(value)) return false;
-  const hasSignal = "abortSignal" in value;
+): value is Pick<ValueOptions<unknown>, 'abortSignal'> {
+  if (!isObject(value) || typeof value === 'function' || Array.isArray(value)) return false
+  const hasSignal = 'abortSignal' in value
 
-  afterRead?.();
-  if (!hasSignal) return true;
-  const signal = value.abortSignal;
+  afterRead?.()
+  if (!hasSignal) return true
+  const signal = value.abortSignal
 
-  afterRead?.();
-  return signal === undefined || isAbortSignal(signal, afterRead);
+  afterRead?.()
+  return signal === undefined || isAbortSignal(signal, afterRead)
 }
 
 /** Options for one query caller, extending keyed value configuration. */
@@ -393,13 +396,14 @@ export interface StoreOptions<T> extends ValueOptions<T> {
    *
    * @defaultValue The query definition's window, or an infinite window when both are omitted.
    */
-  readonly revalidateAfterMs?: number;
+  readonly revalidateAfterMs?: number
 }
 
 /** A query-call listener owned independently from the shared query request. */
 export interface QueryProgressCohortEntry<T, P> {
   /** Revokes this listener without cancelling the query request. */
-  readonly signal: AbortSignal;
+  readonly signal: AbortSignal
+
   /**
    * Receives the current seed and subsequent progress events in native FIFO order.
    * The callback can run before the query member returns.
@@ -410,26 +414,28 @@ export interface QueryProgressCohortEntry<T, P> {
     event: QueryProgressEvent<P>,
     context: {
       /** The genuine query-store wrapper returned by this member call. */
-      readonly store: QueryStore<T, P>;
+      readonly store: QueryStore<T, P>
+
       /** The live progress observation for that store. */
-      readonly observation: QueryProgressObservation<P>;
+      readonly observation: QueryProgressObservation<P>
+
       /** Idempotently removes this listener without cancelling the request. */
-      readonly stop: Unsubscribe;
+      readonly stop: Unsubscribe
     },
-  ): void;
+  ): void
 }
 
 const storeOptionChecks = Object.entries({
   ...valueOptionValidators,
-  revalidateAfterMs: (value: unknown) => typeof value === "number",
-} satisfies Record<keyof StoreOptions<unknown>, (value: unknown) => boolean>);
+  revalidateAfterMs: (value: unknown) => typeof value === 'number',
+} satisfies Record<keyof StoreOptions<unknown>, (value: unknown) => boolean>)
 
 /** Validates query option types; effective freshness bounds are checked when used. */
 export function isStoreOptions(
   value: unknown,
   afterRead?: () => void,
 ): value is StoreOptions<unknown> {
-  return matchesOptions(value, storeOptionChecks, afterRead);
+  return matchesOptions(value, storeOptionChecks, afterRead)
 }
 
 /** Context supplied to a query, mutation, or stream callback. */
@@ -440,21 +446,21 @@ export interface CallContext {
    * It is aborted when the caller/graph cancels the operation or the graph is
    * disposed. Callbacks should pass it to their underlying I/O.
    */
-  readonly abortSignal: AbortSignal;
+  readonly abortSignal: AbortSignal
 
   /** The graph that issued this callback invocation. */
-  readonly graph: GraphId;
+  readonly graph: GraphId
 }
 
 /** Context supplied to a query fetch callback. */
 export interface FetchOptions extends CallContext {
   /** The keyed store this request may fill. */
-  readonly key: StoreKey;
+  readonly key: StoreKey
 }
 
 /** Fetch options for a query that can publish execution-scoped progress. */
-export type QueryFetchOptions<P = never> = FetchOptions &
-  ([P] extends [never]
+export type QueryFetchOptions<P = never> = FetchOptions
+  & ([P] extends [never]
     ? { readonly reportProgress?: (value: never) => void }
     : {
         /**
@@ -471,47 +477,47 @@ export type QueryFetchOptions<P = never> = FetchOptions &
          * @param value - The newly assembled progress value. `undefined` is a valid
          * value and is distinguished from no progress by the query snapshot.
          */
-        readonly reportProgress: (value: P) => void;
-      });
+        readonly reportProgress: (value: P) => void
+      })
 
 /** Lifecycle of the most recent query execution that owns a progress snapshot. */
-export type QueryProgressStatus = "idle" | "active" | "complete" | "interrupted" | "failed";
+export type QueryProgressStatus = 'idle' | 'active' | 'complete' | 'interrupted' | 'failed'
 
 /** Read-only snapshot of one actual query execution's progress metadata. */
 export interface QueryProgressSnapshot<P> {
   /** Frozen opaque identity of the actual query request; absent before execution. */
-  readonly execution?: object;
+  readonly execution?: object
 
   /** Number of accepted reports in this execution; terminal snapshots retain it. */
-  readonly reportRevision: number;
+  readonly reportRevision: number
 
   /** Whether this execution accepted a progress value, including `undefined`. */
-  readonly hasValue: boolean;
+  readonly hasValue: boolean
 
   /** The latest accepted progress value when `hasValue` is true. */
-  readonly value: P | undefined;
+  readonly value: P | undefined
 
   /**
    * Current request lifecycle; progress delivery does not imply completion.
    * Manual writes, adoption, reset, cancellation, and replacement can interrupt
    * a request without settling its original fetch promise.
    */
-  readonly status: QueryProgressStatus;
+  readonly status: QueryProgressStatus
 
   /**
    * Original interruption or failure reason. It may itself be `undefined`;
    * `status` distinguishes a failed execution from one without an error.
    */
-  readonly error: unknown;
+  readonly error: unknown
 }
 
 /** One current seed or accepted transition delivered by query progress observation. */
 export interface QueryProgressEvent<P> {
   /** `current` is the one-time seed; `report` and `lifecycle` are ordered transitions. */
-  readonly kind: "current" | "report" | "lifecycle";
+  readonly kind: 'current' | 'report' | 'lifecycle'
 
   /** Immutable authoritative progress state at the event's position. */
-  readonly snapshot: QueryProgressSnapshot<P>;
+  readonly snapshot: QueryProgressSnapshot<P>
 }
 
 /** Non-coalescing observation of one query store's authoritative progress state. */
@@ -522,7 +528,7 @@ export interface QueryProgressObservation<P> {
    * includes every accepted report even when reactive propagation coalesces.
    * @throws {Fault} if the query store or its graph has been disposed.
    */
-  capture(): QueryProgressSnapshot<P>;
+  capture(): QueryProgressSnapshot<P>
 
   /**
    * Subscribe to one current seed followed by eligible reports and lifecycle
@@ -538,16 +544,16 @@ export interface QueryProgressObservation<P> {
    * @param observer - Receives immutable current, report, and lifecycle events.
    * @returns An idempotent handle that releases this subscription's retention.
    */
-  subscribe(observer: (event: QueryProgressEvent<P>) => void): Unsubscribe;
+  subscribe(observer: (event: QueryProgressEvent<P>) => void): Unsubscribe
 }
 
 /** Acquisition behavior for query member calls. */
-export type QueryAcquisition = "cache" | "fetch";
+export type QueryAcquisition = 'cache' | 'fetch'
 
 /** Input used to declare a query operation in a contract. */
 export interface CreateQueryInput<I, T, K extends string, P = never> {
   /** Human-readable operation name used in diagnostics and test records. */
-  readonly name: string;
+  readonly name: string
 
   /**
    * Backend callback that resolves the authoritative value and may publish
@@ -558,7 +564,7 @@ export interface CreateQueryInput<I, T, K extends string, P = never> {
    * that failure on the keyed store and caller status. Progress reports do not
    * settle this promise or become the committed query value.
    */
-  readonly fetch: (input: I, options: QueryFetchOptions<P>) => Promise<T>;
+  readonly fetch: (input: I, options: QueryFetchOptions<P>) => Promise<T>
 
   /**
    * Derives the shared store key for an input.
@@ -567,7 +573,7 @@ export interface CreateQueryInput<I, T, K extends string, P = never> {
    * predictions and freshness source within their raw namespace or query binding.
    * The key must be non-empty.
    */
-  readonly key: (input: I) => K;
+  readonly key: (input: I) => K
 
   /**
    * Controls whether a fresh committed value can satisfy a member call.
@@ -590,7 +596,7 @@ export interface CreateQueryInput<I, T, K extends string, P = never> {
    *
    * @defaultValue `"cache"`
    */
-  readonly acquisition?: QueryAcquisition;
+  readonly acquisition?: QueryAcquisition
 
   /**
    * Default freshness window for query callers, in milliseconds.
@@ -601,49 +607,50 @@ export interface CreateQueryInput<I, T, K extends string, P = never> {
    *
    * @defaultValue An infinite window when omitted.
    */
-  readonly revalidateAfterMs?: number;
+  readonly revalidateAfterMs?: number
 
   /**
    * Whether this query's committed values are eligible for snapshots.
    *
    * @defaultValue `true` when omitted.
    */
-  readonly snapshot?: boolean;
+  readonly snapshot?: boolean
 
   /**
    * Equality used by stores materialized from this query.
    *
    * @defaultValue `Object.is`
    */
-  readonly equals?: (a: NoInfer<T>, b: NoInfer<T>) => boolean;
+  readonly equals?: (a: NoInfer<T>, b: NoInfer<T>) => boolean
 }
 
 /** @internal Captures and normalizes the own data field on a validated query declaration. */
 export function captureQueryAcquisition(value: unknown): QueryAcquisition {
-  if (!isObject(value)) throw new TypeError("Invalid query acquisition.");
+  if (!isObject(value)) throw new TypeError('Invalid query acquisition.')
 
-  let descriptor: PropertyDescriptor | undefined;
-  let inherited = false;
+  let descriptor: PropertyDescriptor | undefined
+  let inherited = false
 
   try {
-    descriptor = Object.getOwnPropertyDescriptor(value, "acquisition");
-    inherited = descriptor === undefined && "acquisition" in value;
-  } catch {
-    throw new TypeError("Invalid query acquisition.");
+    descriptor = Object.getOwnPropertyDescriptor(value, 'acquisition')
+    inherited = descriptor === undefined && 'acquisition' in value
+  }
+  catch {
+    throw new TypeError('Invalid query acquisition.')
   }
 
   if (descriptor === undefined) {
-    if (inherited) throw new TypeError("Invalid query acquisition.");
-    return "cache";
+    if (inherited) throw new TypeError('Invalid query acquisition.')
+    return 'cache'
   }
 
-  if (!Object.hasOwn(descriptor, "value")) throw new TypeError("Invalid query acquisition.");
+  if (!Object.hasOwn(descriptor, 'value')) throw new TypeError('Invalid query acquisition.')
 
-  const acquisition: unknown = descriptor.value;
+  const acquisition: unknown = descriptor.value
 
-  if (acquisition === undefined || acquisition === "cache") return "cache";
-  if (acquisition === "fetch") return acquisition;
-  throw new TypeError("Invalid query acquisition.");
+  if (acquisition === undefined || acquisition === 'cache') return 'cache'
+  if (acquisition === 'fetch') return acquisition
+  throw new TypeError('Invalid query acquisition.')
 }
 
 /** @internal Validates the remaining declaration fields using a captured policy. */
@@ -652,31 +659,32 @@ export function isCreateQueryInputWithAcquisition(
   acquisition: QueryAcquisition,
 ): value is CreateQueryInput<unknown, unknown, string, any> {
   return (
-    isNamedDeclaration(value) &&
-    "key" in value &&
-    typeof value.key === "function" &&
-    "fetch" in value &&
-    typeof value.fetch === "function" &&
-    (!("revalidateAfterMs" in value) ||
-      value.revalidateAfterMs === undefined ||
-      typeof value.revalidateAfterMs === "number") &&
-    matchesOptions(value, valueSemanticsChecks) &&
-    (acquisition === "cache" || acquisition === "fetch")
-  );
+    isNamedDeclaration(value)
+    && 'key' in value
+    && typeof value.key === 'function'
+    && 'fetch' in value
+    && typeof value.fetch === 'function'
+    && (!('revalidateAfterMs' in value)
+      || value.revalidateAfterMs === undefined
+      || typeof value.revalidateAfterMs === 'number')
+    && matchesOptions(value, valueSemanticsChecks)
+    && (acquisition === 'cache' || acquisition === 'fetch')
+  )
 }
 
 export function isCreateQueryInput(
   value: unknown,
 ): value is CreateQueryInput<unknown, unknown, string, any> {
-  let acquisition: QueryAcquisition;
+  let acquisition: QueryAcquisition
 
   try {
-    acquisition = captureQueryAcquisition(value);
-  } catch {
-    return false;
+    acquisition = captureQueryAcquisition(value)
+  }
+  catch {
+    return false
   }
 
-  return isCreateQueryInputWithAcquisition(value, acquisition);
+  return isCreateQueryInputWithAcquisition(value, acquisition)
 }
 
 /**
@@ -692,13 +700,13 @@ export interface QueryDefinition<
   P = never,
 > extends CreateQueryInput<I, T, K, P> {
   /** Discriminator identifying this declaration as a query. */
-  readonly kind: "query";
+  readonly kind: 'query'
 }
 
 export function isQueryDefinition(
   value: unknown,
 ): value is QueryDefinition<unknown, unknown, string, any> {
-  return isCreateQueryInput(value) && "kind" in value && value.kind === "query";
+  return isCreateQueryInput(value) && 'kind' in value && value.kind === 'query'
 }
 
 /** Context supplied to a stream-opening callback. */
@@ -711,13 +719,13 @@ export interface OpenOptions extends FetchOptions {
    * initial value is already committed, a gap reported before the first source
    * emission marks the stream stale.
    */
-  readonly reportGap: () => void;
+  readonly reportGap: () => void
 }
 
 /** Input used to declare a stream operation in a contract. */
 export interface CreateStreamInput<I, T, K extends string> {
   /** Human-readable operation name used in diagnostics and test records. */
-  readonly name: string;
+  readonly name: string
 
   /**
    * Opens an async source of values.
@@ -726,37 +734,37 @@ export interface CreateStreamInput<I, T, K extends string> {
    * The first caller for a key owns the source session; later callers share
    * the already-open session.
    */
-  readonly open: (input: I, options: OpenOptions) => AsyncIterable<T>;
+  readonly open: (input: I, options: OpenOptions) => AsyncIterable<T>
 
   /** Derives the shared store key for an input; the result must be non-empty. */
-  readonly key: (input: I) => K;
+  readonly key: (input: I) => K
 
   /**
    * Whether committed emissions for this stream are eligible for snapshots.
    *
    * @defaultValue `true` when omitted.
    */
-  readonly snapshot?: boolean;
+  readonly snapshot?: boolean
 
   /**
    * Equality used by stores materialized from this stream.
    *
    * @defaultValue `Object.is`
    */
-  readonly equals?: (a: NoInfer<T>, b: NoInfer<T>) => boolean;
+  readonly equals?: (a: NoInfer<T>, b: NoInfer<T>) => boolean
 }
 
 export function isCreateStreamInput(
   value: unknown,
 ): value is CreateStreamInput<unknown, unknown, string> {
   return (
-    isNamedDeclaration(value) &&
-    "key" in value &&
-    typeof value.key === "function" &&
-    "open" in value &&
-    typeof value.open === "function" &&
-    matchesOptions(value, valueSemanticsChecks)
-  );
+    isNamedDeclaration(value)
+    && 'key' in value
+    && typeof value.key === 'function'
+    && 'open' in value
+    && typeof value.open === 'function'
+    && matchesOptions(value, valueSemanticsChecks)
+  )
 }
 
 /**
@@ -772,68 +780,77 @@ export interface StreamDefinition<I, T, K extends string = string> extends Creat
   K
 > {
   /** Discriminator identifying this declaration as a stream. */
-  readonly kind: "stream";
+  readonly kind: 'stream'
 }
 
 export function isStreamDefinition(value: unknown): value is StreamDefinition<unknown, unknown> {
-  return isCreateStreamInput(value) && "kind" in value && value.kind === "stream";
+  return isCreateStreamInput(value) && 'kind' in value && value.kind === 'stream'
 }
 
 /** Native evidence for one successfully installed projected event. */
-declare const positionedFoldReceiptBrand: unique symbol;
+declare const positionedFoldReceiptBrand: unique symbol
 export interface PositionedFoldReceipt<Position> {
   /** Provider position of the event that was folded. */
-  readonly position: Position;
+  readonly position: Position
+
   /** Projection generation and successful-fold revision at landing. */
-  readonly generation: number;
-  readonly revision: number;
+  readonly generation: number
+  readonly revision: number
+
   /** Nominal brand; authenticity is checked by native runtime identity. */
-  readonly [positionedFoldReceiptBrand]: true;
+  readonly [positionedFoldReceiptBrand]: true
 }
 
 /** Non-pulling view of one native positioned projection checkpoint. */
-declare const positionedCheckpointBrand: unique symbol;
+declare const positionedCheckpointBrand: unique symbol
 export interface PositionedProjectionCheckpoint<Value, Position> {
-  readonly value: Value;
-  readonly status: "open" | "closed" | "failed";
-  readonly error: unknown;
+  readonly value: Value
+  readonly status: 'open' | 'closed' | 'failed'
+  readonly error: unknown
+
   /** False before this projection has folded its first event. */
-  readonly hasPosition: boolean;
+  readonly hasPosition: boolean
+
   /** Last provider position actually folded by this projection. */
-  readonly position: Position | undefined;
-  readonly generation: number;
-  readonly revision: number;
+  readonly position: Position | undefined
+  readonly generation: number
+  readonly revision: number
+
   /** Reducer mutation/failure can make the borrowed value nonresumable. */
-  readonly resumable: boolean;
-  readonly [positionedCheckpointBrand]: true;
+  readonly resumable: boolean
+  readonly [positionedCheckpointBrand]: true
 }
 
 /** One provider event with an opaque, provider-defined position. */
 export interface PositionedStreamEvent<Position, Value> {
   /** Position after this event in the provider's ordering domain. */
-  readonly position: Position;
+  readonly position: Position
+
   /** Borrowed event value; Aeolia does not clone or freeze it. */
-  readonly value: Value;
+  readonly value: Value
 }
 
 /** Options passed to one native-positioned source opening. */
 export interface PositionedStreamOpenOptions<Position, Reader> extends OpenOptions {
   /** Exclusive start boundary; property presence distinguishes resume from live open. */
-  readonly after?: Position;
+  readonly after?: Position
+
   /** Exact provider reservation validated before a dormant native restore is issued. */
-  readonly reader?: Reader;
+  readonly reader?: Reader
 }
 
 /** Decoded projection state admitted for a fresh target graph. */
 export interface PositionedRestoreSeed<Value, Position> {
   /** Exclusive boundary authenticated by the target provider reservation. */
-  readonly after: Position;
+  readonly after: Position
+
   /** Borrowed accumulator value decoded and checked by the owning application. */
-  readonly value: Value;
+  readonly value: Value
 }
 
 /** Native identity for one coherent Store session and its required projection values. */
-declare const positionedStoreCheckpointBrand: unique symbol;
+declare const positionedStoreCheckpointBrand: unique symbol
+
 /**
  * Non-pulling borrowed capture of one coherent positioned Store/session cut.
  * Authenticity belongs to the native issuer, not these descriptive fields.
@@ -843,121 +860,140 @@ export type PositionedStoreCheckpoint<
   Values extends readonly unknown[] = readonly unknown[],
 > = {
   /** Physical identity of the actual source Store. */
-  readonly sourceIdentity: StoreIdentity;
+  readonly sourceIdentity: StoreIdentity
+
   /** Exact native source session; a replacement session has another identity. */
-  readonly sessionIdentity: import("./stream-binding.ts").StreamSessionIdentity;
+  readonly sessionIdentity: import('./stream-binding.ts').StreamSessionIdentity
+
   /** Whether the source has completed a genuine positioned event landing. */
-  readonly hasPosition: boolean;
+  readonly hasPosition: boolean
+
   /**
    * Genuine continuation anchor when the source can resume. An initial anchor
    * precedes the first event and does not make a source base value present.
    */
   readonly continuation?: {
     /** Whether the anchor follows a completed event or precedes the first event. */
-    readonly kind: "event" | "initial";
+    readonly kind: 'event' | 'initial'
+
     /** Exclusive provider boundary, including an explicitly present undefined. */
-    readonly after: unknown;
-  };
+    readonly after: unknown
+  }
+
   /** Borrowed provider boundary; the source Store does not carry its Position type. */
-  readonly position: unknown;
+  readonly position: unknown
+
   /** Borrowed required projection values, in the supplied projection order. */
-  readonly values: Values;
+  readonly values: Values
+
   /** Whether this actual source and all required folds permit continuation. */
-  readonly resumable: boolean;
+  readonly resumable: boolean
+
   /** Native capture identity; copying fields does not preserve authority. */
-  readonly [positionedStoreCheckpointBrand]: true;
+  readonly [positionedStoreCheckpointBrand]: true
 } & (
   | {
-      /** No coherent latest source event is available at this cut. */
-      readonly present: false;
-    }
+    /** No coherent latest source event is available at this cut. */
+    readonly present: false
+  }
   | {
-      /** A latest source event is present, including an event valued undefined. */
-      readonly present: true;
-      /** Borrowed source Event, distinct from every projected accumulator. */
-      readonly latest: Event;
-    }
-);
+    /** A latest source event is present, including an event valued undefined. */
+    readonly present: true
+
+    /** Borrowed source Event, distinct from every projected accumulator. */
+    readonly latest: Event
+  }
+)
 
 /** Legacy or boundary-aware decoded data admitted for one fresh Store/session. */
 export type PositionedStoreRestoreSeed<Event, Position, Values extends readonly unknown[]> =
   | {
-      /** Legacy ordinary-restore seed. */
-      readonly after: Position;
-      /** Own latest source-event property; undefined remains a present event. */
-      readonly latest: Event;
-      /** One decoded accumulator per target policy, in matching tuple order. */
-      readonly values: Values;
-    }
+    /** Legacy ordinary-restore seed. */
+    readonly after: Position
+
+    /** Own latest source-event property; undefined remains a present event. */
+    readonly latest: Event
+
+    /** One decoded accumulator per target policy, in matching tuple order. */
+    readonly values: Values
+  }
   | {
-      /** Continuation boundary; an initial anchor creates no event or fold receipt. */
-      readonly boundary: {
-        /** Initial is a real provider anchor; event follows an actual completed event. */
-        readonly kind: "event" | "initial";
-        /** Own-property presence is meaningful even when Position is undefined. */
-        readonly after: Position;
-      };
-      /** Present false omits the committed base; present true requires an own value, including undefined. */
-      readonly base:
-        | {
-            /** Preserve the target-authored base without importing a source value. */
-            readonly present: false;
-          }
-        | {
-            /** Import the committed source base. */
-            readonly present: true;
-            /** Own value property; undefined is a present base. */
-            readonly value: Event;
-          };
-      /** One decoded accumulator per target policy, in matching tuple order. */
-      readonly values: Values;
-    };
+    /** Continuation boundary; an initial anchor creates no event or fold receipt. */
+    readonly boundary: {
+      /** Initial is a real provider anchor; event follows an actual completed event. */
+      readonly kind: 'event' | 'initial'
+
+      /** Own-property presence is meaningful even when Position is undefined. */
+      readonly after: Position
+    }
+
+    /** Present false omits the committed base; present true requires an own value, including undefined. */
+    readonly base:
+      | {
+        /** Preserve the target-authored base without importing a source value. */
+        readonly present: false
+      }
+      | {
+        /** Import the committed source base. */
+        readonly present: true
+
+        /** Own value property; undefined is a present base. */
+        readonly value: Event
+      }
+
+    /** One decoded accumulator per target policy, in matching tuple order. */
+    readonly values: Values
+  }
 
 /** Genuine dormant source Store and its seeded, shared native projections. */
 export interface PositionedStoreRestoration<Event, Values extends readonly unknown[]> {
   /** Actual Store belonging to this reader/session; all returned views share it. */
-  readonly source: StreamStore<Event>;
+  readonly source: StreamStore<Event>
+
   /** Independent folds over source, seeded without opening or prefix replay. */
   readonly projections: {
-    readonly [Index in keyof Values]: import("./projection.ts").Projection<Values[Index]>;
-  };
+    readonly [Index in keyof Values]: import('./projection.ts').Projection<Values[Index]>;
+  }
+
   /** Original child-session resource completion, separate from claim and graph/context retirement. */
-  readonly retired: Promise<void>;
+  readonly retired: Promise<void>
+
   /**
    * Open this reader once after its admitted boundary, returning source unchanged.
    * @throws TypeError for repeated activation or stale session/reader authority.
    */
-  activate(): StreamStore<Event>;
+  activate(): StreamStore<Event>
+
   /**
    * Revoke this group and release its reader once. Native retirement joins actual
    * async iterator cleanup; this synchronous return is not physical completion.
    */
-  discard(): void;
+  discard(): void
 }
 
-type PositionedStorePolicyValue<Event, Policy> =
-  Policy extends import("./projection.ts").AccumulatePolicy
+type PositionedStorePolicyValue<Event, Policy>
+  = Policy extends import('./projection.ts').AccumulatePolicy
     ? readonly Event[]
-    : Policy extends import("./projection.ts").ReducePolicy<Event, infer Value>
+    : Policy extends import('./projection.ts').ReducePolicy<Event, infer Value>
       ? Value
-      : never;
+      : never
 
 /** @internal Tuple value relation used by the public Store restoration signature. */
 export type PositionedStorePolicyValues<
   Event,
-  Policies extends readonly import("./projection.ts").ProjectionPolicy<Event, any>[],
+  Policies extends readonly import('./projection.ts').ProjectionPolicy<Event, any>[],
 > = {
   readonly [Index in keyof Policies]: PositionedStorePolicyValue<Event, Policies[Index]>;
-};
+}
 
 /** @internal Tuple value relation used by non-pulling Store capture. */
 export type PositionedStoreProjectionValues<
-  Projections extends readonly import("./projection.ts").Projection<any>[],
+  Projections extends readonly import('./projection.ts').Projection<any>[],
 > = {
   readonly [
-    Index in keyof Projections
-  ]: Projections[Index] extends import("./projection.ts").Projection<infer Value> ? Value : never;
-};
+  Index in keyof Projections
+  ]: Projections[Index] extends import('./projection.ts').Projection<infer Value> ? Value : never;
+}
 
 /**
  * Provider-backed source contract for a positioned stream.
@@ -973,7 +1009,8 @@ export interface PositionedStreamSource<Input, Value, Position, Reader> {
   readonly open: (
     input: Input,
     options: PositionedStreamOpenOptions<Position, Reader>,
-  ) => AsyncIterable<PositionedStreamEvent<Position, Value>>;
+  ) => AsyncIterable<PositionedStreamEvent<Position, Value>>
+
   /**
    * Acquires a reader for automatic resumption from the existing decoded checkpoint.
    * The request contains exactly the stream input, checkpoint, and effective acquisition
@@ -982,10 +1019,11 @@ export interface PositionedStreamSource<Input, Value, Position, Reader> {
    * original cause, including undefined. The declaration factory does not call this hook.
    */
   readonly acquireReader?: (request: {
-    readonly input: Input;
-    readonly checkpoint: PositionedStoreRestoreSeed<Value, Position, readonly unknown[]>;
-    readonly signal: AbortSignal;
-  }) => Promise<{ readonly reader: Reader }>;
+    readonly input: Input
+    readonly checkpoint: PositionedStoreRestoreSeed<Value, Position, readonly unknown[]>
+    readonly signal: AbortSignal
+  }) => Promise<{ readonly reader: Reader }>
+
   /**
    * Reports a real exclusive starting boundary for this opening. Aeolia calls
    * this with the same input and options as open, after validating its iterable
@@ -994,7 +1032,8 @@ export interface PositionedStreamSource<Input, Value, Position, Reader> {
   readonly initialBoundary?: (
     input: Input,
     options: PositionedStreamOpenOptions<Position, Reader>,
-  ) => { readonly available: false } | { readonly available: true; readonly after: Position };
+  ) => { readonly available: false } | { readonly available: true, readonly after: Position }
+
   /**
    * Reports the genuine invalidation signal and any already-issued immutable
    * expiry for this exact reservation. Required-transfer restoration needs this
@@ -1006,7 +1045,8 @@ export interface PositionedStreamSource<Input, Value, Position, Reader> {
     reader: Reader,
     after: Position,
     seed: unknown,
-  ) => { readonly signal: AbortSignal; readonly expiresAt?: number };
+  ) => { readonly signal: AbortSignal, readonly expiresAt?: number }
+
   /** Authenticates a provider reservation and target seed before dormant issuance. */
   readonly validateReader: (
     input: Input,
@@ -1014,20 +1054,23 @@ export interface PositionedStreamSource<Input, Value, Position, Reader> {
     after: Position,
     checkpoint: PositionedProjectionCheckpoint<unknown, Position> | undefined,
     seed: unknown,
-  ) => boolean;
+  ) => boolean
+
   /** Rechecks the admitted target reservation and seed without consulting its source checkpoint. */
   readonly isReaderCurrent: (
     input: Input,
     reader: Reader,
     after: Position,
     seed: unknown,
-  ) => boolean;
+  ) => boolean
+
   /** Acknowledges one authentic native successful-fold receipt. */
   readonly acknowledge: (
     input: Input,
     reader: Reader,
     receipt: PositionedFoldReceipt<Position>,
-  ) => void;
+  ) => void
+
   /**
    * Releases this provider reader once when its native owner is discarded or closed.
    * Primitive returns, including undefined, are ignored. Object and function results
@@ -1035,21 +1078,25 @@ export interface PositionedStreamSource<Input, Value, Position, Reader> {
    * are not assimilated. Promise rejection remains cleanup failure. If intrinsic observation
    * fails, retirement remains incomplete.
    */
-  readonly releaseReader: (input: Input, reader: Reader) => unknown;
+  readonly releaseReader: (input: Input, reader: Reader) => unknown
 }
 
 /** Input accepted by createPositionedStream. */
 export interface CreatePositionedStreamInput<Input, Value, Key extends string, Position, Reader> {
   /** Human-readable operation name used in diagnostics. */
-  readonly name: string;
+  readonly name: string
+
   /** Derives the existing stream-store key; positioned state adds no key dimension. */
-  readonly key: (input: Input) => Key;
+  readonly key: (input: Input) => Key
+
   /** Provider source captured by the native declaration factory. */
-  readonly source: PositionedStreamSource<Input, Value, Position, Reader>;
+  readonly source: PositionedStreamSource<Input, Value, Position, Reader>
+
   /** Whether committed store values are eligible for snapshots. */
-  readonly snapshot?: boolean;
+  readonly snapshot?: boolean
+
   /** Equality used by the existing stream store. */
-  readonly equals?: (a: NoInfer<Value>, b: NoInfer<Value>) => boolean;
+  readonly equals?: (a: NoInfer<Value>, b: NoInfer<Value>) => boolean
 }
 
 /** Native declaration for an ordered stream whose positions are provider-defined. */
@@ -1061,9 +1108,10 @@ export interface PositionedStreamDefinition<
   Reader = unknown,
 > extends CreatePositionedStreamInput<Input, Value, Key, Position, Reader> {
   /** Discriminator identifying this declaration as a positioned stream. */
-  readonly kind: "positioned-stream";
+  readonly kind: 'positioned-stream'
+
   /** Internal stream-store adapter; callers should use the native factory. */
-  readonly open: (input: Input, options: OpenOptions) => AsyncIterable<Value>;
+  readonly open: (input: Input, options: OpenOptions) => AsyncIterable<Value>
 }
 
 export type NativeStreamDefinition<
@@ -1074,45 +1122,45 @@ export type NativeStreamDefinition<
   Reader = unknown,
 > =
   | StreamDefinition<Input, Value, Key>
-  | PositionedStreamDefinition<Input, Value, Key, Position, Reader>;
+  | PositionedStreamDefinition<Input, Value, Key, Position, Reader>
 
 export function isCreatePositionedStreamInput(
   value: unknown,
 ): value is CreatePositionedStreamInput<unknown, unknown, string, unknown, unknown> {
   if (
-    !isNamedDeclaration(value) ||
-    !isObject(value) ||
-    !("key" in value) ||
-    typeof value.key !== "function"
+    !isNamedDeclaration(value)
+    || !isObject(value)
+    || !('key' in value)
+    || typeof value.key !== 'function'
   )
-    return false;
+    return false
 
-  if (!("source" in value) || !isObject(value.source)) return false;
+  if (!('source' in value) || !isObject(value.source)) return false
   const source = value.source as Partial<
     PositionedStreamSource<unknown, unknown, unknown, unknown>
-  >;
+  >
 
   return (
-    typeof source.open === "function" &&
-    typeof source.validateReader === "function" &&
-    typeof source.isReaderCurrent === "function" &&
-    typeof source.acknowledge === "function" &&
-    typeof source.releaseReader === "function" &&
-    (source.acquireReader === undefined || typeof source.acquireReader === "function") &&
-    matchesOptions(value, valueSemanticsChecks)
-  );
+    typeof source.open === 'function'
+    && typeof source.validateReader === 'function'
+    && typeof source.isReaderCurrent === 'function'
+    && typeof source.acknowledge === 'function'
+    && typeof source.releaseReader === 'function'
+    && (source.acquireReader === undefined || typeof source.acquireReader === 'function')
+    && matchesOptions(value, valueSemanticsChecks)
+  )
 }
 
 export function isPositionedStreamDefinition(
   value: unknown,
 ): value is PositionedStreamDefinition<unknown, unknown, string, unknown, unknown> {
   return (
-    isCreatePositionedStreamInput(value) &&
-    "kind" in value &&
-    value.kind === "positioned-stream" &&
-    "open" in value &&
-    typeof value.open === "function"
-  );
+    isCreatePositionedStreamInput(value)
+    && 'kind' in value
+    && value.kind === 'positioned-stream'
+    && 'open' in value
+    && typeof value.open === 'function'
+  )
 }
 
 /**
@@ -1126,36 +1174,36 @@ export function isPositionedStreamDefinition(
  */
 export interface Affected<I> {
   /** Runtime marker identifying this value as a mutation effect. */
-  readonly [affectedBrand]: true;
+  readonly [affectedBrand]: true
 
   /** Query whose keyed store is invalidated, revalidated, or predicted. */
-  readonly query: QueryDefinition<any, any, any, any>;
+  readonly query: QueryDefinition<any, any, any, any>
 
   /** Maps mutation input to the query input when the affected query needs one. */
-  readonly select: (input: I) => unknown;
+  readonly select: (input: I) => unknown
 
   /** Settled effect; omitted input specs are normalized to `"invalidate"`. */
-  readonly on: "invalidate" | "revalidate";
+  readonly on: 'invalidate' | 'revalidate'
 
   /** Optional optimistic value producer. */
-  readonly optimistic?: (current: unknown, input: I) => unknown;
+  readonly optimistic?: (current: unknown, input: I) => unknown
 }
 
 export function isAffected(value: unknown): value is Affected<unknown> {
   return (
-    isObject(value) &&
-    affectedBrand in value &&
-    value[affectedBrand] === true &&
-    "query" in value &&
-    isQueryDefinition(value.query) &&
-    "select" in value &&
-    typeof value.select === "function" &&
-    "on" in value &&
-    (value.on === "invalidate" || value.on === "revalidate") &&
-    (!("optimistic" in value) ||
-      value.optimistic === undefined ||
-      typeof value.optimistic === "function")
-  );
+    isObject(value)
+    && affectedBrand in value
+    && value[affectedBrand] === true
+    && 'query' in value
+    && isQueryDefinition(value.query)
+    && 'select' in value
+    && typeof value.select === 'function'
+    && 'on' in value
+    && (value.on === 'invalidate' || value.on === 'revalidate')
+    && (!('optimistic' in value)
+      || value.optimistic === undefined
+      || typeof value.optimistic === 'function')
+  )
 }
 
 /** Type-safe specification for an effect created by {@link affects}. */
@@ -1180,44 +1228,44 @@ export type AffectSpec<MI, QI, T> = {
    *
    * @defaultValue `"invalidate"`
    */
-  readonly on?: "invalidate" | "revalidate";
+  readonly on?: 'invalidate' | 'revalidate'
 
   /**
    * Optional optimistic value producer applied until the mutation fails or a
    * later accepted query landing reconciles its successful result.
    */
-  readonly optimistic?: (current: T | undefined, input: MI) => T;
+  readonly optimistic?: (current: T | undefined, input: MI) => T
 } & ([QI] extends [void]
   ? {
       /** Optional selector for a query with no input value. */
-      readonly select?: (input: MI) => QI;
+      readonly select?: (input: MI) => QI
     }
   : {
       /** Maps mutation input to the affected query input. */
-      readonly select: (input: MI) => QI;
-    });
+      readonly select: (input: MI) => QI
+    })
 
 /** Checks the optional selector form; its input type is only known to TypeScript. */
 export function isAffectSpec(value: unknown): value is AffectSpec<unknown, void, unknown> {
   return (
-    isObject(value) &&
-    typeof value !== "function" &&
-    !Array.isArray(value) &&
-    (!("on" in value) ||
-      value.on === undefined ||
-      value.on === "invalidate" ||
-      value.on === "revalidate") &&
-    (!("select" in value) || value.select === undefined || typeof value.select === "function") &&
-    (!("optimistic" in value) ||
-      value.optimistic === undefined ||
-      typeof value.optimistic === "function")
-  );
+    isObject(value)
+    && typeof value !== 'function'
+    && !Array.isArray(value)
+    && (!('on' in value)
+      || value.on === undefined
+      || value.on === 'invalidate'
+      || value.on === 'revalidate')
+    && (!('select' in value) || value.select === undefined || typeof value.select === 'function')
+    && (!('optimistic' in value)
+      || value.optimistic === undefined
+      || typeof value.optimistic === 'function')
+  )
 }
 
 /** Input used to declare an authoritative mutation and its query effects. */
 export interface CreateMutationInput<I, R> {
   /** Human-readable operation name used in diagnostics and test records. */
-  readonly name: string;
+  readonly name: string
 
   /**
    * Backend callback that performs the authoritative mutation.
@@ -1230,38 +1278,38 @@ export interface CreateMutationInput<I, R> {
    * success does not validate the predicted value. On failure the graph
    * removes that mutation's predictions and leaves settled effects unapplied.
    */
-  readonly run: (input: I, options: CallContext) => Promise<R>;
+  readonly run: (input: I, options: CallContext) => Promise<R>
 
   /** Query effects to prepare before the call and settle after success. */
-  readonly affects: readonly Affected<I>[];
+  readonly affects: readonly Affected<I>[]
 }
 
 export function isCreateMutationInput(
   value: unknown,
 ): value is CreateMutationInput<unknown, unknown> {
   if (
-    !isNamedDeclaration(value) ||
-    !("run" in value) ||
-    typeof value.run !== "function" ||
-    !("affects" in value) ||
-    !Array.isArray(value.affects)
+    !isNamedDeclaration(value)
+    || !('run' in value)
+    || typeof value.run !== 'function'
+    || !('affects' in value)
+    || !Array.isArray(value.affects)
   )
-    return false;
+    return false
 
-  for (const effect of value.affects) if (!isAffected(effect)) return false;
-  return true;
+  for (const effect of value.affects) if (!isAffected(effect)) return false
+  return true
 }
 
 /** An immutable declaration of a mutation operation. */
 export interface MutationDefinition<I, R> extends CreateMutationInput<I, R> {
   /** Discriminator identifying this declaration as a mutation. */
-  readonly kind: "mutation";
+  readonly kind: 'mutation'
 }
 
 export function isMutationDefinition(
   value: unknown,
 ): value is MutationDefinition<unknown, unknown> {
-  return isCreateMutationInput(value) && "kind" in value && value.kind === "mutation";
+  return isCreateMutationInput(value) && 'kind' in value && value.kind === 'mutation'
 }
 
 /**
@@ -1271,7 +1319,7 @@ export function isMutationDefinition(
  */
 export interface MutationOptions {
   /** Caller-owned signal that cancels the mutation callback. */
-  readonly abortSignal?: AbortSignal;
+  readonly abortSignal?: AbortSignal
 
   /**
    * Per-key optimistic producers.
@@ -1286,111 +1334,114 @@ export interface MutationOptions {
    * Mutation success does not validate the predicted value. Effects still
    * apply only to existing, non-collected stores.
    */
-  readonly optimistic?: ReadonlyMap<StoreKey, (current: unknown, input: unknown) => unknown>;
+  readonly optimistic?: ReadonlyMap<StoreKey, (current: unknown, input: unknown) => unknown>
 }
 
 function isOptimisticMap(
   value: unknown,
   afterRead?: () => void,
   cleanup?: (action: () => void) => void,
-): value is NonNullable<MutationOptions["optimistic"]> {
-  if (!isObject(value)) return false;
+): value is NonNullable<MutationOptions['optimistic']> {
+  if (!isObject(value)) return false
   const read = (target: object, key: PropertyKey): unknown => {
-    const result: unknown = Reflect.get(target, key);
+    const result: unknown = Reflect.get(target, key)
 
-    afterRead?.();
-    return result;
-  };
-  const size = read(value, "size");
+    afterRead?.()
+    return result
+  }
+  const size = read(value, 'size')
 
-  if (typeof size !== "number" || !Number.isInteger(size) || size < 0) return false;
+  if (typeof size !== 'number' || !Number.isInteger(size) || size < 0) return false
 
-  for (const key of ["get", "has", "forEach", "entries", "keys", "values"] as const) {
-    if (typeof read(value, key) !== "function") return false;
+  for (const key of ['get', 'has', 'forEach', 'entries', 'keys', 'values'] as const) {
+    if (typeof read(value, key) !== 'function') return false
   }
 
-  const factory = read(value, Symbol.iterator);
+  const factory = read(value, Symbol.iterator)
 
-  if (typeof factory !== "function") return false;
-  const iterator: unknown = Reflect.apply(factory, value, []);
+  if (typeof factory !== 'function') return false
+  const iterator: unknown = Reflect.apply(factory, value, [])
 
   if (!isObject(iterator)) {
-    afterRead?.();
-    throw new TypeError("The optimistic map iterator is not an object.");
+    afterRead?.()
+    throw new TypeError('The optimistic map iterator is not an object.')
   }
 
-  let needsClose = true;
+  let needsClose = true
   const close = (): void => {
-    if (!needsClose) return;
-    needsClose = false;
+    if (!needsClose) return
+    needsClose = false
     const action = (): void => {
-      const closeMethod: unknown = Reflect.get(iterator, "return");
+      const closeMethod: unknown = Reflect.get(iterator, 'return')
 
-      if (closeMethod === undefined || closeMethod === null) return;
+      if (closeMethod === undefined || closeMethod === null) return
       const result: unknown = Reflect.apply(
         closeMethod as (...args: never[]) => unknown,
         iterator,
         [],
-      );
+      )
 
       if (!isObject(result))
-        throw new TypeError("The optimistic map iterator return is not an object.");
-    };
+        throw new TypeError('The optimistic map iterator return is not an object.')
+    }
 
-    if (cleanup === undefined) action();
-    else cleanup(action);
-  };
+    if (cleanup === undefined) action()
+    else cleanup(action)
+  }
 
   try {
-    afterRead?.();
-    const next = read(iterator, "next");
+    afterRead?.()
+    const next = read(iterator, 'next')
 
     for (;;) {
-      const step: unknown = Reflect.apply(next as (...args: never[]) => unknown, iterator, []);
+      const step: unknown = Reflect.apply(next as (...args: never[]) => unknown, iterator, [])
 
-      afterRead?.();
+      afterRead?.()
 
       if (!isObject(step))
-        throw new TypeError("The optimistic map iterator result is not an object.");
+        throw new TypeError('The optimistic map iterator result is not an object.')
 
-      if (read(step, "done")) {
-        needsClose = false;
-        return true;
+      if (read(step, 'done')) {
+        needsClose = false
+        return true
       }
 
-      const entry = read(step, "value");
+      const entry = read(step, 'value')
 
       if (
-        !Array.isArray(entry) ||
-        read(entry, "length") !== 2 ||
-        !isStoreKey(read(entry, 0)) ||
-        typeof read(entry, 1) !== "function"
+        !Array.isArray(entry)
+        || read(entry, 'length') !== 2
+        || !isStoreKey(read(entry, 0))
+        || typeof read(entry, 1) !== 'function'
       ) {
         try {
-          close();
-        } catch (error) {
+          close()
+        }
+        catch (error) {
           // An owned close failure cannot replace the invalid-options result.
-          if (cleanup === undefined) throw error;
+          if (cleanup === undefined) throw error
         }
 
-        return false;
+        return false
       }
     }
-  } catch (error) {
+  }
+  catch (error) {
     try {
-      close();
-    } catch {
+      close()
+    }
+    catch {
       // A validation failure keeps its original cause.
     }
 
-    throw error;
+    throw error
   }
 }
 
 const mutationOptionChecks = Object.entries({
   abortSignal: isAbortSignal,
   optimistic: isOptimisticMap,
-} satisfies Record<keyof MutationOptions, (value: unknown) => boolean>);
+} satisfies Record<keyof MutationOptions, (value: unknown) => boolean>)
 
 /** Validates mutation options and every supplied optimistic producer. */
 export function isMutationOptions(
@@ -1398,7 +1449,7 @@ export function isMutationOptions(
   afterRead?: () => void,
   cleanup?: (action: () => void) => void,
 ): value is MutationOptions {
-  return matchesOptions(value, mutationOptionChecks, afterRead, cleanup);
+  return matchesOptions(value, mutationOptionChecks, afterRead, cleanup)
 }
 
 /** Any executable query, mutation, or stream declaration. */
@@ -1406,43 +1457,43 @@ export type OperationDefinition =
   | QueryDefinition<any, any, any, any>
   | MutationDefinition<any, any>
   | StreamDefinition<any, any, any>
-  | PositionedStreamDefinition<any, any, any, any, any>;
+  | PositionedStreamDefinition<any, any, any, any, any>
 
 export function isOperationDefinition(value: unknown): value is OperationDefinition {
-  if (!isObject(value) || !("kind" in value)) return false;
+  if (!isObject(value) || !('kind' in value)) return false
 
   switch (value.kind) {
-    case "query":
-      return isQueryDefinition(value);
-    case "mutation":
-      return isMutationDefinition(value);
-    case "stream":
-      return isStreamDefinition(value);
-    case "positioned-stream":
-      return isPositionedStreamDefinition(value);
+    case 'query':
+      return isQueryDefinition(value)
+    case 'mutation':
+      return isMutationDefinition(value)
+    case 'stream':
+      return isStreamDefinition(value)
+    case 'positioned-stream':
+      return isPositionedStreamDefinition(value)
     default:
-      return false;
+      return false
   }
 }
 
 // Tree admission keeps comparator and acquisition arguments opaque, including never-valued streams.
-type ContractStreamDefinition = Omit<StreamDefinition<any, any, any>, "equals"> & {
-  readonly equals?: (a: never, b: never) => boolean;
-};
+type ContractStreamDefinition = Omit<StreamDefinition<any, any, any>, 'equals'> & {
+  readonly equals?: (a: never, b: never) => boolean
+}
 type ContractPositionedStreamDefinition = Omit<
   PositionedStreamDefinition<any, any, any, any, any>,
-  "equals" | "source"
+  'equals' | 'source'
 > & {
-  readonly equals?: (a: never, b: never) => boolean;
+  readonly equals?: (a: never, b: never) => boolean
   readonly source: Omit<
-    Extract<OperationDefinition, { readonly kind: "positioned-stream" }>["source"],
-    "acquireReader"
+    Extract<OperationDefinition, { readonly kind: 'positioned-stream' }>['source'],
+    'acquireReader'
   > & {
-    readonly acquireReader?: (request: never) => Promise<{ readonly reader: unknown }>;
-  };
-};
+    readonly acquireReader?: (request: never) => Promise<{ readonly reader: unknown }>
+  }
+}
 
-declare const positionedStreamMemberTypeBrand: unique symbol;
+declare const positionedStreamMemberTypeBrand: unique symbol
 
 /** Callable graph member whose position and reader types come from its declaration. */
 export type PositionedStreamMember<Input, Value, Position, Reader> = ((
@@ -1450,10 +1501,10 @@ export type PositionedStreamMember<Input, Value, Position, Reader> = ((
   options?: ValueOptions<Value>,
 ) => StreamStore<Value>) & {
   readonly [positionedStreamMemberTypeBrand]?: {
-    readonly position: Position;
-    readonly reader: Reader;
-  };
-};
+    readonly position: Position
+    readonly reader: Reader
+  }
+}
 
 /**
  * A nested, named operation and store declaration tree.
@@ -1469,16 +1520,16 @@ export type OperationTree = {
     | ContractStreamDefinition
     | ContractPositionedStreamDefinition
     | StoreDefinition<any>
-    | OperationTree;
-};
+    | OperationTree
+}
 
 /** Input accepted by {@link defineContract}. */
 export interface DefineContractInput<T extends OperationTree> {
   /** Stable namespace used to identify compatible realm snapshots. */
-  readonly namespace: string;
+  readonly namespace: string
 
   /** Nested operation and store declarations exposed by the contract. */
-  readonly operations: T;
+  readonly operations: T
 }
 
 /**
@@ -1491,16 +1542,16 @@ export interface DefineContractInput<T extends OperationTree> {
 export interface Contract<T extends OperationTree = OperationTree> extends DefineContractInput<T> {}
 
 type BrandedOperationOptions<Options extends object> = Options & {
-  readonly [queryOptionsBrand]: true;
-};
+  readonly [queryOptionsBrand]: true
+}
 
 type QueryProgressOf<D> = D extends {
-  readonly fetch: (input: any, options: infer Options) => any;
+  readonly fetch: (input: any, options: infer Options) => any
 }
   ? Options extends { readonly reportProgress: (value: infer P) => void }
     ? P
     : never
-  : never;
+  : never
 
 /**
  * Maps one declaration or nested declaration tree to its graph API member.
@@ -1510,33 +1561,33 @@ type QueryProgressOf<D> = D extends {
  * inputless query or mutation, a branded options object may be passed first;
  * an optional second options object overrides matching branded fields.
  */
-export type MemberOf<D> =
-  D extends QueryDefinition<infer I, infer T, any, any>
-    ? ((input: I, options?: StoreOptions<T>) => QueryStore<T, QueryProgressOf<D>>) &
-        ([I] extends [void | undefined]
-          ? (() => QueryStore<T, QueryProgressOf<D>>) &
-              ((
-                options: BrandedOperationOptions<StoreOptions<T>>,
-              ) => QueryStore<T, QueryProgressOf<D>>)
-          : {}) &
-        ([I] extends [void | undefined]
-          ? (
-              options: BrandedOperationOptions<StoreOptions<T>>,
-              overrides?: StoreOptions<T>,
-            ) => QueryStore<T, QueryProgressOf<D>>
-          : {})
+export type MemberOf<D>
+  = D extends QueryDefinition<infer I, infer T, any, any>
+    ? ((input: I, options?: StoreOptions<T>) => QueryStore<T, QueryProgressOf<D>>)
+    & ([I] extends [void | undefined]
+      ? (() => QueryStore<T, QueryProgressOf<D>>)
+      & ((
+        options: BrandedOperationOptions<StoreOptions<T>>,
+      ) => QueryStore<T, QueryProgressOf<D>>)
+      : {})
+    & ([I] extends [void | undefined]
+      ? (
+          options: BrandedOperationOptions<StoreOptions<T>>,
+          overrides?: StoreOptions<T>,
+        ) => QueryStore<T, QueryProgressOf<D>>
+      : {})
     : D extends MutationDefinition<infer I, infer R>
-      ? ((input: I, options?: MutationOptions) => Promise<R>) &
-          ([I] extends [void | undefined]
-            ? (() => Promise<R>) &
-                ((options: BrandedOperationOptions<MutationOptions>) => Promise<R>)
-            : {}) &
-          ([I] extends [void | undefined]
-            ? (
-                options: BrandedOperationOptions<MutationOptions>,
-                overrides?: MutationOptions,
-              ) => Promise<R>
-            : {})
+      ? ((input: I, options?: MutationOptions) => Promise<R>)
+      & ([I] extends [void | undefined]
+        ? (() => Promise<R>)
+        & ((options: BrandedOperationOptions<MutationOptions>) => Promise<R>)
+        : {})
+      & ([I] extends [void | undefined]
+        ? (
+            options: BrandedOperationOptions<MutationOptions>,
+            overrides?: MutationOptions,
+          ) => Promise<R>
+        : {})
       : D extends PositionedStreamDefinition<infer I, infer T, infer _K, infer P, infer R>
         ? PositionedStreamMember<I, T, P, R>
         : D extends StreamDefinition<infer I, infer T, any>
@@ -1545,15 +1596,15 @@ export type MemberOf<D> =
             ? () => Store<T>
             : D extends OperationTree
               ? { readonly [K in keyof D]: MemberOf<D[K]> }
-              : never;
+              : never
 
 /** The recursively generated API shape exposed by {@link Graph.api}. */
-export type ContractApi<C extends Contract> =
-  C extends Contract<infer T> ? { readonly [K in keyof T]: MemberOf<T[K]> } : never;
+export type ContractApi<C extends Contract>
+  = C extends Contract<infer T> ? { readonly [K in keyof T]: MemberOf<T[K]> } : never
 
 /** Extracts query and stream key patterns from a declaration tree. */
-export type StorePatterns<D> =
-  D extends QueryDefinition<any, any, infer K, any>
+export type StorePatterns<D>
+  = D extends QueryDefinition<any, any, infer K, any>
     ? K
     : D extends PositionedStreamDefinition<infer _I, infer _T, infer K, infer _P, infer _R>
       ? K
@@ -1563,27 +1614,27 @@ export type StorePatterns<D> =
           ? never
           : D extends object
             ? { readonly [P in keyof D]: StorePatterns<D[P]> }[keyof D]
-            : never;
+            : never
 
 /** Extracts declared store names from a declaration tree. */
-export type StoreNames<D> =
-  D extends StoreDefinition<any, infer N>
+export type StoreNames<D>
+  = D extends StoreDefinition<any, infer N>
     ? N
     : D extends OperationDefinition | ContractStreamDefinition | ContractPositionedStreamDefinition
       ? never
       : D extends object
         ? { readonly [P in keyof D]: StoreNames<D[P]> }[keyof D]
-        : never;
+        : never
 
 /** Extracts declared store definitions from a declaration tree. */
-export type DeclaredStores<D> =
-  D extends StoreDefinition<infer T, infer N>
+export type DeclaredStores<D>
+  = D extends StoreDefinition<infer T, infer N>
     ? StoreDefinition<T, N>
     : D extends OperationDefinition | ContractStreamDefinition | ContractPositionedStreamDefinition
       ? never
       : D extends object
         ? { readonly [P in keyof D]: DeclaredStores<D[P]> }[keyof D]
-        : never;
+        : never
 
 /**
  * The declared store names that collide with a query or stream key pattern.
@@ -1591,7 +1642,7 @@ export type DeclaredStores<D> =
  * This helper is used by {@link NoCollision} and is generally useful only in
  * type-level contract diagnostics.
  */
-export type Colliding<D> = Extract<StoreNames<D>, StorePatterns<D>>;
+export type Colliding<D> = Extract<StoreNames<D>, StorePatterns<D>>
 
 /**
  * A compile-time guard against declared store/key-pattern collisions.
@@ -1604,19 +1655,19 @@ export type NoCollision<T> = [Colliding<T>] extends [never]
   ? unknown
   : {
       readonly [
-        K in `AEOLIA: declared store name collides with a query key pattern: ${Colliding<T> &
-          string}`
+      K in `AEOLIA: declared store name collides with a query key pattern: ${Colliding<T>
+      & string}`
       ]: never;
-    };
+    }
 
 type KeyedStoreEntry<P extends string, V> = {
-  readonly pattern: P;
-  readonly value: V;
-};
+  readonly pattern: P
+  readonly value: V
+}
 
 /** Flattens a declaration tree into key-pattern/value pairs; mutations yield no pair. */
-export type KeyedStores<D> =
-  D extends QueryDefinition<any, infer T, infer K, any>
+export type KeyedStores<D>
+  = D extends QueryDefinition<any, infer T, infer K, any>
     ? KeyedStoreEntry<K, T>
     : D extends PositionedStreamDefinition<infer _I, infer T, infer K, infer _P, infer _R>
       ? KeyedStoreEntry<K, T>
@@ -1628,7 +1679,7 @@ export type KeyedStores<D> =
             ? never
             : D extends object
               ? { readonly [P in keyof D]: KeyedStores<D[P]> }[keyof D]
-              : never;
+              : never
 
 /**
  * Resolves a known contract key to the value type of its matching store.
@@ -1636,16 +1687,16 @@ export type KeyedStores<D> =
  * Wide (`string`) patterns intentionally do not claim arbitrary keys, so a
  * key can still fall back to `Store<unknown>` through {@link StoreAt}.
  */
-export type Matching<C extends Contract, K extends string> =
-  KeyedStores<C["operations"]> extends infer E
-    ? E extends { readonly pattern: infer P; readonly value: infer V }
+export type Matching<C extends Contract, K extends string>
+  = KeyedStores<C['operations']> extends infer E
+    ? E extends { readonly pattern: infer P, readonly value: infer V }
       ? string extends P
         ? never
         : K extends P
           ? Store<V>
           : never
       : never
-    : never;
+    : never
 
 /**
  * The statically known store type at a key.
@@ -1656,19 +1707,19 @@ export type Matching<C extends Contract, K extends string> =
  */
 export type StoreAt<C extends Contract, K extends string> = [Matching<C, K>] extends [never]
   ? Store<unknown>
-  : Matching<C, K>;
+  : Matching<C, K>
 
 /** Options used to create one isolated graph. */
 export interface GraphOptions<C extends Contract = Contract> {
   /** Contract whose declaration tree becomes the graph's typed API. */
-  readonly contract: C;
+  readonly contract: C
 
   /**
    * Signal whose abort disposes the graph and all graph-owned work.
    *
    * An already-aborted signal produces an already-disposed graph.
    */
-  readonly abortSignal?: AbortSignal;
+  readonly abortSignal?: AbortSignal
 
   /**
    * Idle retention period for unobserved keyed store contents, in
@@ -1685,7 +1736,7 @@ export interface GraphOptions<C extends Contract = Contract> {
    *
    * @defaultValue `300_000` (five minutes)
    */
-  readonly idleMs?: number;
+  readonly idleMs?: number
 
   /**
    * Maximum number of simultaneous optimistic predictions per store.
@@ -1694,7 +1745,7 @@ export interface GraphOptions<C extends Contract = Contract> {
    *
    * @defaultValue `64`
    */
-  readonly maxPredictions?: number;
+  readonly maxPredictions?: number
 
   /**
    * Receives non-`Fault` errors from asynchronous continuation work. A
@@ -1703,7 +1754,7 @@ export interface GraphOptions<C extends Contract = Contract> {
    * Errors thrown by graph fault observers are also reported here. Exceptions
    * thrown by this diagnostic callback are swallowed.
    */
-  readonly onUnobservedFault?: (error: unknown) => void;
+  readonly onUnobservedFault?: (error: unknown) => void
 }
 
 /**
@@ -1716,7 +1767,7 @@ export interface GraphOptions<C extends Contract = Contract> {
  */
 export interface Graph<C extends Contract = Contract> {
   /** Opaque unique identity for this graph and its callback context. */
-  readonly id: GraphId;
+  readonly id: GraphId
 
   /**
    * Whether this graph has not been logically revoked by disposal or retirement.
@@ -1724,7 +1775,7 @@ export interface Graph<C extends Contract = Contract> {
    * This is a nonreactive observation. A false value does not mean that owned
    * cleanup, a transport, or an external mutation has finished.
    */
-  readonly active: boolean;
+  readonly active: boolean
 
   /**
    * Monotonic identity for the graph's current state epoch.
@@ -1733,10 +1784,10 @@ export interface Graph<C extends Contract = Contract> {
    * begins. Observe it to discard owner-bound work from an earlier graph
    * identity. The readable object itself cannot be written through this API.
    */
-  readonly resetVersion: Readable<number>;
+  readonly resetVersion: Readable<number>
 
   /** The frozen API generated recursively from the graph's contract. */
-  readonly api: ContractApi<C>;
+  readonly api: ContractApi<C>
 
   /**
    * Materializes the declared store identified by `definition.name`.
@@ -1753,8 +1804,8 @@ export interface Graph<C extends Contract = Contract> {
    * @throws A {@link TypeError} If `definition.name` is empty.
    */
   store<T, N extends string>(
-    definition: StoreDefinition<T, N> & DeclaredStores<C["operations"]>,
-  ): Store<T>;
+    definition: StoreDefinition<T, N> & DeclaredStores<C['operations']>,
+  ): Store<T>
 
   /**
    * Gets or creates the raw-namespace store at an exact logical key.
@@ -1771,7 +1822,7 @@ export interface Graph<C extends Contract = Contract> {
    * @throws A {@link TypeError} If `key` is empty.
    * @throws A {@link Fault} If the graph has been disposed.
    */
-  at<K extends string>(key: K): StoreAt<C, K>;
+  at<K extends string>(key: K): StoreAt<C, K>
 
   /**
    * Resets graph-owned state while preserving the graph, API, and store shells.
@@ -1803,7 +1854,7 @@ export interface Graph<C extends Contract = Contract> {
    * @throws A {@link Fault} If the graph has been disposed or writes are
    * restricted by the current reactive scope.
    */
-  reset(): Promise<void>;
+  reset(): Promise<void>
 
   /**
    * Cancels the requests, stream sessions, projection source generations and
@@ -1821,7 +1872,7 @@ export interface Graph<C extends Contract = Contract> {
    * @throws AggregateError containing synchronous failures that escape the
    * captured cancellation and cleanup actions.
    */
-  cancelPending(reason?: unknown): void;
+  cancelPending(reason?: unknown): void
 
   /**
    * Permanently disposes the graph.
@@ -1831,7 +1882,7 @@ export interface Graph<C extends Contract = Contract> {
    * Calling `dispose` again is harmless. Subsequent graph/store operations and
    * reads through held store readables fail with a `disposed` {@link Fault}.
    */
-  dispose(): void;
+  dispose(): void
 
   /**
    * Permanently disposes this graph and joins its original operations and cleanup.
@@ -1848,5 +1899,5 @@ export interface Graph<C extends Contract = Contract> {
    * @throws A {@link Fault} If the first call requires reactive writes in a
    * write-restricted scope. No retirement is admitted in that case.
    */
-  retire(): Promise<void>;
+  retire(): Promise<void>
 }

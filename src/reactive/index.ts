@@ -9,7 +9,7 @@ export {
   subscribe,
   withoutWrites,
   watch,
-} from "./api.ts";
+} from './api.ts'
 export type {
   Computed,
   ComputedOptions,
@@ -19,4 +19,4 @@ export type {
   Readable,
   SignalOptions,
   WritableSignal,
-} from "./api.ts";
+} from './api.ts'
