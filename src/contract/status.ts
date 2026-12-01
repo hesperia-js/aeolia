@@ -1,30 +1,30 @@
-import type { QueryDefinition, Readable, StoreStatus } from "./types.ts";
-import type { Fault } from "../fault.ts";
-import { graphFault, assertStoreOpen } from "./faults.ts";
-import { __internal as reactiveInternal, computed, signal } from "../reactive.ts";
-import type { QueryCaller, QueryRequest, StoreRuntime } from "./runtime.ts";
-import { finiteNonNegative } from "./runtime-validation.ts";
+import type { QueryDefinition, Readable, StoreStatus } from './types.ts'
+import type { Fault } from '../fault.ts'
+import { graphFault, assertStoreOpen } from './faults.ts'
+import { __internal as reactiveInternal, computed, signal } from '../reactive.ts'
+import type { QueryCaller, QueryRequest, StoreRuntime } from './runtime.ts'
+import { finiteNonNegative } from './runtime-validation.ts'
 
 export function isCurrentRequest<T>(runtime: StoreRuntime<T>): QueryRequest | undefined {
   for (const request of runtime.requests) {
     if (
-      !request.settled &&
-      !request.superseded &&
-      request.generation === runtime.generation &&
-      request.resetEpoch === runtime.graph.__runtime.resetEpoch
+      !request.settled
+      && !request.superseded
+      && request.generation === runtime.generation
+      && request.resetEpoch === runtime.graph.__runtime.resetEpoch
     )
-      return request;
+      return request
   }
 
-  return undefined;
+  return undefined
 }
 
 export function asWindow(value: number | undefined, fallback: number | undefined): number {
-  const result = value ?? fallback;
+  const result = value ?? fallback
 
   return result === undefined
     ? Number.POSITIVE_INFINITY
-    : finiteNonNegative(result, "revalidateAfterMs");
+    : finiteNonNegative(result, 'revalidateAfterMs')
 }
 
 export function statusFor<T>(
@@ -32,23 +32,23 @@ export function statusFor<T>(
   at = Date.now(),
   landingGeneration?: number,
 ): StoreStatus {
-  const runtime = caller.runtime;
+  const runtime = caller.runtime
 
-  assertStoreOpen(runtime);
-  const current = isCurrentRequest(runtime);
+  assertStoreOpen(runtime)
+  const current = isCurrentRequest(runtime)
 
-  if (current != null) return runtime.hasAcceptedLanding ? "revalidating" : "fetching";
-  if (!runtime.hasAcceptedLanding && runtime.failing) return "failed";
-  if (!runtime.hasAcceptedLanding) return "empty";
-  if (runtime.failing) return "failed";
-  if (runtime.invalidated) return "stale";
-  if (landingGeneration === runtime.generation) return "ready";
-  const stale =
-    runtime.invalidated ||
-    (runtime.lastLandingAt != null && at - runtime.lastLandingAt >= caller.windowMs);
+  if (current != null) return runtime.hasAcceptedLanding ? 'revalidating' : 'fetching'
+  if (!runtime.hasAcceptedLanding && runtime.failing) return 'failed'
+  if (!runtime.hasAcceptedLanding) return 'empty'
+  if (runtime.failing) return 'failed'
+  if (runtime.invalidated) return 'stale'
+  if (landingGeneration === runtime.generation) return 'ready'
+  const stale
+    = runtime.invalidated
+      || (runtime.lastLandingAt != null && at - runtime.lastLandingAt >= caller.windowMs)
 
-  if (stale) return "stale";
-  return "ready";
+  if (stale) return 'stale'
+  return 'ready'
 }
 
 export function writeCallerStatus<T>(
@@ -56,7 +56,7 @@ export function writeCallerStatus<T>(
   at = Date.now(),
   landingGeneration?: number,
 ): void {
-  caller.statusCell.set(statusFor(caller, at, landingGeneration));
+  caller.statusCell.set(statusFor(caller, at, landingGeneration))
 }
 
 export function writeAllStatuses<T>(
@@ -64,43 +64,45 @@ export function writeAllStatuses<T>(
   at = Date.now(),
   landingGeneration?: number,
 ): void {
-  const errors: unknown[] = [];
+  const errors: unknown[] = []
 
   for (const caller of runtime.callers) {
     try {
-      writeCallerStatus(caller, at, landingGeneration);
-    } catch (error) {
-      errors.push(error);
+      writeCallerStatus(caller, at, landingGeneration)
+    }
+    catch (error) {
+      errors.push(error)
     }
   }
 
-  if (errors.length === 1) throw errors[0];
-  if (errors.length > 1) throw new AggregateError(errors, "Several caller status writes failed");
+  if (errors.length === 1) throw errors[0]
+  if (errors.length > 1) throw new AggregateError(errors, 'Several caller status writes failed')
 }
 
 export function writeElapsedStatuses<T>(runtime: StoreRuntime<T>, base: number, at: number): void {
-  const errors: unknown[] = [];
+  const errors: unknown[] = []
 
   for (const caller of runtime.callers) {
-    if (!Number.isFinite(caller.windowMs) || at - base < caller.windowMs) continue;
+    if (!Number.isFinite(caller.windowMs) || at - base < caller.windowMs) continue
 
     try {
-      writeCallerStatus(caller, at);
-    } catch (error) {
-      errors.push(error);
+      writeCallerStatus(caller, at)
+    }
+    catch (error) {
+      errors.push(error)
     }
   }
 
-  if (errors.length === 1) throw errors[0];
-  if (errors.length > 1) throw new AggregateError(errors, "Several elapsed status writes failed");
+  if (errors.length === 1) throw errors[0]
+  if (errors.length > 1) throw new AggregateError(errors, 'Several elapsed status writes failed')
 }
 
 export function makePending(status: Readable<StoreStatus>): Readable<boolean> {
   return computed(() => {
-    const value = status.get();
+    const value = status.get()
 
-    return value === "fetching" || value === "revalidating";
-  });
+    return value === 'fetching' || value === 'revalidating'
+  })
 }
 
 export function createCaller<T>(
@@ -110,17 +112,17 @@ export function createCaller<T>(
   windowMs: number,
   abortSignal?: AbortSignal,
 ): QueryCaller<T> {
-  const label = `query:${query.name}:${runtime.key as string}:status`;
-  const statusCell = signal<StoreStatus>("empty", { label: `${label}:cell` });
+  const label = `query:${query.name}:${runtime.key as string}:status`
+  const statusCell = signal<StoreStatus>('empty', { label: `${label}:cell` })
   const status = computed(
     () => {
-      runtime.lifecycle.get();
-      assertStoreOpen(runtime);
-      return statusCell.get();
+      runtime.lifecycle.get()
+      assertStoreOpen(runtime)
+      return statusCell.get()
     },
     { label },
-  );
-  const pending = makePending(status);
+  )
+  const pending = makePending(status)
   const caller: QueryCaller<T> = {
     query,
     input,
@@ -130,18 +132,18 @@ export function createCaller<T>(
     status,
     pending,
     ...(abortSignal === undefined ? {} : { abortSignal }),
-  };
-  const report = (fault: Fault): void => graphFault(runtime.graph.__runtime, fault);
+  }
+  const report = (fault: Fault): void => graphFault(runtime.graph.__runtime, fault)
 
-  reactiveInternal.bindReadable(statusCell, { graphId: runtime.graph.id, reportFault: report });
-  reactiveInternal.bindReadable(status, { graphId: runtime.graph.id, reportFault: report });
-  writeCallerStatus(caller);
-  return caller;
+  reactiveInternal.bindReadable(statusCell, { graphId: runtime.graph.id, reportFault: report })
+  reactiveInternal.bindReadable(status, { graphId: runtime.graph.id, reportFault: report })
+  writeCallerStatus(caller)
+  return caller
 }
 
 export function queryIsStale<T>(caller: QueryCaller<T>): boolean {
-  const runtime = caller.runtime;
+  const runtime = caller.runtime
 
-  if (!runtime.hasAcceptedLanding || runtime.failing || runtime.invalidated) return true;
-  return runtime.lastLandingAt != null && Date.now() - runtime.lastLandingAt >= caller.windowMs;
+  if (!runtime.hasAcceptedLanding || runtime.failing || runtime.invalidated) return true
+  return runtime.lastLandingAt != null && Date.now() - runtime.lastLandingAt >= caller.windowMs
 }

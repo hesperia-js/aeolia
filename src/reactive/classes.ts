@@ -1,4 +1,4 @@
-import { readableBrand } from "./symbols.ts";
+import { readableBrand } from './symbols.ts'
 import {
   initializeComputedNode,
   initializeSignalNode,
@@ -15,7 +15,7 @@ import {
   observerTrack,
   ensureWritesAllowed,
   withLifecycleErrors,
-} from "./engine.ts";
+} from './engine.ts'
 import type {
   Computed as ComputedShape,
   ComputedOptions,
@@ -23,9 +23,9 @@ import type {
   SignalOptions,
   WritableSignal,
   Observer as ObserverShape,
-} from "./types.ts";
+} from './types.ts'
 
-declare const __AEOLIA_DEV__: boolean | undefined;
+declare const __AEOLIA_DEV__: boolean | undefined
 
 /**
  * Writable state signal with synchronous propagation.
@@ -36,7 +36,7 @@ declare const __AEOLIA_DEV__: boolean | undefined;
  */
 export class State<T> implements WritableSignal<T> {
   /** Nominal marker identifying this object as an Aeolia readable. */
-  readonly [readableBrand] = true as const;
+  readonly [readableBrand] = true as const
 
   /**
    * Create a writable state signal.
@@ -50,7 +50,7 @@ export class State<T> implements WritableSignal<T> {
    * @throws {TypeError} If `options` is not a valid signal options object.
    */
   constructor(initial: T, options: SignalOptions<T> = {}) {
-    initializeSignalNode(this, initial, options);
+    initializeSignalNode(this, initial, options)
   }
 
   /**
@@ -62,11 +62,11 @@ export class State<T> implements WritableSignal<T> {
    */
   get(): T {
     return withLifecycleErrors(() => {
-      const node = nodeFor(this);
+      const node = nodeFor(this)
 
-      if (node.kind !== "signal") throw new TypeError("Expected a Signal.State");
-      return readNode(node, true);
-    });
+      if (node.kind !== 'signal') throw new TypeError('Expected a Signal.State')
+      return readNode(node, true)
+    })
   }
 
   /**
@@ -78,11 +78,11 @@ export class State<T> implements WritableSignal<T> {
    */
   peek(): T {
     return withLifecycleErrors(() => {
-      const node = nodeFor(this);
+      const node = nodeFor(this)
 
-      if (node.kind !== "signal") throw new TypeError("Expected a Signal.State");
-      return readNode(node, false);
-    });
+      if (node.kind !== 'signal') throw new TypeError('Expected a Signal.State')
+      return readNode(node, false)
+    })
   }
 
   /**
@@ -96,11 +96,11 @@ export class State<T> implements WritableSignal<T> {
    */
   set(value: T): void {
     withLifecycleErrors(() => {
-      const node = nodeFor(this);
+      const node = nodeFor(this)
 
-      if (node.kind !== "signal") throw new TypeError("Expected a Signal.State");
-      writeNode(node, value);
-    });
+      if (node.kind !== 'signal') throw new TypeError('Expected a Signal.State')
+      writeNode(node, value)
+    })
   }
 
   /**
@@ -116,20 +116,20 @@ export class State<T> implements WritableSignal<T> {
    */
   update(next: (current: T) => T): void {
     withLifecycleErrors(() => {
-      const node = nodeFor(this);
+      const node = nodeFor(this)
 
-      if (node.kind !== "signal") throw new TypeError("Expected a Signal.State");
-      ensureWritesAllowed(node);
+      if (node.kind !== 'signal') throw new TypeError('Expected a Signal.State')
+      ensureWritesAllowed(node)
 
       if (
-        typeof __AEOLIA_DEV__ !== "undefined" &&
-        __AEOLIA_DEV__ === true &&
-        typeof next !== "function"
+        typeof __AEOLIA_DEV__ !== 'undefined'
+        && __AEOLIA_DEV__ === true
+        && typeof next !== 'function'
       )
-        throw new TypeError("AEOLIA-DEV-STATE-UPDATE: update() expects next to be a function");
+        throw new TypeError('AEOLIA-DEV-STATE-UPDATE: update() expects next to be a function')
 
-      writeNode(node, next(node.value));
-    });
+      writeNode(node, next(node.value))
+    })
   }
 }
 
@@ -144,7 +144,7 @@ export class State<T> implements WritableSignal<T> {
  */
 export class Computed<T = unknown> implements ComputedShape<T> {
   /** Nominal marker identifying this object as an Aeolia readable. */
-  readonly [readableBrand] = true as const;
+  readonly [readableBrand] = true as const
 
   /**
    * Create a lazy computed signal.
@@ -159,7 +159,7 @@ export class Computed<T = unknown> implements ComputedShape<T> {
    * @throws {TypeError} If `compute` is not callable or `options` is invalid.
    */
   constructor(compute: (this: ComputedShape<T>) => T, options: ComputedOptions<T> = {}) {
-    initializeComputedNode(this, compute, options);
+    initializeComputedNode(this, compute, options)
   }
 
   /**
@@ -171,11 +171,11 @@ export class Computed<T = unknown> implements ComputedShape<T> {
    */
   get(): T {
     return withLifecycleErrors(() => {
-      const node = nodeFor(this);
+      const node = nodeFor(this)
 
-      if (node.kind !== "computed") throw new TypeError("Expected a Signal.Computed");
-      return readNode(node, true);
-    });
+      if (node.kind !== 'computed') throw new TypeError('Expected a Signal.Computed')
+      return readNode(node, true)
+    })
   }
 
   /**
@@ -187,13 +187,14 @@ export class Computed<T = unknown> implements ComputedShape<T> {
    */
   peek(): T {
     return withLifecycleErrors(() => {
-      const node = nodeFor(this);
+      const node = nodeFor(this)
 
-      if (node.kind !== "computed") throw new TypeError("Expected a Signal.Computed");
-      return readNode(node, false);
-    });
+      if (node.kind !== 'computed') throw new TypeError('Expected a Signal.Computed')
+      return readNode(node, false)
+    })
   }
 }
+
 /**
  * Canonical Signals watcher for one-shot dependency notifications.
  *
@@ -218,7 +219,7 @@ export class Watcher {
    * this watcher.
    */
   constructor(notify: (this: Watcher) => void) {
-    initializeWatcher(this, notify);
+    initializeWatcher(this, notify)
   }
 
   /**
@@ -239,7 +240,7 @@ export class Watcher {
    * attachments.
    */
   watch(...signals: Signal<unknown>[]): void {
-    watcherWatch(this, signals);
+    watcherWatch(this, signals)
   }
 
   /**
@@ -258,7 +259,7 @@ export class Watcher {
    * detached.
    */
   unwatch(...signals: Signal<unknown>[]): void {
-    watcherUnwatch(this, signals);
+    watcherUnwatch(this, signals)
   }
 
   /**
@@ -269,7 +270,7 @@ export class Watcher {
    * Calling this method does not rearm the watcher or evaluate a computed.
    */
   getPending(): Signal<unknown>[] {
-    return watcherGetPending(this);
+    return watcherGetPending(this)
   }
 }
 
@@ -284,21 +285,21 @@ export class Watcher {
 export class Observer implements ObserverShape {
   /** Create an observer with a notification-only invalidation callback. */
   constructor(notify: (this: Observer) => void) {
-    initializeObserver(this, notify);
+    initializeObserver(this, notify)
   }
 
   /** Evaluate work synchronously and replace this observer's dependencies. */
   track<T>(run: () => T): T {
-    return observerTrack(this, run);
+    return observerTrack(this, run)
   }
 
   /** Check dependency freshness without evaluating tracked work. */
   check(): boolean {
-    return observerCheck(this);
+    return observerCheck(this)
   }
 
   /** Dispose this observer and detach all currently tracked dependencies. */
   dispose(): void {
-    observerDispose(this);
+    observerDispose(this)
   }
 }

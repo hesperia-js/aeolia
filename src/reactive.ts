@@ -9,9 +9,9 @@ export {
   subscribe,
   withoutWrites,
   watch,
-} from "./reactive/index.ts";
-export { __internal } from "./reactive/engine.ts";
-export type { ReactiveGraphBinding } from "./reactive/engine.ts";
+} from './reactive/index.ts'
+export { __internal } from './reactive/engine.ts'
+export type { ReactiveGraphBinding } from './reactive/engine.ts'
 export type {
   Computed,
   ComputedOptions,
@@ -21,4 +21,4 @@ export type {
   Readable,
   SignalOptions,
   WritableSignal,
-} from "./reactive/index.ts";
+} from './reactive/index.ts'

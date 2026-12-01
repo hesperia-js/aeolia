@@ -1,22 +1,22 @@
-import type { Store } from "./contract/types.ts";
-import type { Unsubscribe } from "./fault.ts";
-import { subscribe as subscribeReadable } from "./reactive.ts";
-import type { Readable } from "./reactive.ts";
-import type { Projection } from "./contract/projection.ts";
-import { isObject } from "./utils.ts";
+import type { Store } from './contract/types.ts'
+import type { Unsubscribe } from './fault.ts'
+import { subscribe as subscribeReadable } from './reactive.ts'
+import type { Readable } from './reactive.ts'
+import type { Projection } from './contract/projection.ts'
+import { isObject } from './utils.ts'
 
 /** @internal Private dispatch key installed on graph stores. */
-export const storeSubscribe = Symbol("aeolia.store-subscribe");
+export const storeSubscribe = Symbol('aeolia.store-subscribe')
 
 function storeSubscribeOf(
   source: unknown,
 ): ((observer: (value: unknown) => void) => Unsubscribe) | undefined {
-  if (!isObject(source)) return undefined;
-  const candidate = (source as Record<typeof storeSubscribe, unknown>)[storeSubscribe];
+  if (!isObject(source)) return undefined
+  const candidate = (source as Record<typeof storeSubscribe, unknown>)[storeSubscribe]
 
-  return typeof candidate === "function"
+  return typeof candidate === 'function'
     ? (candidate as (observer: (value: unknown) => void) => Unsubscribe)
-    : undefined;
+    : undefined
 }
 
 /**
@@ -52,25 +52,25 @@ function storeSubscribeOf(
  * stop();
  * ```
  */
-export function subscribe<T>(source: Store<T>, observer: (value: T) => void): Unsubscribe;
-export function subscribe<V>(source: Projection<V>, observer: (value: V) => void): Unsubscribe;
-export function subscribe<T>(source: Readable<T>, observer: (value: T) => void): Unsubscribe;
+export function subscribe<T>(source: Store<T>, observer: (value: T) => void): Unsubscribe
+export function subscribe<V>(source: Projection<V>, observer: (value: V) => void): Unsubscribe
+export function subscribe<T>(source: Readable<T>, observer: (value: T) => void): Unsubscribe
 export function subscribe<T>(
   source: Store<T> | Projection<T> | Readable<T>,
   observer: (value: T) => void,
 ): Unsubscribe {
-  if (typeof observer !== "function")
-    throw new TypeError("Subscription observer must be a function");
+  if (typeof observer !== 'function')
+    throw new TypeError('Subscription observer must be a function')
 
-  const storeSubscription = storeSubscribeOf(source);
+  const storeSubscription = storeSubscribeOf(source)
 
   if (storeSubscription !== undefined) {
-    return storeSubscription(observer as (value: unknown) => void);
+    return storeSubscription(observer as (value: unknown) => void)
   }
 
-  if (source !== null && typeof source === "object" && "value" in source) {
-    return subscribeReadable((source as Projection<T>).value, observer);
+  if (source !== null && typeof source === 'object' && 'value' in source) {
+    return subscribeReadable((source as Projection<T>).value, observer)
   }
 
-  return subscribeReadable(source as Readable<T>, observer);
+  return subscribeReadable(source as Readable<T>, observer)
 }

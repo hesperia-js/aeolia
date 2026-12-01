@@ -1,5 +1,5 @@
-import { readableBrand, unwatched, watched } from "./symbols.ts";
-import { isObject } from "../utils.ts";
+import { readableBrand, unwatched, watched } from './symbols.ts'
+import { isObject } from '../utils.ts'
 
 /**
  * Minimal read-only surface shared by Aeolia state and computed signals.
@@ -9,7 +9,7 @@ import { isObject } from "../utils.ts";
  */
 export interface Readable<T> {
   /** Nominal marker carried by Aeolia-created readable objects. */
-  readonly [readableBrand]: true;
+  readonly [readableBrand]: true
 
   /**
    * Read the current value and record this readable as a dependency of the
@@ -19,7 +19,7 @@ export interface Readable<T> {
    * rethrow a previously cached computation failure. Reads made from a
    * watcher notification are rejected with a `watcher-read` fault.
    */
-  get(): T;
+  get(): T
 
   /**
    * Read the current value without recording a reactive dependency.
@@ -27,11 +27,11 @@ export interface Readable<T> {
    * `peek()` still participates in graph validation and retention bookkeeping,
    * and it does not bypass the read restriction during watcher notification.
    */
-  peek(): T;
+  peek(): T
 }
 
 /** A lifecycle callback invoked with its signal as `this`. */
-export type LifecycleCallback<T> = (this: Signal<T>) => void;
+export type LifecycleCallback<T> = (this: Signal<T>) => void
 
 /**
  * Options shared by state and computed signals.
@@ -44,16 +44,16 @@ export type LifecycleCallback<T> = (this: Signal<T>) => void;
  */
 export interface SignalOptions<T> {
   /** Compare the previous and candidate values; return `true` to suppress a change. */
-  readonly equals?: (this: Signal<T>, a: NoInfer<T>, b: NoInfer<T>) => boolean;
+  readonly equals?: (this: Signal<T>, a: NoInfer<T>, b: NoInfer<T>) => boolean
 
   /** Optional diagnostic name used in faults involving this signal. */
-  readonly label?: string;
+  readonly label?: string
 
   /** Run when this signal gains its first live descendant. */
-  readonly [watched]?: LifecycleCallback<T>;
+  readonly [watched]?: LifecycleCallback<T>
 
   /** Run after this signal loses its last live descendant. */
-  readonly [unwatched]?: LifecycleCallback<T>;
+  readonly [unwatched]?: LifecycleCallback<T>
 }
 
 /**
@@ -67,16 +67,16 @@ export interface SignalOptions<T> {
  * are absent or have their required runtime types.
  */
 export function isSignalOptions(value: unknown): value is SignalOptions<unknown> {
-  if (!isObject(value) || typeof value === "function" || Array.isArray(value)) return false;
+  if (!isObject(value) || typeof value === 'function' || Array.isArray(value)) return false
 
-  const options = value as Record<PropertyKey, unknown>;
+  const options = value as Record<PropertyKey, unknown>
 
   return (
-    (options.equals === undefined || typeof options.equals === "function") &&
-    (options.label === undefined || typeof options.label === "string") &&
-    (options[watched] === undefined || typeof options[watched] === "function") &&
-    (options[unwatched] === undefined || typeof options[unwatched] === "function")
-  );
+    (options.equals === undefined || typeof options.equals === 'function')
+    && (options.label === undefined || typeof options.label === 'string')
+    && (options[watched] === undefined || typeof options[watched] === 'function')
+    && (options[unwatched] === undefined || typeof options[unwatched] === 'function')
+  )
 }
 
 /**
@@ -92,10 +92,10 @@ export interface Signal<T> extends Readable<T> {}
 /** A writable signal whose value changes synchronously when written. */
 export interface WritableSignal<T> extends Signal<T> {
   /** Set a new value, propagating synchronously when it is not equal. */
-  set(value: T): void;
+  set(value: T): void
 
   /** Derive and set a value from the signal's current value. */
-  update(next: (current: T) => T): void;
+  update(next: (current: T) => T): void
 }
 
 /** The readable shape implemented by {@link Signal.Computed}. */
@@ -114,7 +114,7 @@ export interface ComputedOptions<T> extends SignalOptions<T> {}
  */
 export interface ObserverOptions {
   /** Notify the framework that this observer has pending invalidation. */
-  readonly notify: (this: Observer) => void;
+  readonly notify: (this: Observer) => void
 }
 
 /**
@@ -127,11 +127,11 @@ export interface ObserverOptions {
  */
 export interface Observer {
   /** Evaluate work synchronously and replace the observer's dependencies. */
-  track<T>(run: () => T): T;
+  track<T>(run: () => T): T
 
   /** Check dependency freshness without evaluating the tracked work. */
-  check(): boolean;
+  check(): boolean
 
   /** Dispose the observer; repeated calls are harmless. */
-  dispose(): void;
+  dispose(): void
 }

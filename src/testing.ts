@@ -4,7 +4,7 @@ import type {
   GraphId,
   OpenOptions,
   StoreKey,
-} from "./contract/types.ts";
+} from './contract/types.ts'
 
 /**
  * The observable record for one deferred backend invocation.
@@ -15,56 +15,56 @@ import type {
  */
 export interface CallRecord {
   /** Operation name supplied when the callback factory was created. */
-  readonly name: string;
+  readonly name: string
 
   /** Graph that issued the callback invocation. */
-  readonly graph: GraphId;
+  readonly graph: GraphId
 
   /** Input passed to the callback. */
-  readonly input: unknown;
+  readonly input: unknown
 
   /** Query or stream key supplied by the graph, when the call has one. */
-  readonly key?: StoreKey;
+  readonly key?: StoreKey
 
   /** Whether the callback's graph-owned abort signal has fired. */
-  readonly aborted: boolean;
+  readonly aborted: boolean
 
   /** Whether the call was resolved, rejected, or its stream was ended. */
-  readonly settled: boolean;
+  readonly settled: boolean
 }
 
-type MutableCallRecord = Omit<CallRecord, "aborted" | "settled"> & {
-  aborted: boolean;
-  settled: boolean;
-};
+type MutableCallRecord = Omit<CallRecord, 'aborted' | 'settled'> & {
+  aborted: boolean
+  settled: boolean
+}
 
 interface CallRegistration {
-  readonly record: MutableCallRecord;
-  readonly removeAbortListener: () => void;
+  readonly record: MutableCallRecord
+  readonly removeAbortListener: () => void
 }
 
 interface PendingCall {
-  readonly record: MutableCallRecord;
-  readonly resolve: (value: unknown) => void;
-  readonly reject: (error: unknown) => void;
-  readonly removeAbortListener: () => void;
-  forgotten: boolean;
+  readonly record: MutableCallRecord
+  readonly resolve: (value: unknown) => void
+  readonly reject: (error: unknown) => void
+  readonly removeAbortListener: () => void
+  forgotten: boolean
 }
 
 interface StreamWaiter<T> {
-  readonly resolve: (result: IteratorResult<T>) => void;
-  readonly reject: (error: unknown) => void;
+  readonly resolve: (result: IteratorResult<T>) => void
+  readonly reject: (error: unknown) => void
 }
 
 interface OpenStream<T> {
-  readonly record: MutableCallRecord;
-  readonly queue: T[];
-  readonly waiters: StreamWaiter<T>[];
-  readonly reportGap: () => void;
-  readonly removeAbortListener: () => void;
-  ended: boolean;
-  error?: unknown;
-  errorDelivered: boolean;
+  readonly record: MutableCallRecord
+  readonly queue: T[]
+  readonly waiters: StreamWaiter<T>[]
+  readonly reportGap: () => void
+  readonly removeAbortListener: () => void
+  ended: boolean
+  error?: unknown
+  errorDelivered: boolean
 }
 
 function createCallRegistration<I>(
@@ -80,16 +80,16 @@ function createCallRegistration<I>(
     ...(key === undefined ? {} : { key }),
     aborted: options.abortSignal.aborted,
     settled: false,
-  };
+  }
   const onAbort = (): void => {
-    record.aborted = true;
-  };
+    record.aborted = true
+  }
 
-  options.abortSignal.addEventListener("abort", onAbort, { once: true });
+  options.abortSignal.addEventListener('abort', onAbort, { once: true })
   return {
     record,
-    removeAbortListener: () => options.abortSignal.removeEventListener("abort", onAbort),
-  };
+    removeAbortListener: () => options.abortSignal.removeEventListener('abort', onAbort),
+  }
 }
 
 /**
@@ -102,7 +102,7 @@ function createCallRegistration<I>(
  */
 export interface TestBackend {
   /** All currently remembered call records, in invocation order. */
-  readonly calls: readonly CallRecord[];
+  readonly calls: readonly CallRecord[]
 
   /**
    * Returns unsettled calls, optionally restricted to one operation name.
@@ -111,7 +111,7 @@ export interface TestBackend {
    *
    * @param name - Optional operation name filter.
    */
-  pending(name?: string): readonly CallRecord[];
+  pending(name?: string): readonly CallRecord[]
 
   /**
    * Creates a deferred query callback.
@@ -124,7 +124,7 @@ export interface TestBackend {
    * @param name - Name recorded for each invocation.
    * @returns A query-compatible deferred callback.
    */
-  respond<I, T>(name: string): (input: I, options: FetchOptions) => Promise<T>;
+  respond<I, T>(name: string): (input: I, options: FetchOptions) => Promise<T>
 
   /**
    * Creates a deferred mutation callback.
@@ -137,7 +137,7 @@ export interface TestBackend {
    * @param name - Name recorded for each invocation.
    * @returns A mutation-compatible deferred callback.
    */
-  perform<I, R>(name: string): (input: I, options: CallContext) => Promise<R>;
+  perform<I, R>(name: string): (input: I, options: CallContext) => Promise<R>
 
   /**
    * Creates a controlled stream opener.
@@ -150,7 +150,7 @@ export interface TestBackend {
    * @param name - Name used to group active streams for control operations.
    * @returns A stream-compatible opener.
    */
-  stream<I, T>(name: string): (input: I, options: OpenOptions) => AsyncIterable<T>;
+  stream<I, T>(name: string): (input: I, options: OpenOptions) => AsyncIterable<T>
 
   /**
    * Resolves one pending query or mutation call.
@@ -162,7 +162,7 @@ export interface TestBackend {
    * @param value - Value delivered to the deferred callback.
    * @throws {@link TypeError} If `call` is not a live call owned by this backend.
    */
-  resolve(call: CallRecord, value: unknown): void;
+  resolve(call: CallRecord, value: unknown): void
 
   /**
    * Rejects one pending query or mutation call.
@@ -174,7 +174,7 @@ export interface TestBackend {
    * @param error - Rejection reason delivered to the deferred callback.
    * @throws {@link TypeError} If `call` is not a live call owned by this backend.
    */
-  reject(call: CallRecord, error: unknown): void;
+  reject(call: CallRecord, error: unknown): void
 
   /**
    * Emits one value to every active stream with `name`.
@@ -185,7 +185,7 @@ export interface TestBackend {
    * @param name - Stream operation name to receive the value.
    * @param value - Emission delivered to matching streams.
    */
-  emit(name: string, value: unknown): void;
+  emit(name: string, value: unknown): void
 
   /**
    * Reports a gap to every active stream with `name`.
@@ -195,7 +195,7 @@ export interface TestBackend {
    *
    * @param name - Stream operation name to notify.
    */
-  gap(name: string): void;
+  gap(name: string): void
 
   /**
    * Ends every active stream with `name`.
@@ -207,7 +207,7 @@ export interface TestBackend {
    * @param name - Stream operation name to end.
    * @param error - Optional terminal stream error.
    */
-  end(name: string, error?: unknown): void;
+  end(name: string, error?: unknown): void
 
   /**
    * Forgets all call records and pending/active backend handles.
@@ -217,7 +217,7 @@ export interface TestBackend {
    * no longer retains those handles. After clearing, resolving an old record
    * throws a `TypeError`.
    */
-  clear(): void;
+  clear(): void
 }
 
 /**
@@ -245,9 +245,9 @@ export interface TestBackend {
  * ```
  */
 export function testBackend(): TestBackend {
-  const records: MutableCallRecord[] = [];
-  const pending = new Map<CallRecord, PendingCall>();
-  const streams = new Map<string, Set<OpenStream<unknown>>>();
+  const records: MutableCallRecord[] = []
+  const pending = new Map<CallRecord, PendingCall>()
+  const streams = new Map<string, Set<OpenStream<unknown>>>()
 
   const defer = <I, T>(
     name: string,
@@ -255,9 +255,9 @@ export function testBackend(): TestBackend {
     options: CallContext,
     key?: StoreKey,
   ): Promise<T> => {
-    const { record, removeAbortListener } = createCallRegistration(name, input, options, key);
+    const { record, removeAbortListener } = createCallRegistration(name, input, options, key)
 
-    records.push(record);
+    records.push(record)
 
     const promise = new Promise<T>((resolve, reject) => {
       pending.set(record, {
@@ -266,175 +266,176 @@ export function testBackend(): TestBackend {
         reject,
         removeAbortListener,
         forgotten: false,
-      });
-    });
+      })
+    })
 
-    return promise;
-  };
+    return promise
+  }
 
-  const respond =
-    <I, T>(name: string) =>
-    (input: I, options: FetchOptions): Promise<T> =>
-      defer<I, T>(name, input, options, options.key);
+  const respond
+    = <I, T>(name: string) =>
+      (input: I, options: FetchOptions): Promise<T> =>
+        defer<I, T>(name, input, options, options.key)
 
-  const perform =
-    <I, R>(name: string) =>
-    (input: I, options: CallContext): Promise<R> =>
-      defer<I, R>(name, input, options);
+  const perform
+    = <I, R>(name: string) =>
+      (input: I, options: CallContext): Promise<R> =>
+        defer<I, R>(name, input, options)
 
-  const settle = (call: CallRecord, outcome: "resolve" | "reject", value: unknown): void => {
-    const entry = pending.get(call);
+  const settle = (call: CallRecord, outcome: 'resolve' | 'reject', value: unknown): void => {
+    const entry = pending.get(call)
 
     if (entry === undefined || entry.forgotten) {
-      throw new TypeError("CallRecord does not belong to this TestBackend");
+      throw new TypeError('CallRecord does not belong to this TestBackend')
     }
 
-    if (entry.record.settled) return;
+    if (entry.record.settled) return
 
-    entry.record.settled = true;
-    entry.removeAbortListener();
-    pending.delete(call);
+    entry.record.settled = true
+    entry.removeAbortListener()
+    pending.delete(call)
 
-    if (outcome === "resolve") entry.resolve(value);
-    else entry.reject(value);
-  };
+    if (outcome === 'resolve') entry.resolve(value)
+    else entry.reject(value)
+  }
 
   const finishStream = <T>(stream: OpenStream<T>, error?: unknown): void => {
-    if (stream.ended) return;
-    stream.ended = true;
-    stream.error = error;
-    stream.record.settled = true;
-    stream.removeAbortListener();
+    if (stream.ended) return
+    stream.ended = true
+    stream.error = error
+    stream.record.settled = true
+    stream.removeAbortListener()
 
-    const byName = streams.get(stream.record.name);
+    const byName = streams.get(stream.record.name)
 
-    byName?.delete(stream as OpenStream<unknown>);
-    if (byName?.size === 0) streams.delete(stream.record.name);
+    byName?.delete(stream as OpenStream<unknown>)
+    if (byName?.size === 0) streams.delete(stream.record.name)
 
-    if (stream.waiters.length === 0) return;
-    const waiters = stream.waiters.splice(0);
+    if (stream.waiters.length === 0) return
+    const waiters = stream.waiters.splice(0)
 
     if (error != null) {
-      stream.errorDelivered = true;
-      for (const waiter of waiters) waiter.reject(error);
-    } else {
+      stream.errorDelivered = true
+      for (const waiter of waiters) waiter.reject(error)
+    }
+    else {
       for (const waiter of waiters) {
-        waiter.resolve({ done: true, value: undefined as never });
+        waiter.resolve({ done: true, value: undefined as never })
       }
     }
-  };
+  }
 
-  const openStream =
-    <I, T>(name: string) =>
-    (input: I, options: OpenOptions): AsyncIterable<T> => {
-      const { record, removeAbortListener } = createCallRegistration(
-        name,
-        input,
-        options,
-        options.key,
-      );
+  const openStream
+    = <I, T>(name: string) =>
+      (input: I, options: OpenOptions): AsyncIterable<T> => {
+        const { record, removeAbortListener } = createCallRegistration(
+          name,
+          input,
+          options,
+          options.key,
+        )
 
-      records.push(record);
+        records.push(record)
 
-      const stream: OpenStream<T> = {
-        record,
-        queue: [],
-        waiters: [],
-        reportGap: options.reportGap,
-        removeAbortListener,
-        ended: false,
-        errorDelivered: false,
-      };
-      const byName = streams.get(name) ?? new Set<OpenStream<unknown>>();
+        const stream: OpenStream<T> = {
+          record,
+          queue: [],
+          waiters: [],
+          reportGap: options.reportGap,
+          removeAbortListener,
+          ended: false,
+          errorDelivered: false,
+        }
+        const byName = streams.get(name) ?? new Set<OpenStream<unknown>>()
 
-      byName.add(stream as OpenStream<unknown>);
-      streams.set(name, byName);
+        byName.add(stream as OpenStream<unknown>)
+        streams.set(name, byName)
 
-      const iterator: AsyncIterableIterator<T> = {
-        [Symbol.asyncIterator](): AsyncIterableIterator<T> {
-          return this;
-        },
-        next(): Promise<IteratorResult<T>> {
-          if (stream.queue.length > 0) {
-            return Promise.resolve({ done: false, value: stream.queue.shift() as T });
-          }
-
-          if (stream.ended) {
-            if (stream.error != null && !stream.errorDelivered) {
-              stream.errorDelivered = true;
-              return Promise.reject(stream.error);
+        const iterator: AsyncIterableIterator<T> = {
+          [Symbol.asyncIterator](): AsyncIterableIterator<T> {
+            return this
+          },
+          next(): Promise<IteratorResult<T>> {
+            if (stream.queue.length > 0) {
+              return Promise.resolve({ done: false, value: stream.queue.shift() as T })
             }
 
-            return Promise.resolve({ done: true, value: undefined as never });
-          }
+            if (stream.ended) {
+              if (stream.error != null && !stream.errorDelivered) {
+                stream.errorDelivered = true
+                return Promise.reject(stream.error)
+              }
 
-          return new Promise<IteratorResult<T>>((resolve, reject) => {
-            stream.waiters.push({ resolve, reject });
-          });
-        },
-        return(): Promise<IteratorResult<T>> {
-          finishStream(stream);
-          return Promise.resolve({ done: true, value: undefined as never });
-        },
-      };
+              return Promise.resolve({ done: true, value: undefined as never })
+            }
 
-      return iterator;
-    };
+            return new Promise<IteratorResult<T>>((resolve, reject) => {
+              stream.waiters.push({ resolve, reject })
+            })
+          },
+          return(): Promise<IteratorResult<T>> {
+            finishStream(stream)
+            return Promise.resolve({ done: true, value: undefined as never })
+          },
+        }
+
+        return iterator
+      }
 
   const result: TestBackend = {
     calls: records,
     pending(name?: string): readonly CallRecord[] {
       return records.filter(
-        (record) => !record.settled && (name === undefined || record.name === name),
-      );
+        record => !record.settled && (name === undefined || record.name === name),
+      )
     },
     respond,
     perform,
     stream: openStream,
     resolve(call: CallRecord, value: unknown): void {
-      settle(call, "resolve", value);
+      settle(call, 'resolve', value)
     },
     reject(call: CallRecord, error: unknown): void {
-      settle(call, "reject", error);
+      settle(call, 'reject', error)
     },
     emit(name: string, value: unknown): void {
       for (const stream of Array.from(streams.get(name) ?? [])) {
-        if (stream.ended) continue;
-        const waiter = stream.waiters.shift();
+        if (stream.ended) continue
+        const waiter = stream.waiters.shift()
 
-        if (waiter != null) waiter.resolve({ done: false, value });
-        else stream.queue.push(value);
+        if (waiter != null) waiter.resolve({ done: false, value })
+        else stream.queue.push(value)
       }
     },
     gap(name: string): void {
       for (const stream of Array.from(streams.get(name) ?? [])) {
-        if (!stream.ended) stream.reportGap();
+        if (!stream.ended) stream.reportGap()
       }
     },
     end(name: string, error?: unknown): void {
       for (const stream of Array.from(streams.get(name) ?? [])) {
-        finishStream(stream, error);
+        finishStream(stream, error)
       }
     },
     clear(): void {
       for (const entry of pending.values()) {
-        entry.removeAbortListener();
-        entry.forgotten = true;
+        entry.removeAbortListener()
+        entry.forgotten = true
       }
 
-      pending.clear();
+      pending.clear()
 
       // `clear` forgets calls; it does not settle promises or end streams.
       // Detach listeners so the forgotten records and their closures are not
       // retained by a controller owned by the fixture.
       for (const byName of streams.values()) {
-        for (const stream of byName) stream.removeAbortListener();
+        for (const stream of byName) stream.removeAbortListener()
       }
 
-      streams.clear();
-      records.length = 0;
+      streams.clear()
+      records.length = 0
     },
-  };
+  }
 
-  return result;
+  return result
 }

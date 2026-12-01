@@ -8,7 +8,7 @@ export {
   defineContract,
   createGraph,
   storeKey,
-} from "./api.ts";
+} from './api.ts'
 export {
   project,
   projectPositioned,
@@ -22,13 +22,13 @@ export {
   preparePositionedSeedRestore,
   positionedFoldReceipt,
   acknowledgePositionedFold,
-} from "./projection.ts";
-export { queryOptions } from "./query-options.ts";
-export { peekStore } from "./store.ts";
-export { observeStore } from "./observation.ts";
-export { callQueryWithProgress, observeQueryProgress } from "./query.ts";
-export type { ObservationLease, ObservationPublishOptions } from "./observation.ts";
-export { bindOperation, createBindingContext } from "./query-binding.ts";
+} from './projection.ts'
+export { queryOptions } from './query-options.ts'
+export { peekStore } from './store.ts'
+export { observeStore } from './observation.ts'
+export { callQueryWithProgress, observeQueryProgress } from './query.ts'
+export type { ObservationLease, ObservationPublishOptions } from './observation.ts'
+export { bindOperation, createBindingContext } from './query-binding.ts'
 export type {
   BindingContext,
   BoundQueryMember,
@@ -37,7 +37,7 @@ export type {
   QueryBindingConfiguration,
   QueryBindingHandle,
   TypedTarget,
-} from "./query-binding.ts";
+} from './query-binding.ts'
 export type {
   AccumulatePolicy,
   PositionedRestoration,
@@ -47,8 +47,8 @@ export type {
   ProjectionPolicy,
   ProjectionStatus,
   ReducePolicy,
-} from "./projection.ts";
-export type { Readable } from "./types.ts";
+} from './projection.ts'
+export type { Readable } from './types.ts'
 export type {
   Affected,
   AffectSpec,
@@ -112,9 +112,9 @@ export type {
   StreamStatus,
   StreamStore,
   ValueOptions,
-} from "./types.ts";
+} from './types.ts'
 
-export { profileEffect, predictionFor } from "./mutation-binding.ts";
+export { profileEffect, predictionFor } from './mutation-binding.ts'
 export type {
   BindingMutationOptions,
   BrandedBindingMutationOptions,
@@ -128,9 +128,9 @@ export type {
   SettledEffect,
   SettleEffectContext,
   TargetPrediction,
-} from "./mutation-binding.ts";
+} from './mutation-binding.ts'
 
-export { bindStream } from "./stream-binding.ts";
+export { bindStream } from './stream-binding.ts'
 export type {
   BoundStreamMember,
   BoundStreamSession,
@@ -140,20 +140,20 @@ export type {
   StreamDetachment,
   StreamSessionIdentity,
   StreamTerminalCapture,
-} from "./stream-binding.ts";
-export { inspectBoundAddress } from "./binding-address.ts";
+} from './stream-binding.ts'
+export { inspectBoundAddress } from './binding-address.ts'
 export type {
   BoundAddressEmpty,
   BoundAddressInspection,
   BoundAddressStamp,
-} from "./binding-address.ts";
+} from './binding-address.ts'
 
 export {
   createTransferScope,
   prepareTransferOperation,
   prepareTransferScopeSuccessors,
   prepareTransferOperationRetirement,
-} from "./query-policy.ts";
+} from './query-policy.ts'
 export type {
   TransferScope,
   TransferOperation,
@@ -164,4 +164,4 @@ export type {
   MutationTransferSource,
   TransferOperationDispatch,
   TransferScopeSuccessor,
-} from "./query-policy.ts";
+} from './query-policy.ts'

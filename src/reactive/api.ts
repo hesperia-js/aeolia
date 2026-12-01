@@ -1,10 +1,10 @@
-import type { Unsubscribe } from "../fault.ts";
+import type { Unsubscribe } from '../fault.ts'
 import {
   Computed as ComputedClass,
   Observer as ObserverClass,
   State as StateClass,
   Watcher as WatcherClass,
-} from "./classes.ts";
+} from './classes.ts'
 import {
   currentComputed as engineCurrentComputed,
   afterPropagation as engineAfterPropagation,
@@ -18,8 +18,8 @@ import {
   subscribeReadable,
   watchReadable,
   untrack as engineUntrack,
-} from "./engine.ts";
-import { unwatched, watched } from "./symbols.ts";
+} from './engine.ts'
+import { unwatched, watched } from './symbols.ts'
 import type {
   Computed,
   ComputedOptions,
@@ -30,12 +30,12 @@ import type {
   Observer,
   ObserverOptions,
   WritableSignal,
-} from "./types.ts";
+} from './types.ts'
 
-const watchedSymbol: typeof watched = watched;
-const unwatchedSymbol: typeof unwatched = unwatched;
+const watchedSymbol: typeof watched = watched
+const unwatchedSymbol: typeof unwatched = unwatched
 
-export { readableBrand } from "./symbols.ts";
+export { readableBrand } from './symbols.ts'
 export type {
   Computed,
   ComputedOptions,
@@ -45,7 +45,7 @@ export type {
   Readable,
   SignalOptions,
   WritableSignal,
-} from "./types.ts";
+} from './types.ts'
 
 /**
  * Readable signal surface shared by {@link Signal.State} and
@@ -68,16 +68,16 @@ export namespace Signal {
    */
   export interface SignalOptions<T> extends SignalOptionsShape<T> {
     /** Compare the previous and candidate values; return `true` to suppress a change. */
-    readonly equals?: (this: Signal<T>, a: NoInfer<T>, b: NoInfer<T>) => boolean;
+    readonly equals?: (this: Signal<T>, a: NoInfer<T>, b: NoInfer<T>) => boolean
 
     /** Optional diagnostic name used in faults involving this signal. */
-    readonly label?: string;
+    readonly label?: string
 
     /** Run when this signal gains its first live descendant. */
-    readonly [watchedSymbol]?: LifecycleCallback<T>;
+    readonly [watchedSymbol]?: LifecycleCallback<T>
 
     /** Run after this signal loses its last live descendant. */
-    readonly [unwatchedSymbol]?: LifecycleCallback<T>;
+    readonly [unwatchedSymbol]?: LifecycleCallback<T>
   }
 
   /**
@@ -87,8 +87,8 @@ export namespace Signal {
    * an equality function is supplied, and its value is available immediately
    * after construction. It can be subclassed without losing signal identity.
    */
-  export const State = StateClass;
-  export type State<T> = StateClass<T>;
+  export const State = StateClass
+  export type State<T> = StateClass<T>
 
   /**
    * Lazy, memoized derived signal with dynamic dependency tracking.
@@ -99,8 +99,8 @@ export namespace Signal {
    * equality failures are cached until a dependency changes, while thenable
    * results are rejected because computations must be synchronous.
    */
-  export const Computed = ComputedClass;
-  export type Computed<T = unknown> = ComputedClass<T>;
+  export const Computed = ComputedClass
+  export type Computed<T = unknown> = ComputedClass<T>
 
   /**
    * Low-level Signals-compatible controls and lifecycle keys.
@@ -119,7 +119,7 @@ export namespace Signal {
      * {@link Signal.subtle.Watcher}, or Aeolia's {@link watch} and
      * {@link subscribe} helpers.
      */
-    export const watched: typeof watchedSymbol = watchedSymbol;
+    export const watched: typeof watchedSymbol = watchedSymbol
 
     /**
      * Option key for a callback that runs after a signal loses its last live
@@ -128,7 +128,7 @@ export namespace Signal {
      * The callback is invoked with the signal instance as `this`. The live
      * edge has already been removed when this callback runs.
      */
-    export const unwatched: typeof unwatchedSymbol = unwatchedSymbol;
+    export const unwatched: typeof unwatchedSymbol = unwatchedSymbol
 
     /**
      * Run a callback without collecting reactive dependencies.
@@ -138,7 +138,7 @@ export namespace Signal {
      * freeze: reads and graph writes remain forbidden there.
      */
     export function untrack<T>(run: () => T): T {
-      return engineUntrack(run);
+      return engineUntrack(run)
     }
 
     /**
@@ -149,7 +149,7 @@ export namespace Signal {
      * not a snapshot or a newly created wrapper.
      */
     export function currentComputed(): Signal.Computed<unknown> | null {
-      return engineCurrentComputed() as Signal.Computed<unknown> | null;
+      return engineCurrentComputed() as Signal.Computed<unknown> | null
     }
 
     /**
@@ -169,8 +169,8 @@ export namespace Signal {
     ): Signal<unknown>[] {
       // Preserve the original Signals branch: only a Watcher instance enters
       // the watcher table; all other values go through readable validation.
-      if (source instanceof WatcherClass) return introspectWatcherSources(source);
-      return introspectComputedSources(source);
+      if (source instanceof WatcherClass) return introspectWatcherSources(source)
+      return introspectComputedSources(source)
     }
 
     /**
@@ -187,17 +187,17 @@ export namespace Signal {
     export function introspectSinks(
       source: Signal.State<unknown> | Signal.Computed<unknown>,
     ): (Signal<unknown> | Signal.subtle.Watcher)[] {
-      return engineIntrospectSinks(source);
+      return engineIntrospectSinks(source)
     }
 
     /** Return whether a computed or canonical watcher currently has a source. */
     export function hasSources(source: Signal.Computed<unknown> | Signal.subtle.Watcher): boolean {
-      return introspectSources(source).length !== 0;
+      return introspectSources(source).length !== 0
     }
 
     /** Return whether a state or computed signal currently has a sink. */
     export function hasSinks(source: Signal.State<unknown> | Signal.Computed<unknown>): boolean {
-      return introspectSinks(source).length !== 0;
+      return introspectSinks(source).length !== 0
     }
 
     /**
@@ -211,8 +211,8 @@ export namespace Signal {
      * is the exception. Use {@link Signal.subtle.Watcher.getPending} from the
      * callback to inspect invalidated computed sources before pulling them.
      */
-    export const Watcher = WatcherClass;
-    export type Watcher = WatcherClass;
+    export const Watcher = WatcherClass
+    export type Watcher = WatcherClass
   }
 
   /**
@@ -222,7 +222,7 @@ export namespace Signal {
    * and computed signals.
    */
   export function isState(value: unknown): value is StateClass<unknown> {
-    return engineIsState(value);
+    return engineIsState(value)
   }
 
   /**
@@ -232,7 +232,7 @@ export namespace Signal {
    * and state signals.
    */
   export function isComputed(value: unknown): value is ComputedClass<unknown> {
-    return engineIsComputed(value);
+    return engineIsComputed(value)
   }
 
   /**
@@ -241,7 +241,7 @@ export namespace Signal {
    * Structural objects with matching methods are not accepted.
    */
   export function isWatcher(value: unknown): value is Signal.subtle.Watcher {
-    return engineIsWatcher(value);
+    return engineIsWatcher(value)
   }
 }
 
@@ -258,10 +258,10 @@ export namespace Signal {
  * not callable.
  */
 export function createObserver(options: ObserverOptions): Observer {
-  if (options === null || typeof options !== "object")
-    throw new TypeError("Observer options must be an object");
+  if (options === null || typeof options !== 'object')
+    throw new TypeError('Observer options must be an object')
 
-  return new ObserverClass(options.notify);
+  return new ObserverClass(options.notify)
 }
 
 /**
@@ -276,7 +276,7 @@ export function createObserver(options: ObserverOptions): Observer {
  * @throws {TypeError} If `callback` is not callable.
  */
 export function afterPropagation(callback: () => void): Unsubscribe {
-  return engineAfterPropagation(callback);
+  return engineAfterPropagation(callback)
 }
 
 /**
@@ -293,10 +293,10 @@ export function afterPropagation(callback: () => void): Unsubscribe {
  * signal write. The callback's own errors are rethrown unchanged.
  */
 export function withoutWrites<T>(run: () => T): T {
-  return engineWithoutWrites(run);
+  return engineWithoutWrites(run)
 }
 
-type SignalOptionsShape<T> = SignalOptions<T>;
+type SignalOptionsShape<T> = SignalOptions<T>
 
 /**
  * Create a writable state signal.
@@ -322,7 +322,7 @@ type SignalOptionsShape<T> = SignalOptions<T>;
  * ```
  */
 export function signal<T>(initial: T, options: SignalOptions<T> = {}): WritableSignal<T> {
-  return new StateClass(initial, options);
+  return new StateClass(initial, options)
 }
 
 /**
@@ -342,7 +342,7 @@ export function computed<T>(
   compute: (this: Signal.Computed<T>) => T,
   options: ComputedOptions<T> = {},
 ): Computed<T> {
-  return new ComputedClass(compute, options);
+  return new ComputedClass(compute, options)
 }
 
 /**
@@ -386,7 +386,7 @@ export function computed<T>(
  * Aeolia-specific read, write, and lifecycle violations use {@link Fault}.
  */
 export function watch(source: Readable<unknown>, observer: () => void): Unsubscribe {
-  return watchReadable(source, observer);
+  return watchReadable(source, observer)
 }
 
 /**
@@ -427,5 +427,5 @@ export function watch(source: Readable<unknown>, observer: () => void): Unsubscr
  * ```
  */
 export function subscribe<T>(source: Readable<T>, observer: (value: T) => void): Unsubscribe {
-  return subscribeReadable(source, observer);
+  return subscribeReadable(source, observer)
 }
