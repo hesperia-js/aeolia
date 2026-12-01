@@ -14,6 +14,9 @@ Aeolia maps operation definitions to managed reactive state:
 Aeolia performs no I/O. Query, mutation, and stream definitions supply the
 callbacks; a graph invokes them and manages their state.
 
+This state layer is still being stabilized. Its current integration suite is a
+behavioral baseline, not a compatibility promise for a published 1.0 API.
+
 ## Runtime input checks
 
 Aeolia checks declaration callbacks, mutation effect settings, query and stream
@@ -260,9 +263,9 @@ cleanup. Raw operations and other contexts keep running. Graph retirement
 also joins them and independent projection generations.
 
 You can start retirement after synchronous `dispose()`. After admission,
-repeated and reentrant calls share one `Promise<void>`. A context precondition failure is
-retained in that shared promise. Graph retirement's first write check can
-throw before admission. The synchronous disposal, cancellation, and stream
+repeated and reentrant calls share one `Promise<void>`. A context precondition
+failure is retained in that shared promise. Graph retirement's first write check
+can throw before admission. The synchronous disposal, cancellation, and stream
 `detached` APIs each report a logical transition.
 
 Context retirement also joins native continuations and acknowledged
@@ -274,14 +277,14 @@ A preparation resolver can reenter `retire()` before returning an already-runnin
 promise. Aeolia cannot join that promise after revocation without inspecting or
 calling its `then` behavior, which may run authored code. That original remains
 unacknowledged, so retirement stays pending. Aeolia does not invoke a generic
-thenable solely to manufacture a completion acknowledgement. Work detached from
+thenable solely to manufacture a completion acknowledgment. Work detached from
 the promise or source contract returned to Aeolia needs its provider's own
-completion acknowledgement.
+completion acknowledgment.
 
 Custom Promise observers or constructor/species behavior can also prevent Aeolia
 from proving completion through an existing call. The operation keeps its legacy
 result and error behavior, while retirement remains pending. Later settlement of
-an uncertified carrier does not add a new acknowledgement.
+an uncertified carrier does not add a new acknowledgment.
 
 ## Context-bound query profiles
 
@@ -289,7 +292,7 @@ Use `createBindingContext(graph)` and `bindOperation(graph, query, configuration
 when an existing graph needs a separate query representation or fixed application
 environment. Both helpers are exported by `aeolia` and `aeolia/contract`.
 Registration checks the exact query declaration in the graph's contract. It does
-not compute a key, acquire a store or call the backend.
+not compute a key, acquire a store, or call the backend.
 Here, `userQuery` is an existing query on `graph` that accepts `{ id: string }`
 and returns a user with a string `name`.
 
@@ -315,14 +318,14 @@ Use a new context when that environment changes. Aeolia does not infer security
 identity from headers or callback closures.
 
 The native address includes the context, original query, exact opaque profile
-object and original logical key. Calls through the same binding/key share value,
-request and errors. Different profiles, original queries or contexts remain
-separate even when their logical keys are equal. A second registration of the
-same context/query/profile throws `TypeError`, including an equivalent-looking
-configuration. Retain and reuse the original binding.
+object, and original logical key. Calls through the same binding and key share a
+value, request, and errors. Different profiles, original queries, or contexts
+remain separate even when their logical keys are equal. A second registration of
+the same context, query, and profile throws `TypeError`, including an
+equivalent-looking configuration. Retain and reuse the original binding.
 
 `Store.key` remains the original logical key. `Store.identity` identifies the
-actual physical entry across caller wrappers, reset and idle collection. It is
+actual physical entry across caller wrappers, reset, and idle collection. It is
 opaque and cannot be used as a snapshot address or current-lifetime permission.
 Raw `graph.api` members and `graph.at(key)` retain their raw namespace; no string
 prefix is reserved, and a raw handle does not identify a bound profile.
@@ -330,7 +333,7 @@ prefix is reserved, and a raw handle does not identify a bound profile.
 The binding callback receives the original native input and request options.
 Its fulfilled value lands through the normal native request owner, including
 refresh and reset refresh. A rejected completion preserves the prior value and
-uses native query failure/readiness behavior. Value defaults describe the
+uses native query failure and readiness behavior. Value defaults describe the
 completed value; raw query equality is not inherited. The original snapshot
 default and freshness window remain in effect unless configured otherwise.
 Conflicting explicit initial defaults are rejected rather than silently replaced.
@@ -347,108 +350,151 @@ checks the original association and incarnation without retention. After reset,
 an old ticket stays stale and a fresh explicit target call can use the retained
 handle's new cleared incarnation before a reset request succeeds. Collection
 does not revive an entry through either operation. Normal member acquisition,
-explicit revalidation or a local write can establish a fresh incarnation with the
-same physical identity.
-A current acquired incarnation has a ticket while its request is pending or
-failed; it does not need a successful landing. Readiness inspection of an inactive
-collected handle does not establish that authority, including across reset.
+explicit revalidation or a local write can establish a fresh incarnation with
+the same physical identity. A current acquired incarnation has a ticket while
+its request is pending or failed; it does not need a successful landing.
+Readiness inspection of an inactive collected handle does not establish that
+authority, including across reset.
 
 Bound call options are captured before key computation. If reading those options
 revokes the binding context, the call fails before invoking the authored key or
 backend callback.
 
 `context.dispose()` first revokes admission and all its entry tickets, then
-aborts only its pending requests and clears its entries. Old value/readiness
+aborts only its pending requests and clears its entries. Old value and readiness
 handles report the native disposed fault. Raw entries and other contexts remain
 usable. Disposal is idempotent. `context.active` is nonretaining lifecycle
 metadata; observing it does not keep query values alive or activate requests.
 Graph disposal also retires its contexts.
 
-## Presence, coherent capture and observed values
+## Presence, coherent capture, and value revisions
 
 Every store exposes `available` as a read-only native readable. It distinguishes
 absence from a present `undefined` and includes effective optimistic predictions.
 It does not imply that a query is ready or a stream has emitted. Reading
 `available` touches normal store retention. A live subscription or computed
 dependency retains metadata and joins reset's live-query population, without
-activating a fetch, freshness timer or failure recovery by itself.
+activating a fetch, freshness timer, or failure recovery by itself.
 
-Use `peekStore(store)` when one synchronous operation needs coherent presence and
-value. The frozen result is either `changed`, with no value/presence, or `stable`
-with `identity`, `valueRevision` and discriminated `present/value` fields. A `stable`
-present `undefined` is a value. The authored value is borrowed; its object graph
-is not cloned or frozen. Capture uses the existing native prediction fold and
-neither tracks an outer dependency nor touches retention. It does not fetch,
-subscribe, revive a collected entry or alter request outcomes. Reentrant reset,
-context retirement or value changes can invalidate the capture; handle `changed`
-explicitly without treating it as absence or retrying against another lifetime.
-Fabricated stores throw `TypeError`, disposed native lifetimes throw their disposed
-`Fault`, and ordinary native read restrictions and error channels still apply.
+Use `peekStore(store)` when one synchronous operation needs coherent presence
+and value. The frozen result is either `changed`, with no value or presence, or
+`stable` with `identity`, `valueRevision`, and discriminated `present/value`
+fields. A `stable` present `undefined` is a value. The authored value is
+borrowed; its object graph is not cloned or frozen. Capture uses the existing
+native prediction fold and neither tracks an outer dependency nor touches
+retention. It does not fetch, subscribe, revive a collected entry, or alter
+request outcomes. Reentrant reset, context retirement, or value changes can
+invalidate the capture; handle `changed` explicitly without treating it as
+absence or retrying against another lifetime. Fabricated stores throw
+`TypeError`, disposed native lifetimes throw their disposed `Fault`, and
+ordinary native read restrictions and error channels still apply.
 
-`ValueRevision` orders visible transitions within one physical native entry. It is
-independent of request `Generation` and cannot be compared across stores/realms.
-Request starts and issue-only changes do not advance it. A neutral publication
-does advance it even when authored equality suppresses a value notification.
-Reset and collection preserve physical `identity` while revoking old incarnation
-authority. Revisions never wrap or silently lose integer precision.
+`ValueRevision` orders visible transitions within one physical native entry. It
+is independent of request `Generation` and cannot be compared across stores or
+realms. Request starts and issue-only changes do not advance it. A neutral
+publication does advance it even when authored equality suppresses a value
+notification. Reset and collection preserve physical `identity` while revoking
+old incarnation authority. Revisions never wrap or silently lose integer
+precision.
 
-`observeStore(graph, acquiredQuery)` acquires the one publication lease for an
-already-existing genuine native query incarnation. Two wrappers for that entry
-compete for the same publisher slot; a concurrent acquisition throws `TypeError`
-without replacing the incumbent. Acquisition does not create state, compute a
-key, fetch or renew retention. A collected handle cannot be revived this way;
-after reset a fresh lease can use the retained genuine current-incarnation query
-handle. An `active` binding context remains part of a bound query's authority.
+## Observing a query
 
-`lease.publish(value)` updates the actual committed base beneath existing
-predictions and clears the shared observation issue. It does not complete a
-request, resolve a cold ready wait, advance request generation, rewrite request
-error/status, change accepted landing time or renew idle activity. A first
-observed base can therefore be `available` while a cold query is still fetching.
-The ordinary request can subsequently land its value. Publishing after an
-accepted landing preserves its freshness age, even though the visible base
-changes. Equality remains the entry's authored equality; publication and issue
-clearing commit atomically under native authority checks.
+`observeStore(graph, acquiredQuery)` acquires the sole publication lease for an
+already-existing genuine native query incarnation. The query must belong to the
+graph and be active. Two wrappers for that entry compete for the same publisher
+slot; a concurrent acquisition throws `TypeError` without replacing the
+incumbent. Acquisition does not create state, compute a key, fetch, or renew
+retention. A collected handle cannot be revived this way. After reset, the
+retained genuine query handle can acquire a fresh lease for its new incarnation.
+An `active` binding context remains part of a bound query's authority.
+
+`lease.publish(value)` replaces the committed base beneath existing predictions
+and clears the incarnation's shared observation issue. It does not complete or
+supersede a request, resolve a cold `ready` wait, advance request generation,
+rewrite request error or status, change accepted landing time, renew idle
+activity, or count as query progress. A first observed base can therefore be
+`available` while a cold query is still fetching, and a request that was already
+running can still land its value after a publication. Publishing after an
+accepted landing preserves that landing's freshness age, even though the visible
+base changes. Equality remains the entry's authored equality, and synchronous
+propagation follows the native store rules. Publication and issue clearing
+commit atomically under native authority checks.
+
+The optional second argument to `publish` is `ObservationPublishOptions`. Its
+`transfer` field labels the exact observed base revision and defaults to
+`eligible`, which keeps that revision eligible for supported snapshots.
+`exclude` marks the revision ineligible. Use it only for a native-owned
+optimistic fallback whose transfer policy has been explicitly qualified. It is
+not a general stream exclusion or a runtime heuristic for recognizing optimism.
+The label does not describe later writes or stream values: ordinary
+authoritative writes and landings replace it with their own `eligible` base.
 
 `lease.reject(issue, diagnostic?)` retains the caller's opaque read-only issue
-object without changing value, predictions, freshness or request outcome.
-An optional diagnostic uses `{cause}`, including an explicit `undefined` cause.
-`lease.report(cause)` reports through the existing continuation diagnostic route
-without changing value or issue. Schema validation and provider-specific issue
-provenance belong to the caller. Diagnostics preserve their existing nonrecursive
-failure containment. Options/diagnostics require allowed own data fields;
-accessors and unknown options are rejected before publication.
+object without changing value, predictions, freshness, or request outcome. An
+optional diagnostic uses `{ cause }`, including an explicit `undefined` cause,
+and reports that cause through the graph's continuation diagnostic route.
+`lease.report(cause)` uses the same route without changing value or issue.
+Schema validation and provider-specific issue provenance belong to the caller.
+Diagnostics preserve their existing nonrecursive failure containment. Options
+and diagnostics require allowed own data fields; accessors and unknown options
+are rejected before publication.
 
 The native incarnation owns the issue. Disposing a lease revokes only that
-publisher and preserves its issue for the next lease. Ordinary query success,
-watch stop and consumer departure do not clear it. The next valid publication
-through a current lease clears it, including one with `transfer: "exclude"`.
-Reset, collection and actual context/graph retirement
-discard it. A retired issue readable returns `undefined` and never follows a
-successor. While current, issue reads/subscriptions retain metadata without
-fetch/freshness activation. `active` is separate lifecycle metadata: its reads and
-subscriptions never retain a query and remain false after lease retirement.
-Stale publish/reject/report returns false without side effects or diagnostics.
-Normal write restrictions and synchronous propagation failures still apply.
-Once publication commits, later observer revocation cannot undo that commit.
+publisher and preserves its issue for a replacement lease on the same
+incarnation. Ordinary query success, watch stop, and consumer departure do not
+clear it. The next valid publication through a current lease clears it,
+including one with `transfer: "exclude"`. Reset, collection, and actual context
+or graph retirement discard it. A retired issue readable returns `undefined` and
+never follows a successor.
 
-The optional publication transfer policy defaults to `eligible`. `exclude` marks
-that exact observed base revision as ineligible; it is reserved for an explicitly
-qualified native-owned optimistic fallback. It is not a general stream exclusion
-or a runtime heuristic for recognizing optimism. Ordinary authoritative writes
-and landings replace that origin metadata with their own `eligible` base.
+Reading or subscribing to `lease.issue` retains query metadata while the
+incarnation is current. It does not activate an ordinary fetch or freshness
+timer, but a live issue reader joins reset's query refresh population.
+`lease.active` is separate lifecycle metadata: its reads and subscriptions never
+retain the query, and it remains false after lease retirement.
+
+A stale `publish`, `reject`, or `report` call returns `false` without side
+effects or diagnostics. Normal write restrictions and synchronous propagation
+failures still apply. Once publication commits, later observer revocation cannot
+undo that commit.
+
+## Snapshots and adoption
+
+`snapshot(graph)` serializes selected committed values, not executable graph
+machinery. Reconstruction therefore means creating another graph with the same
+contract and passing the snapshot to `adopt(target, state)`. Requests, timers,
+predictions, open streams, projections, callbacks, and signal identities do not
+cross that boundary.
+
+Version 1 keeps its raw-only format. Version 2 adds explicit bound-address
+transfer, described in [Version 2 bound snapshots](#version-2-bound-snapshots).
+Neither version restores remote operations.
+
 Version 1 snapshots cannot represent selected bound entries or a selected base
-with no accepted landing, so those cases throw an encoding `Fault`. An actually
-excluded optional entry is omitted. A representable raw observed replacement
-after an accepted landing carries its current base and actual retained age.
-Encoding reentry that changes captured native authority fails export. Ordinary
-v1 adoption remains raw accepted state and does not clear an observation issue.
+with no accepted landing, so those cases throw an encoding `Fault`. An excluded
+optional entry is omitted. A representable raw observed replacement after an
+accepted landing carries its current base and actual retained age. Encoding
+reentry that changes captured native authority fails export. Ordinary version 1
+adoption restores raw accepted state and does not clear an observation issue.
 Required framework state cannot silently disappear; a caller requiring an
-unsupported or excluded entry must fail its transfer contract. Version 1 keeps
-its raw-only format. Version 2 adds explicit bound-address transfer as described
-below; neither version restores remote operations.
+unsupported or excluded entry must fail its transfer contract.
 
-## Version 2 bound snapshots
+Native generations use safe integers. Version 1 snapshot adoption prepares every
+valid row and checks each row's required local generation before publishing any
+row. Equality comparisons that invoke a store's configured callback run during
+preparation. The callback gets the previous and proposed values for that
+comparison, and it can reenter the graph. Callback failures retain the store's
+existing `equals` Fault handling. If reentrant work during preparation
+invalidates an outer row, version 1 adoption fails before it publishes its rows.
+If a comparator's child write exhausts a later row's safe generation, adoption
+throws `RangeError` before publishing any row. The child write remains committed
+with its own value and generation. After all version 1 rows publish, Aeolia
+sends any prepared query-progress interruption. Progress observers can then
+reenter and change the rows. These guarantees describe version 1; version 2
+follows a separate sequential entry path. Incoming value revisions remain
+provenance, not a cross-graph clock.
+
+### Version 2 bound snapshots
 
 Version 1 keeps its existing overloads and raw address format. With version
 2, supply a mapping for each selected bound query or stream. Raw-only export
@@ -491,12 +537,13 @@ callbacks, graphs, binding contexts, security objects, or other live JavaScript
 machinery in a reference.
 
 Recreate the target contract, required schemas and configuration, authored
-captures, authorized context, and genuine binding handles before adoption. Map each serialized reference to the already
-reconstructed handle. Adoption does not call a key function, query fetch, stream
-opener, watch, or component initializer to discover a binding. It does not carry
-callbacks, sessions, source iterators, projections, transports, or authorization
-across the boundary. The receiving framework remains responsible for proving
-that its current program and security scope match each reference.
+captures, authorized context, and genuine binding handles before adoption. Map
+each serialized reference to the already reconstructed handle. Adoption does not
+call a key function, query fetch, stream opener, watch, or component initializer
+to discover a binding. It does not carry callbacks, sessions, source iterators,
+projections, transports, or authorization across the boundary. The receiving
+framework remains responsible for proving that its current program and security
+scope match each reference.
 
 Every selected bound address needs exactly one mapping. Aeolia validates the
 complete mapping list before processing entries. Missing or duplicate handles,
@@ -548,29 +595,6 @@ must prove that boundary. Imported values remain subject to normal collection.
 Adoption and address inspection do not pin them. If collection happens before
 the first claim, the session cannot reclaim the value.
 
-Native generations use safe integers.
-
-Version 1 snapshot adoption prepares every valid row and checks each row's
-required local generation before publishing any row. Equality comparisons that
-invoke a store's configured callback run during preparation. The callback gets
-the previous and proposed values for that comparison, and it can reenter the
-graph. Callback failures retain the store's existing `equals` Fault handling.
-If reentrant work during preparation invalidates an outer row, version 1
-adoption fails before it publishes its rows. If a comparator's child write
-exhausts a later row's safe generation, adoption throws `RangeError` before
-publishing any row. The child write remains committed with its own value and
-generation. After all version 1 rows publish, Aeolia sends any prepared
-query-progress interruption. Progress observers can then reenter and change the
-rows. These guarantees describe version 1; version 2 follows a separate
-sequential entry path.
-
-Reset preflights every store's clearing generation and any selected query
-refresh before changing the graph epoch. If reset refuses at that preflight, it
-does not clear values, advance `graph.resetVersion`, or start refreshes. Aeolia
-does not wrap, clamp, or renumber exhausted counters, and it supplies no
-automatic recovery from exhaustion. Incoming value revisions remain
-provenance, not a cross-graph clock.
-
 ## Required cached-state transfer
 
 The `snapshot` and `adopt` APIs copy selected store values into another graph.
@@ -597,7 +621,7 @@ native sources and reactive nodes are still current; it returns `undefined` if
 the source cut changed. After a successful seal, call `publish()` and then
 `notifications.deliver()` at the application publication boundary.
 
-For each native source, prepare a `preparePassiveTransferClaim` with the actual
+For each native source, call `preparePassiveTransferClaim` with the actual
 target graph, source member or binding, input, and target value options. It uses
 that input to establish the native address, but does not invoke the acquisition
 member, fetch, or open a stream. Its key callback can run during preparation.
@@ -625,10 +649,11 @@ physical Store slot. A caller source witness carries `physical`, its exact statu
 readable, and the exact query wrapper returned to that caller. The physical base
 witness also carries a genuine published acquisition wrapper.
 
-Map every physical Store slot and caller slot in `prepareRequiredTransferAdoption`.
-One passive claim can cover a physical Store slot and its own caller slot. Prepare
-a distinct claim for each other caller. Claims for the same address share the
-receiver runtime while retaining distinct wrappers and caller state.
+Map every physical Store slot and caller slot in
+`prepareRequiredTransferAdoption`. One passive claim can cover a physical Store
+slot and its own caller slot. Prepare a distinct claim for each other caller.
+Claims for the same address share the receiver runtime while retaining distinct
+wrappers and caller state.
 
 Pass the matching `StoreOptions.revalidateAfterMs` on each query claim. Its
 effective window must match the source caller. If both the query definition and
@@ -637,8 +662,8 @@ Finite non-negative values, including fractional milliseconds, are accepted. The
 image records a caller's settled status; a source caller with an unresolved
 request cannot be captured.
 
-For a required closure that includes native observation facets, call `prepareObservation`
-on its query claim before preparing adoption:
+For a required closure that includes native observation facets, call
+`prepareObservation` on its query claim before preparing adoption:
 
 ```ts
 const prepared = claim.prepareObservation(existingLease);
@@ -688,7 +713,7 @@ Use `mappedStateWrites` for other genuine target `State` objects that must
 change in the same publication. These writes are staged with the adopted caches
 and applied before deferred notifications. A notification callback can throw
 after publication; its failure is reported, while the published values remain in
-place. The plan’s `retired` promise reports its own registration cleanup and
+place. The plan's `retired` promise reports its own registration cleanup and
 notification outcome.
 
 Required transfer is an in-memory cache protocol. Its closed image contains
@@ -776,36 +801,13 @@ Starting another reset rejects the earlier reset promise with an `AbortError`.
 `reset()` after graph disposal, or from a write-restricted reactive scope,
 throws a `Fault` synchronously.
 
-## Query observation and progress
+Reset preflights every store's clearing generation and any selected query
+refresh before changing the graph epoch. If reset refuses at that preflight, it
+does not clear values, advance `graph.resetVersion`, or start refreshes. Aeolia
+does not wrap, clamp, or renumber exhausted counters, and it supplies no
+automatic recovery from exhaustion.
 
-Use `observeStore(graph, acquiredQuery)` to acquire the sole publisher for an
-already-existing query incarnation. The query must belong to the graph and be
-active. Acquisition does not create a store, fetch data, or renew idle
-retention. A collected query cannot be revived by acquiring a lease. After
-reset, a retained query handle can acquire a lease for its new incarnation.
-
-`lease.publish(value)` replaces the committed base beneath predictions and
-clears the incarnation's shared observation issue. It does not settle or
-supersede a request, resolve `ready`, change query status or error, or count as
-query progress. A request that was already running can still commit its result
-after a publication. A publication after a successful landing preserves that
-landing's freshness age. Equality and synchronous propagation follow the
-native store rules.
-
-`lease.reject(issue, diagnostic?)` stores the caller's opaque issue without
-changing the value or request outcome. An optional diagnostic reports its
-`cause` through the graph's continuation error route. `lease.report(cause)` uses
-that route without changing the issue. Disposing a lease releases its publisher
-slot and preserves the issue for a replacement lease on the same incarnation.
-The next valid publication clears the issue. Reset, collection, and graph or
-context retirement discard it. Stale lease methods return `false` without
-effects.
-
-Reading or subscribing to `lease.issue` retains query metadata while the
-incarnation lives. It does not activate an ordinary fetch or freshness timer,
-but a live issue reader joins reset's query refresh population. `lease.active`
-is lifecycle metadata that remains false after lease retirement. Its reads and subscriptions do
-not retain the query.
+## Query progress
 
 Each `QueryStore` exposes `progress`, a readable snapshot of the latest query
 execution. `observeQueryProgress(store)` provides a non-coalescing observation
@@ -825,57 +827,44 @@ not commit the query value or settle its request. `observeStore().publish()`
 also does not create a progress report.
 
 To observe reports that can occur synchronously during query acquisition, call
-`callQueryWithProgress(member, args, entries)`. Aeolia registers the eligible entries
-together at one current progress frontier before it starts the call's ordinary
-query work. Each entry receives a current seed and subsequent progress events in
-FIFO order, subject to the same replacement and interruption rules. Reports from
-before the cohort joined are not replayed. If progress
-delivery is already active, the seeds are queued and can arrive after the query
-member returns.
+`callQueryWithProgress(member, args, entries)`. Aeolia registers the eligible
+entries together at one current progress frontier before it starts the call's
+ordinary query work. Each entry receives a current seed and subsequent progress
+events in FIFO order, subject to the same replacement and interruption rules.
+Reports from before the cohort joined are not replayed. If progress delivery is
+already active, the seeds are queued and can arrive after the query member
+returns.
 
 Pass the genuine raw or bound query member and its original argument tuple. For
 an options-only call, use `[queryOptions(options)]` or `[undefined, options]`
 when the query accepts `undefined` input. The helper returns that call's genuine
 `QueryStore`.
 
-The optional fourth argument is a synchronous acquisition authority check. Aeolia
-calls it while preparing the cohort and before admitting a new request. If it
-throws, the acquisition is refused with that value; cleanup failures are also
-retained. Primitive return values, including `undefined` and `null`, are ignored.
-An object or function return refuses the acquisition: Aeolia attempts to observe
-it using the captured native Promise mechanism without calling an authored `then`
-method. A genuine Promise is rejected as asynchronous; a failed observation retains
-its original cause. Once a request is admitted, its existing Native owner controls
-cancellation and settlement. The authority check is not used for later revalidation
-or reset.
+The optional fourth argument is a synchronous acquisition authority check.
+Aeolia calls it while preparing the cohort and before admitting a new request.
+If it throws, the acquisition is refused with that value; cleanup failures are
+also retained. Primitive return values, including `undefined` and `null`, are
+ignored. An object or function return refuses the acquisition: Aeolia attempts
+to observe it using the captured native Promise mechanism without calling an
+authored `then` method. A genuine Promise is rejected as asynchronous; a failed
+observation retains its original cause. Once a request is admitted, its existing
+native owner controls cancellation and settlement. The authority check is not
+used for later revalidation or reset.
 
-Each entry supplies an `AbortSignal` and an `onEvent` method. The callback receives
-the genuine `QueryStore` for that call, a live `QueryProgressObservation`, and an
-idempotent stop function. Aborting the entry's signal or calling its stop removes
-only that listener. Neither action cancels a shared query request. Callbacks can
-run before the query member returns, so prepare their state before making the call.
-
-`ObservationPublishOptions.transfer` labels the exact observed base revision.
-The default `eligible` value keeps it eligible for supported snapshots. Use
-`exclude` only for a native fallback whose transfer policy has been explicitly
-qualified. This label does not describe later writes or stream values.
-
-`snapshot(graph)` serializes selected committed values, not executable graph
-machinery. Reconstruction therefore means creating another graph with the same
-contract and passing the snapshot to `adopt(target, state)`. Requests, timers,
-predictions, open streams, projections, callbacks, and signal identities do not
-cross that boundary.
-
-This state layer is still being stabilized. Its current integration suite is a
-behavioral baseline, not a compatibility promise for a published 1.0 API.
+Each entry supplies an `AbortSignal` and an `onEvent` method. The callback
+receives the genuine `QueryStore` for that call, a live
+`QueryProgressObservation`, and an idempotent stop function. Aborting the
+entry's signal or calling its stop removes only that listener. Neither action
+cancels a shared query request. Callbacks can run before the query member
+returns, so prepare their state before making the call.
 
 ## Context-bound mutation effects
 
 Bind a mutation when its callback completes a different result or its effects
 must reach context-bound query profiles. Use the original mutation definition
 and one `profileEffect` descriptor for every original effect position, in order.
-Registration captures callbacks without computing keys, acquiring stores or
-running selectors. Re-registering the same context, definition and profile token
+Registration captures callbacks without computing keys, acquiring stores, or
+running selectors. Re-registering the same context, definition, and profile token
 throws `TypeError`, even with equivalent callbacks.
 
 ```ts
@@ -912,21 +901,21 @@ const options =
 await saving.member({ id: "one", name: "Cedar" }, options);
 ```
 
-The resolver owns any input validation/transformation before calling
+The resolver owns any input validation and transformation before calling
 `phase.existing`. That operation finds existing active profiles for this context,
 original query and logical key. It starts no query and does not retain or revive
-an entry. Raw entries, other contexts and other original queries are excluded.
+an entry. Raw entries, other contexts, and other original queries are excluded.
 Each phase invokes the original selector once per effect. Settlement discovers
 its population afresh, so an entry acquired during the mutation receives its
 settled effect without receiving earlier optimistic work.
 
-Preparation completes every selector/resolver and checks every returned
+Preparation completes every selector and resolver and checks every returned
 instruction before publishing predictions or dispatching the run callback.
 `prepare` records membership without choosing a producer. `original` requests
 the exact original effect's native-value producer through a compatible typed
 ticket. A transformed completion uses a separately typed `predict` producer.
 Neither constructor evaluates a producer. Native prediction evaluation remains
-synchronous: a throw, forbidden reactive read or capacity fault is diagnosed and
+synchronous: a throw, forbidden reactive read, or capacity fault is diagnosed and
 that prediction is omitted. Other valid targets and the mutation can continue.
 These faults do not set an observation issue.
 
@@ -949,27 +938,27 @@ selector input and `current(target)` uses that target's current validated source
 Both retain its bound completion callback and the original effect's `on` policy.
 An invalidate effect refreshes only a value-live store; a revalidate effect
 starts its ordinary native refresh. Refresh completion is not awaited by the
-mutation. Individual resolution/application failures preserve their original
+mutation. Individual resolution and application failures preserve their original
 causes and use the existing continuation diagnostic channels; independent
 settled effects continue before the successful mutation result is returned.
 
 The context and graph own cancellation before preparation callbacks or waits.
-Caller cancellation, `graph.cancelPending()`, reset and context/graph disposal
+Caller cancellation, `graph.cancelPending()`, reset, and context or graph disposal
 can prevent pre-dispatch work. Once run has dispatched, an aborted transport
 signal alone does not suppress a callback's successful completion or effects.
-Reset, graph disposal and context retirement still prevent obsolete effects
+Reset, graph disposal, and context retirement still prevent obsolete effects
 from reaching another lifetime. `EffectContext.signal` is a cancellation hint,
-not the sole post-success authority check. Rejected run/output completion
-removes that mutation's predictions, applies no successful effects and does not
+not the sole post-success authority check. Rejected run or output completion
+removes that mutation's predictions, applies no successful effects, and does not
 replay a backend write. Raw `graph.api` mutation behavior is unchanged.
 
 ## Bound stream sessions and native addresses
 
 A stream binding fixes a genuine original stream member to one binding context.
-Registration is dormant: it computes no key, creates no store and opens no source.
-The binding is memoized for the exact graph, context, original declaration and raw
-member. The authored key remains unchanged. Equal keys in the raw namespace or
-another binding context identify separate physical entries.
+Registration is dormant: it computes no key, creates no store, and opens no
+source. The binding is memoized for the exact graph, context, original
+declaration, and raw member. The authored key remains unchanged. Equal keys in
+the raw namespace or another binding context identify separate physical entries.
 
 ```ts
 import { bindStream, createBindingContext, inspectBoundAddress, storeKey } from "aeolia";
@@ -987,65 +976,66 @@ if (address.kind === "stable" && address.state === "empty") {
 ```
 
 An ordinary member call joins the current session or opens a fresh one. Each
-returned wrapper fixes its value, availability, status, pending and error facets,
-subscriptions, writes and shared projections to the session it actually joined.
+returned wrapper fixes its value, availability, status, pending, and error facets,
+subscriptions, writes, and shared projections to the session it actually joined.
 The session identity is assigned before authored source or signal callouts. Two
-wrappers joining A return the same metadata object. A later B has a different
-session identity and can reuse the same physical store identity.
+wrappers that join session A return the same metadata object. A later session B
+has a different session identity and can reuse the same physical store identity.
 
 `binding.session(source)` uses the exact returned wrapper. It remains available
-after synchronous source failure, pre-abort, reset or disposal during opening,
+after synchronous source failure, pre-abort, reset, or disposal during opening,
 and after detachment. It reads metadata without touching idle time, retaining the
 source or performing I/O. Inheriting from a wrapper or supplying a wrapper from
 another binding throws `TypeError`. Value access still checks context and graph
 eligibility; disposal uses the native `Fault` channel.
 
-Retirement first revokes A's publication and acquisition authority, then takes one
-native visible capture before destructive clearing. The detachment promise
-resolves after this capture and A's logical clear/status work have been sealed or
-revoked. It does not wait for `iterator.return()` or transport cleanup. The receipt
-contains the original native end status and reason, and a tagged
-`terminalCapture`: either `{ kind: "captured", capture }` or
-`{ kind: "fault", cause }`. A captured result can itself be `changed`. Faults keep
-the original thrown cause, including `undefined`; presence does not use the value
-as a sentinel, so a stable present `undefined` differs from absence. A receipt
-makes no RPC outcome or transport acknowledgement claim.
+Retirement first revokes A's publication and acquisition authority, then takes
+one native visible capture before destructive clearing. The detachment promise
+resolves after this capture and A's logical clear and status work have been
+sealed or revoked. It does not wait for `iterator.return()` or transport
+cleanup. The receipt contains the original native end status and reason, and a
+tagged `terminalCapture`: either `{ kind: "captured", capture }` or `{ kind:
+"fault", cause }`. A captured result can itself be `changed`. Faults keep the
+original thrown cause, including `undefined`; presence does not use the value as
+a sentinel, so a stable present `undefined` differs from absence. A receipt
+makes no RPC outcome or transport acknowledgment claim.
 
 After detachment, A's value facets read its sealed terminal record. They never
 read B's current cells. A cannot write into B, and an old updater is rejected
 before invocation. Old subscriptions and metadata waiters cannot retain B.
-Ordinary `peekStore(A)` rejects an ended wrapper; it cannot serve as a substitute
+Ordinary `peekStore` rejects A's ended wrapper; it cannot serve as a substitute
 for the terminal capture. A shared `project(A, policy)` also stays on A. Reset
 applies the projection's native reset policy and closes the bound projection;
 it does not attach it to another opening. An explicit fresh member call opens B
-without replaying A's value, initial seed or source carrier. The first session
+without replaying A's value, initial seed, or source carrier. The first session
 after version 2 adoption can claim that exact imported base once; this is the
-seed's first session, not a later reopening of A. Initial, equality and snapshot
+seed's first session, not a later reopening of A. Initial, equality, and snapshot
 options still obey the native physical-entry conflict rules. Supplying an
 accepted initial explicitly can seed a fresh session. Raw stream reset and
 independent projection behavior retain their existing policies.
 
 `inspectBoundAddress(binding, key, { expected? })` accepts a genuine query or
-stream binding and an already-authored nonempty `StoreKey`. It invokes no member,
-key callback, acquisition, read subscription, transport or idle renewal. Inspecting
-a missing key creates no store or store identity. The returned stamp and condition
-hold the inspection facts for as long as the caller keeps either. The binding does
-not retain a history of keys that were only inspected. A stable result reports
-separate visible `present` and committed `basePresent` facts. An address is occupied while it has visible/base data, a
-native active or draining operation, a finite query attempt, or a retiring stream.
-An opening session can be occupied with both presence flags false.
+stream binding and an already-authored non-empty `StoreKey`. It invokes no
+member, key callback, acquisition, read subscription, transport, or idle
+renewal. Inspecting a missing key creates no store or store identity. The
+returned stamp and condition hold the inspection facts for as long as the caller
+keeps either. The binding does not retain a history of keys that were only
+inspected. A stable result reports separate visible `present` and committed
+`basePresent` facts. An address is occupied while it has visible or base data, a
+native active or draining operation, a finite query attempt, or a retiring
+stream. An opening session can be occupied with both presence flags false.
 
 A stable empty result additionally supplies an opaque, non-reserving condition.
 The condition belongs to that exact inspected binding and key, whether the
-binding is a query or a stream. Only the same stream binding's member can consume
-its stream-origin condition through `expectEmpty`. A query-origin condition has
-no query consumer and cannot authorize stream admission. The stream member
-validates its condition after authored pre-acquisition callbacks and immediately
-before the first native mutation.
-Stale, already-used, crossed or occupied conditions throw `TypeError` before
-clear, create, join or open. A condition does not reserve the address, force
-replacement or join an existing session. An ordinary call without a condition can
-open B after A retires, clearing the previous session state first.
+binding is a query or a stream. Only the same stream binding's member can
+consume its stream-origin condition through `expectEmpty`. A query-origin
+condition has no query consumer and cannot authorize stream admission. The
+stream member validates its condition after authored pre-acquisition callbacks
+and immediately before the first native mutation. Stale, already-used, crossed,
+or occupied conditions throw `TypeError` before clear, create, join, or open. A
+condition does not reserve the address, force replacement, or join an existing
+session. An ordinary call without a condition can open B after A retires,
+clearing the previous session state first.
 
 Each stable inspection includes an opaque address-local stamp. A stale
 genuine stamp returns `{ kind: "changed" }`; a fabricated or crossed stamp
@@ -1057,7 +1047,10 @@ existing extra-field behavior and provide no conditional admission through
 
 ## Positioned stream projections
 
-A positioned stream adds an opaque provider position to each source event. Declare one with `createPositionedStream`. The declaration keeps its existing key, store options, graph member and bound-stream behavior. A position does not create another key or store namespace.
+A positioned stream adds an opaque provider position to each source event.
+Declare one with `createPositionedStream`. The declaration keeps its existing
+key, store options, graph member, and bound-stream behavior. A position does not
+create another key or store namespace.
 
 ```ts
 import { createPositionedStream } from "aeolia";
@@ -1078,25 +1071,85 @@ const events = createPositionedStream({
 });
 ```
 
-The provider owns the position format and ordering rules. Its `open` callback must emit events strictly after the supplied `after` boundary when a reader is present. A live open omits the `after` and `reader` properties; a restored open supplies them as own properties. The native layer does not compare opaque positions or choose a starting cursor.
+The provider owns the position format and ordering rules. Its `open` callback
+must emit events strictly after the supplied `after` boundary when a reader is
+present. A live open omits the `after` and `reader` properties; a restored open
+supplies them as own properties. The native layer does not compare opaque
+positions or choose a starting cursor.
 
-Use `projectPositioned(member, input, policy)` to open an independent projection from a genuine raw member or stream binding. Use `project(streamStore, policy)` to attach a projection to a positioned stream's current shared session. Each projection tracks its own successful-fold position. A projection that joins a shared session during event delivery starts without a position and advances on the next event it actually folds.
+Use `projectPositioned(member, input, policy)` to open an independent projection
+from a genuine raw member or stream binding. Use `project(streamStore, policy)`
+to attach a projection to a positioned stream's current shared session. Each
+projection tracks its own successful-fold position. A projection that joins a
+shared session during event delivery starts without a position and advances on
+the next event it actually folds.
 
-`capturePositionedProjection(projection)` reads the native fold tuple without opening or pulling the source. It returns the borrowed value, lifecycle status, error, `hasPosition`, position, generation, revision and `resumable` state. Before the first event, `hasPosition` is false. The native layer does not invent a cursor at the provider's current head. A capture is an in-memory native handle, not a serializable authority; use the provider and application protocol to encode and authorize data for another process. `isPositionedCheckpointCurrent(capture)` detects native tuple, epoch, binding and generation changes, but it cannot certify mutations inside borrowed accumulator values. Before encoding or transferring a value, the application must apply its bounded ownership/encoding rules and recheck currentness at the required publication boundary.
+`capturePositionedProjection(projection)` reads the native fold tuple without
+opening or pulling the source. It returns the borrowed value, lifecycle status,
+error, `hasPosition`, position, generation, revision, and `resumable` state.
+Before the first event, `hasPosition` is false. The native layer does not invent
+a cursor at the provider's current head. A capture is an in-memory native
+handle, not a serializable authority; use the provider and application protocol
+to encode and authorize data for another process.
+`isPositionedCheckpointCurrent(capture)` detects native tuple, epoch, binding,
+and generation changes, but it cannot certify mutations inside borrowed
+accumulator values. Before encoding or transferring a value, the application
+must apply its bounded ownership and encoding rules and recheck currentness at
+the required publication boundary.
 
-A position advances only when the projection successfully installs the value produced by an event. The position and revision advance even when the projected value compares equal to the previous value. Native publication commits this tuple before notifying subscribers. An observer failure after that commit does not undo the fold. `positionedFoldReceipt(projection)` returns the latest successful-fold receipt, or `undefined` before the first successful fold; `acknowledgePositionedFold` rejects a foreign or stale-generation receipt.
+A position advances only when the projection successfully installs the value
+produced by an event. The position and revision advance even when the projected
+value compares equal to the previous value. Native publication commits this
+tuple before notifying subscribers. An observer failure after that commit does
+not undo the fold. `positionedFoldReceipt(projection)` returns the latest
+successful-fold receipt, or `undefined` before the first successful fold;
+`acknowledgePositionedFold` rejects a foreign or stale-generation receipt.
 
-A reducer failure marks the projection failed and makes its capture nonresumable. A reducer can mutate its borrowed accumulator before throwing, so the last visible value may no longer match the last successful position. Do not resume a failed projection from that value. Aeolia does not clone or freeze events, positions, reducer inputs or accumulator values.
+A reducer failure marks the projection failed and makes its capture
+nonresumable. A reducer can mutate its borrowed accumulator before throwing, so
+the last visible value may no longer match the last successful position. Do not
+resume a failed projection from that value. Aeolia does not clone or freeze
+events, positions, reducer inputs, or accumulator values.
 
-Use `preparePositionedRestore` when the target uses the same native declaration and provider as an authentic current capture. The provider validates the target input, reader, boundary, capture and seed before Aeolia issues a dormant restoration.
+Use `preparePositionedRestore` when the target uses the same native declaration
+and provider as an authentic current capture. The provider validates the target
+input, reader, boundary, capture, and seed before Aeolia issues a dormant
+restoration.
 
-Use `preparePositionedSeedRestore` when the target is a fresh graph or process and the application has decoded an accumulator value. Pass the target member, explicit target policy, `{ after, value }`, and a reader reserved by the target provider. The target provider authenticates that boundary and seed; the function does not require the source graph or its private capture identity. Accumulation seeds are arrays of emitted values, not positioned event envelopes. Reduction seeds use the reducer's accumulator type, which can differ from the event type.
+Use `preparePositionedSeedRestore` when the target is a fresh graph or process
+and the application has decoded an accumulator value. Pass the target member,
+explicit target policy, `{ after, value }`, and a reader reserved by the target
+provider. The target provider authenticates that boundary and seed; the function
+does not require the source graph or its private capture identity. Accumulation
+seeds are arrays of emitted values, not positioned event envelopes. Reduction
+seeds use the reducer's accumulator type, which can differ from the event type.
 
-Preparation validates the target reservation and installs the seed without opening the source or refolding a prefix. The returned restoration is dormant. `activate()` rechecks that the target and reader are current, then opens after the admitted boundary once. `discard()` closes an active restoration or releases a dormant reader. If a reader becomes stale after preparation, activation fails, closes the projection and releases the reservation. A preparation error leaves the reservation with its caller. Graph reset closes dormant and active restorations instead of reusing a one-shot reader, then preserves terminal status while resetting the value and error according to the projection policy. Graph disposal closes all projections; bound-context disposal also closes projections created through that context.
+Preparation validates the target reservation and installs the seed without
+opening the source or refolding a prefix. The returned restoration is dormant.
+`activate()` rechecks that the target and reader are current, then opens after
+the admitted boundary once. `discard()` closes an active restoration or releases
+a dormant reader. If a reader becomes stale after preparation, activation fails,
+closes the projection and releases the reservation. A preparation error leaves
+the reservation with its caller. Graph reset closes dormant and active
+restorations instead of reusing a one-shot reader, then preserves terminal
+status while resetting the value and error according to the projection policy.
+Graph disposal closes all projections; bound-context disposal also closes
+projections created through that context.
 
-The provider's `validateReader` and `isReaderCurrent` callbacks must be synchronous local checks and return exactly `true` for an admitted reader. They must not perform SQL or publish external state. `acknowledgePositionedFold` passes the provider an opaque native receipt only after a successful fold. That receipt does not prove that an external write, durable transaction or required-transfer publication committed. Applications own those protocols and must acknowledge or release their provider reader at the correct external boundary.
+The provider's `validateReader` and `isReaderCurrent` callbacks must be
+synchronous local checks and return exactly `true` for an admitted reader. They
+must not perform SQL or publish external state. `acknowledgePositionedFold`
+passes the provider an opaque native receipt only after a successful fold. That
+receipt does not prove that an external write, durable transaction, or
+required-transfer publication committed. Applications own those protocols and
+must acknowledge or release their provider reader at the correct external
+boundary.
 
-Positions and reader reservations are provider-specific. Aeolia sets no retention window, cursor encoding, authorization rule or fallback for missing history. The provider must reject an expired or invalid reservation before dormant issuance, and it must report an ordered gap through its own source behavior rather than silently skipping events.
+Positions and reader reservations are provider-specific. Aeolia sets no
+retention window, cursor encoding, authorization rule, or fallback for missing
+history. The provider must reject an expired or invalid reservation before
+dormant issuance, and it must report an ordered gap through its own source
+behavior rather than silently skipping events.
 
 A provider may define `initialBoundary(input, options)` on the same positioned
 source. Aeolia captures that callback with the source declaration and calls it
@@ -1106,14 +1159,13 @@ exclusive start or history position for that opening. If an empty source has
 no available initial boundary, required continuation refuses. Aeolia does not
 invent a default cursor or represent the anchor as an event.
 
-A provider may also define
-`readerLifetime(input, reader, after, seed)` on that source. Required positioned
-transfer needs this capability. It returns the genuine abort signal for that
-exact reservation and may return its already-issued immutable expiry as an
-absolute epoch time in the native clock domain. Every allowed reservation
-invalidation must be visible through the signal before the reservation becomes
-stale. A deadline does not renew or extend a reservation, and one reader's
-validation must not revoke another reader.
+A provider may also define `readerLifetime(input, reader, after, seed)` on that
+source. Required positioned transfer needs this capability. It returns the
+genuine abort signal for that exact reservation and may return its
+already-issued immutable expiry as an absolute epoch time in the native clock
+domain. Every allowed reservation invalidation must be visible through the
+signal before the reservation becomes stale. A deadline does not renew or extend
+a reservation, and one reader's validation must not revoke another reader.
 
 ### Acquire and release a reader
 
@@ -1122,13 +1174,13 @@ callback on the existing positioned source. The declaration captures it without
 invoking it. A framework performing automatic resumption calls it with the
 retained stream input, the same decoded `PositionedStoreRestoreSeed` object it
 will pass to restoration, and one effective acquisition signal. The hook adds
-no checkpoint representation, Store or replacement position.
+no checkpoint representation, Store, or replacement position.
 
 Return the original genuine Promise that completes the acquisition. Its
 fulfilled value must be a nonthenable envelope with an own data property
-`reader`. The Reader is opaque: it may be undefined, a Promise or a thenable.
-Transport it inside `{ reader }` and pass that exact Reader to restoration;
-returning or awaiting the Reader itself can assimilate it.
+`reader`. The reader is opaque. It may be `undefined`, a Promise, or a thenable.
+Transport it inside `{ reader }` and pass that exact reader to restoration;
+returning or awaiting the reader itself can assimilate it.
 
 Reject acquisition with the original cause when it fails, is unauthorized or
 cannot supply the requested continuation. There is no unavailable success
@@ -1138,21 +1190,21 @@ automatic resumption must reject a missing hook before opening the source.
 
 Aborting acquisition revokes publication authority; it does not prove that the
 provider operation ended. The caller retains the original Promise and releases
-a late-delivered Reader once. The provider remains responsible for resources it
+a late-delivered reader once. The provider remains responsible for resources it
 has not returned when acquisition rejects. The framework cannot prove or join
 detached provider work that it never receives.
 
 `releaseReader(input, reader)` runs once after its native owner closes or is
-discarded. Primitive results, including null, are ignored. An object or
+discarded. Primitive results, including `null`, are ignored. An object or
 function result is observed with the captured native Promise mechanism; a
 genuine returned cleanup Promise is retained and joined through the existing
 resource and graph/context retirement. Fulfillment values are ignored.
 Publication ends immediately while physical cleanup can remain pending.
 
 A synchronous throw or cleanup rejection retains its original cause, including
-undefined. Failed Promise observation also retains the original cause and
+`undefined`. Failed Promise observation also retains the original cause and
 leaves retirement incomplete: it cannot be treated as successful synchronous
-cleanup. Arbitrary thenables are not assimilated. Returning a Map, WeakMap or
+cleanup. Arbitrary thenables are not assimilated. Returning a `Map`, `WeakMap`, or
 another incidental object therefore changes retirement behavior. Use a block
 for synchronous side effects:
 
@@ -1169,14 +1221,15 @@ from the restoration resource's original `retired` Promise.
 
 ### Restore a shared Store session
 
-A graph member call for a positioned declaration returns a genuine `StreamStore<Event>`. Use
-`project(source, policy)` to attach each projection to that Store's current native
-session. The projection does not open another reader or fold the Store's retained
-value. Use `capturePositionedStore(source, requiredProjections)` to capture the
-Store and the exact finite tuple of projections that the target needs. Aeolia
-checks that every projection belongs to the source's session and that they share
-one completed event cut. Your application remains responsible for including every
-projection its continuation requires.
+A graph member call for a positioned declaration returns a genuine
+`StreamStore<Event>`. Use `project(source, policy)` to attach each projection to
+that Store's current native session. The projection does not open another reader
+or fold the Store's retained value. Use `capturePositionedStore(source,
+requiredProjections)` to capture the Store and the exact finite tuple of
+projections that the target needs. Aeolia checks that every projection belongs
+to the source's session and that they share one completed event cut. Your
+application remains responsible for including every projection its continuation
+requires.
 
 The checkpoint records the source Store identity, session identity, latest-event
 presence, provider position, required projection values in tuple order, and
@@ -1221,40 +1274,40 @@ An incomplete source landing, a failed required reducer, or projections at
 different event boundaries also cannot form one resumable group. Do not split
 the projections into separate readers or refold the prefix to make the group fit.
 
-When a checkpoint is not yet resumable, `observePositionedStoreCaptureState(checkpoint)`
-returns a native `Readable` that can signal when the session's capture state
-changes. Subscribe with `subscribe`: the initial notice is delivered
-synchronously. A `changed` notice has an opaque revision and means the caller
-should capture the actual source and required projections again. It is not a
-currentness, resumability, transfer, or publication receipt. Recheck the new
-checkpoint before using it.
+When a checkpoint is not yet resumable,
+`observePositionedStoreCaptureState(checkpoint)` returns a native `Readable`
+that can signal when the session's capture state changes. Subscribe with
+`subscribe`: the initial notice is delivered synchronously. A `changed` notice
+has an opaque revision and means the caller should capture the actual source and
+required projections again. It is not a currentness, resumability, transfer, or
+publication receipt. Recheck the new checkpoint before using it.
 
 The terminal notices are `closed`, `invalidated`, and `failed`; a `failed`
 notice retains the original `cause`, including `undefined`. A terminal notice
 remains sticky for that observation. Unsubscribing releases the observation and
 its deadline task without retaining, reopening, or stopping the shared source.
 
-The native group eligibility check also reads the source Store's actual prediction
-state. Any live optimistic prediction on that Store makes the group cut ineligible,
-even when the predicted value equals the current value. The checkpoint contains
-no prediction state or callables. If a prediction changes the Store's visible
-revision, an earlier eligible checkpoint becomes stale. After the prediction
-layer actually retires or reconciles and the positioned source base remains
-unchanged, a new group capture may be eligible. The earlier checkpoint never
-becomes current again. This restriction applies to positioned group capture;
-`peekStore` retains its existing effective-value capture, including optimistic
-predictions.
+The native group eligibility check also reads the source Store's actual
+prediction state. Any live optimistic prediction on that Store makes the group
+cut ineligible, even when the predicted value equals the current value. The
+checkpoint contains no prediction state or callables. If a prediction changes
+the Store's visible revision, an earlier eligible checkpoint becomes stale.
+After the prediction layer actually retires or reconciles and the positioned
+source base remains unchanged, a new group capture may be eligible. The earlier
+checkpoint never becomes current again. This restriction applies to positioned
+group capture; `peekStore` retains its existing effective-value capture,
+including optimistic predictions.
 
 The absence of a visible prediction does not prove that an affected operation
 has retired or that complete affected-operation coverage exists. The host or
 provider owns those gates.
 
-`preparePositionedStoreRestore(member, input, policies, seed, reader, options?)` creates the
-target group from a genuine target member and the target provider's admitted
-reader. The policy tuple determines the projection tuple and its value types.
-Target policies are code in the target runtime, not decoded wire callbacks.
-Ordinary restore keeps the legacy seed `{ after, latest, values }`; `latest` is
-an own property even when its value is `undefined`.
+`preparePositionedStoreRestore(member, input, policies, seed, reader, options?)`
+creates the target group from a genuine target member and the target provider's
+admitted reader. The policy tuple determines the projection tuple and its value
+types. Target policies are code in the target runtime, not decoded wire
+callbacks. Ordinary restore keeps the legacy seed `{ after, latest, values }`;
+`latest` is an own property even when its value is `undefined`.
 
 Required positioned transfer uses `{ boundary, base, values }`. `boundary` is
 `{ kind: "event" | "initial", after }`; `base` is either `{ present: false }`
