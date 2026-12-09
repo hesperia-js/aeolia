@@ -31,12 +31,22 @@ must be a boolean, equality and effect callbacks must be functions, and each
 optimistic map entry must pair a non-empty store key with a producer function.
 Store keys must be non-empty strings; Aeolia preserves their exact spelling.
 
-Use `queryOptions({...})` for options passed as the first argument. It brands a
-shallow-frozen copy; the operation validates the final options after applying
-any second-argument overrides. An empty options object and explicitly
+A sole unbranded object is query or mutation input, even when its fields match
+option names. For an inputless call, pass `queryOptions({...})` or use an explicit
+`undefined` input and a second options argument. The helper brands a shallow-frozen
+copy. The operation validates options after applying any second-argument
+overrides. An empty options object and explicitly
 `undefined` optional fields are valid. Additional properties are ignored.
 Cancellation signals and read-only maps are checked by their interfaces, so
 they do not need to share the current runtime's constructors.
+
+Adapters can call `normalizeOperationArguments(kind, input, options, afterRead?)` from either `aeolia` or `aeolia/contract` to resolve a caller's input and options before dispatch. A supplied authority callback can stop further reads after the caller loses ownership. The native member validates query or mutation options at dispatch.
+
+Use `queryStoreLifetime(store)` to stop an adapter's observation when an
+acquired query ends. Subscribe to `active` to hear about collection, reset,
+or disposal without keeping the query live. Call `isCurrent()` before publishing
+an async result if the graph could have reset before delivering notifications.
+The same Store key can be acquired again with a new lifetime.
 
 Invalid numeric bounds still throw a `contract` `Fault`: freshness windows
 must be finite and non-negative, and projection limits must be positive
@@ -172,6 +182,86 @@ Effects targeting a query with `void` or `undefined` input may omit `select`;
 the runtime targets that query's key directly. Queries with any other input,
 including `unknown` or a union that includes `undefined`, require `select` so
 the affected key is explicit.
+
+## Cancelling pending work
+
+`graph.cancelPending(reason?)` cancels the work already admitted when the call
+starts. It aborts active query and mutation signals, closes current keyed stream
+sessions and projection sources, and rejects an in-progress reset. The graph,
+API, store values, optimistic predictions, and readable identities remain
+available. Cancellation does not start a reset or advance `graph.resetVersion`.
+
+```ts
+graph.cancelPending(new Error("Request ended"));
+```
+
+The supplied reason becomes the captured work's abort reason and the captured
+reset promise's rejection reason. Omitting the reason, or passing `undefined`,
+uses an `AbortError`. A signal that was already aborted keeps its earlier reason.
+Query failures and stream or projection closure retain their ordinary lifecycle
+behavior; cancellation does not roll back values already committed.
+
+Cancellation captures its work before invoking abort listeners or source
+cleanup. Work explicitly started by those callbacks belongs to a later cohort
+and remains admitted unless another cancellation call captures it. Freshness,
+recovery, and collection timers are also outside the captured cohort. They may
+still trigger ordinary work while the graph remains alive. A cancelled reset
+keeps any state changes it already performed, but does not continue its remaining
+refresh and restart sequence.
+
+An abort signal cannot guarantee that authored work or an external transport
+stops. A mutation callback that ignores cancellation can still settle its promise
+and apply its ordinary effects in the same state epoch. A reset or graph disposal
+has its own rules for ignoring results from an earlier lifetime.
+
+Cancellation attempts every captured source's owned cleanup even if another
+cleanup throws. Escaping synchronous cleanup errors are reported together in an
+`AggregateError` after those attempts. Existing best-effort iterator `return()`
+method failures remain swallowed, and asynchronous host listener errors keep
+their host reporting behavior. Cancellation does not wait for iterator cleanup or
+physical transport termination.
+
+Calling `cancelPending()` after graph disposal does nothing. Dispose the graph
+when its readable state and resources should finally be released.
+
+## Retiring a graph
+
+Use `graph.retire()` when the graph's owner is finished with the graph and
+needs to wait for the work it admitted to complete:
+
+```ts
+try {
+  await graph.retire();
+} catch (error) {
+  console.error("Graph cleanup failed", error);
+}
+```
+
+Retirement permanently closes the graph. It disposes the graph immediately,
+aborts active work, and refuses new work and store reads with a `disposed`
+fault. Its promise waits for the original admitted query and
+mutation work, stream and projection reads, iterator returns, and owned cleanup.
+It also joins that work when an earlier reset, cancellation, or `dispose()`
+removed it from active state. Calling `dispose()` alone does not wait.
+
+After retirement is admitted, repeated and reentrant calls return the same
+promise. Make the first call outside a write-restricted reactive scope. If a
+first call on a live graph is write-restricted, it throws a `write-forbidden`
+fault synchronously and leaves the graph open for a later attempt.
+
+An original operation's failure remains on its existing result or fault channel;
+it does not by itself reject retirement. An owned cleanup failure rejects the
+retirement promise with its original cause. If several cleanup attempts fail,
+the promise rejects with an `AggregateError` whose `errors` follow attempt
+order, including repeated references when separate attempts throw the same
+object. If constructing that report fails, the promise rejects with the report
+construction failure.
+
+Abort signals request cancellation; they cannot force a provider or transport
+to stop. Retirement waits for the original work and cleanup Aeolia owns, not
+for detached work that a provider has stopped representing through its returned
+promise or iterator. If an owned operation or cleanup never settles, retirement
+remains pending.
 
 ## Resetting graph state
 

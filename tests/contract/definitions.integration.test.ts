@@ -113,6 +113,7 @@ test("contract validation rejects aliases, cycles, and orphan affected queries",
     key: () => "aliased",
     fetch: async () => 1,
   });
+
   expect(() =>
     defineContract({
       namespace: "test",
@@ -121,6 +122,7 @@ test("contract validation rejects aliases, cycles, and orphan affected queries",
   ).toThrow("contract alias: aliased.query");
 
   const store = createStore({ name: "aliased.store", initial: 1 });
+
   expect(() =>
     defineContract({
       namespace: "test",
@@ -129,6 +131,7 @@ test("contract validation rejects aliases, cycles, and orphan affected queries",
   ).toThrow("contract alias: aliased.store");
 
   const cyclic: Record<string, unknown> = {};
+
   cyclic.self = cyclic;
   expect(() =>
     defineContract({
@@ -152,6 +155,7 @@ test("contract validation rejects aliases, cycles, and orphan affected queries",
     ],
     run: async () => undefined,
   });
+
   expect(() => defineContract({ namespace: "test", operations: { mutation } })).toThrow(
     "contract: orphan.query",
   );

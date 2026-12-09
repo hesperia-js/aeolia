@@ -42,6 +42,7 @@ export function storeKey(value: string): StoreKey {
   if (!isStoreKey(value)) {
     throw new TypeError("StoreKey must be a non-empty string");
   }
+
   return value;
 }
 

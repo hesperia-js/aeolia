@@ -12,6 +12,8 @@ import {
 import { Fault } from "../../src/fault.ts";
 import { computed, subscribe, withoutWrites } from "../../src/reactive.ts";
 import { testBackend } from "../../src/testing.ts";
+import { adopt, AEOLIA_TAGGED_ENCODING, snapshot } from "../../src/realm.ts";
+import type { Generation } from "../../src/contract/types.ts";
 
 beforeEach(() => {
   jest.useFakeTimers();
@@ -35,6 +37,116 @@ async function nextTurn(): Promise<void> {
 }
 
 describe("Graph.reset", () => {
+  it("refuses an exhausted generation before clearing values or aborting a request", async () => {
+    const backend = testBackend();
+    const first = createStore({ name: "first", initial: 1, snapshot: true });
+    const exhausted = createStore({ name: "exhausted", initial: 2, snapshot: true });
+    const query = createQuery({
+      name: "limit.query",
+      key: () => "limit/query",
+      fetch: backend.respond<void, number>("limit.query"),
+    });
+    const graph = createGraph({
+      contract: defineContract({
+        namespace: "generation-limit",
+        operations: { first, exhausted, query },
+      }),
+    });
+
+    try {
+      const firstStore = graph.api.first();
+      const lastStore = graph.api.exhausted();
+      const pending = graph.api.query();
+
+      firstStore.set(8);
+      adopt(graph, {
+        version: 1,
+        namespace: "generation-limit",
+        encoding: AEOLIA_TAGGED_ENCODING,
+        entries: {
+          exhausted: { value: 9, generation: (Number.MAX_SAFE_INTEGER - 1) as Generation, age: 0 },
+        },
+      });
+      const before = snapshot(graph);
+
+      await expect(Promise.resolve().then(() => graph.reset())).rejects.toBeInstanceOf(RangeError);
+      expect(graph.resetVersion.get()).toBe(0);
+      expect(snapshot(graph)).toEqual(before);
+      expect(firstStore.value.get()).toBe(8);
+      expect(lastStore.value.get()).toBe(9);
+      expect(backend.calls[0]?.aborted).toBe(false);
+      expect(pending.pending.get()).toBe(true);
+    } finally {
+      graph.dispose();
+    }
+  });
+
+  it("rejects a reset cancelled in its first refresh, stops dispatch, and preserves reentrant raw work", async () => {
+    const reason = new Error("cancel running reset");
+    const requests: Array<{
+      input: string;
+      signal: AbortSignal;
+      result: ReturnType<typeof Promise.withResolvers<number>>;
+    }> = [];
+    let startSuccessor = (): void => undefined;
+    const query = createQuery({
+      name: "cancel-reset.query",
+      key: (input: string) => `cancel-reset/${input}`,
+      fetch: (input, options) => {
+        const result = Promise.withResolvers<number>();
+
+        requests.push({ input, signal: options.abortSignal, result });
+
+        if (input === "first") {
+          options.abortSignal.addEventListener("abort", () => startSuccessor(), { once: true });
+          graph.cancelPending(reason);
+        }
+
+        return result.promise;
+      },
+    });
+    const graph = createGraph({
+      contract: defineContract({ namespace: "cancel-reset", operations: { query } }),
+    });
+    const first = graph.api.query("first", { initial: 1 });
+    const second = graph.api.query("second", { initial: 2 });
+    const stopFirst = subscribe(first.status, () => undefined);
+    const stopSecond = subscribe(second.status, () => undefined);
+    let successor: typeof first | undefined;
+
+    startSuccessor = () => {
+      successor = graph.api.query("successor");
+    };
+
+    try {
+      const reset = graph.reset();
+
+      await expect(reset).rejects.toBe(reason);
+      expect(requests.map((request) => request.input)).toEqual(["first", "successor"]);
+      expect(requests[0]!.signal.reason).toBe(reason);
+      expect(requests[1]!.signal.aborted).toBe(false);
+      await expect(first.ready).rejects.toBe(reason);
+      expect(graph.resetVersion.get()).toBe(1);
+      expect(first.value.get()).toBeUndefined();
+      expect(second.value.get()).toBeUndefined();
+      expect(second.status.get()).toBe("empty");
+      expect(successor).toBeDefined();
+      const ready = successor!.ready;
+
+      requests[1]!.result.resolve(3);
+      await ready;
+      expect(successor!.value.get()).toBe(3);
+      requests[0]!.result.resolve(99);
+      await requests[0]!.result.promise;
+      expect(first.value.get()).toBeUndefined();
+      expect(successor!.value.get()).toBe(3);
+    } finally {
+      stopFirst();
+      stopSecond();
+      graph.dispose();
+    }
+  });
+
   it("preserves graph and store handles, restores declarations, and accepts fresh undefined data", async () => {
     const backend = testBackend();
     const query = createQuery({
@@ -62,6 +174,7 @@ describe("Graph.reset", () => {
 
     const stopQuery = subscribe(queryStore.value, () => undefined);
     const reset = graph.reset();
+
     expect(graph.api).toBe(api);
     expect(graph.resetVersion.get()).toBe(1);
     expect(versions).toEqual([0, 1]);
@@ -95,6 +208,7 @@ describe("Graph.reset", () => {
     const live = graph.api.query("live");
     const inactive = graph.api.query("inactive");
     const priorFailure = new Error("prior query failed");
+
     backend.reject(backend.calls[0]!, priorFailure);
     backend.resolve(backend.calls[1]!, 10);
     await flush();
@@ -103,6 +217,7 @@ describe("Graph.reset", () => {
     const stopStatus = subscribe(live.status, () => undefined);
 
     const reset = graph.reset();
+
     expect(backend.calls).toHaveLength(3);
     expect(live.value.get()).toBeUndefined();
     expect(live.error.get()).toBeUndefined();
@@ -128,11 +243,13 @@ describe("Graph.reset", () => {
       contract: defineContract({ namespace: "reset-write-restricted", operations: { query } }),
     });
     const store = graph.api.query(undefined);
+
     backend.resolve(backend.calls[0]!, 5);
     await expect(store.ready).resolves.toBe(5);
 
     const revalidation = store.revalidate();
     const activeCall = backend.calls[1]!;
+
     expect(store.status.get()).toBe("revalidating");
     expect(() => withoutWrites(() => graph.reset())).toThrow("write-forbidden");
     expect(graph.resetVersion.get()).toBe(0);
@@ -161,6 +278,7 @@ describe("Graph.reset", () => {
     const previous = backend.calls[0]!;
 
     const reset = graph.reset();
+
     expect(previous.aborted).toBe(true);
     expect(backend.calls).toHaveLength(2);
     backend.resolve(backend.calls[1]!, 8);
@@ -181,11 +299,13 @@ describe("Graph.reset", () => {
       contract: defineContract({ namespace: "reset-inactive", operations: { query } }),
     });
     const store = graph.api.query(undefined);
+
     backend.resolve(backend.calls[0]!, 7);
     await flush();
     expect(store.value.get()).toBe(7);
 
     const reset = graph.reset();
+
     expect(graph.resetVersion.get()).toBe(1);
     expect(store.value.get()).toBeUndefined();
     expect(backend.calls).toHaveLength(1);
@@ -207,6 +327,7 @@ describe("Graph.reset", () => {
       contract: defineContract({ namespace: "reset-reactivate", operations: { query } }),
     });
     const store = graph.api.query();
+
     backend.resolve(backend.calls[0]!, 4);
     await flush();
     expect(store.value.get()).toBe(4);
@@ -216,6 +337,7 @@ describe("Graph.reset", () => {
     expect(backend.calls).toHaveLength(1);
 
     const stop = subscribe(store.value, () => undefined);
+
     expect(backend.calls).toHaveLength(2);
     backend.resolve(backend.calls[1]!, 5);
     await flush();
@@ -224,6 +346,48 @@ describe("Graph.reset", () => {
     stop();
     graph.dispose();
   });
+
+  it.each(["set", "update"] as const)(
+    "keeps the refresh owed on activation after a query %s",
+    async (write) => {
+      const backend = testBackend();
+      const query = createQuery({
+        name: "reset.draft",
+        key: () => "reset/draft",
+        fetch: backend.respond<void, number>("reset.draft"),
+      });
+      const graph = createGraph({
+        contract: defineContract({ namespace: "reset-draft", operations: { query } }),
+      });
+      const store = graph.api.query();
+
+      try {
+        backend.resolve(backend.calls[0]!, 1);
+        await store.ready;
+        await graph.reset();
+
+        if (write === "set") store.set(4);
+        else store.update(() => 4);
+
+        expect(store.value.get()).toBe(4);
+        expect(backend.calls).toHaveLength(1);
+        const values: Array<number | undefined> = [];
+        const stop = subscribe(store.value, (value) => values.push(value));
+
+        try {
+          expect(backend.calls).toHaveLength(2);
+          expect(values).toEqual([4]);
+          backend.resolve(backend.calls[1]!, 7);
+          await expect(store.ready).resolves.toBe(7);
+          expect(values).toEqual([4, 7]);
+        } finally {
+          stop();
+        }
+      } finally {
+        graph.dispose();
+      }
+    },
+  );
 
   it("allows a keyed initial seed after reset only while empty and idle", async () => {
     const backend = testBackend();
@@ -237,16 +401,19 @@ describe("Graph.reset", () => {
     });
     const store = graph.api.query("one", { initial: 3 });
     const previousFetch = store.revalidate();
+
     backend.resolve(backend.calls[0]!, 4);
     await previousFetch;
     await expect(graph.reset()).resolves.toBeUndefined();
 
     const reseeded = graph.api.query("one", { initial: 9 });
+
     expect(reseeded.value.get()).toBe(9);
     expect(backend.calls).toHaveLength(1);
 
     const liveStop = subscribe(reseeded.status, () => undefined);
     const reset = graph.reset();
+
     expect(backend.calls).toHaveLength(2);
     expect(() => graph.api.query("one", { initial: 10 })).toThrow(Fault);
     expect(backend.calls[1]!.aborted).toBe(false);
@@ -272,6 +439,7 @@ describe("Graph.reset", () => {
     });
     const required = graph.api.query("required");
     let later = graph.api.query("later");
+
     backend.resolve(backend.calls[0]!, 1);
     backend.resolve(backend.calls[1]!, 2);
     await flush();
@@ -294,6 +462,7 @@ describe("Graph.reset", () => {
         return { ok: false as const, error };
       },
     );
+
     expect(backend.calls).toHaveLength(4);
     expect(later.status.get()).toBe("fetching");
     expect(settled).toBe(false);
@@ -322,6 +491,7 @@ describe("Graph.reset", () => {
       contract: defineContract({ namespace: "reset-adopted-refresh", operations: { query } }),
     });
     const store = graph.api.query(undefined);
+
     backend.resolve(backend.calls[0]!, 1);
     await flush();
     const stop = subscribe(store.status, () => undefined);
@@ -332,6 +502,7 @@ describe("Graph.reset", () => {
     });
     const obsolete = backend.calls[1]!;
     const current = store.revalidate();
+
     expect(backend.calls).toHaveLength(3);
     expect(obsolete.aborted).toBe(true);
 
@@ -360,6 +531,7 @@ describe("Graph.reset", () => {
       contract: defineContract({ namespace: "reset-adopted-abort", operations: { query } }),
     });
     const store = graph.api.query(undefined);
+
     backend.resolve(backend.calls[0]!, 1);
     await flush();
     const stop = subscribe(store.status, () => undefined);
@@ -377,6 +549,7 @@ describe("Graph.reset", () => {
     );
     const obsolete = backend.calls[1]!;
     const replacement = store.revalidate();
+
     backend.reject(obsolete, new DOMException("obsolete fetch was aborted", "AbortError"));
     await flush();
     expect(settled).toBe(false);
@@ -400,6 +573,7 @@ describe("Graph.reset", () => {
       contract: defineContract({ namespace: "reset-obsolete-success", operations: { query } }),
     });
     const store = graph.api.query(undefined);
+
     backend.resolve(backend.calls[0]!, 1);
     await flush();
     const stop = subscribe(store.status, () => undefined);
@@ -409,8 +583,10 @@ describe("Graph.reset", () => {
       settled = true;
     });
     const obsolete = backend.calls[1]!;
+
     store.revalidate();
     const replacement = backend.calls[2]!;
+
     backend.resolve(obsolete, 99);
     await nextTurn();
     expect(settled).toBe(false);
@@ -444,6 +620,7 @@ describe("Graph.reset", () => {
       }),
     });
     const store = graph.api.query(undefined);
+
     requests[0]!.resolve(1);
     await flush();
     const stop = subscribe(store.status, () => undefined);
@@ -454,6 +631,7 @@ describe("Graph.reset", () => {
     });
     const obsolete = requests[1]!;
     let reentrant: Promise<void> | undefined;
+
     obsolete.abortSignal.addEventListener("abort", () => {
       reentrant = store.revalidate();
     });
@@ -487,6 +665,7 @@ describe("Graph.reset", () => {
     });
     const store = graph.api.query(undefined);
     const stop = subscribe(store.status, () => undefined);
+
     backend.resolve(backend.calls[0]!, 1);
     await flush();
 
@@ -494,9 +673,11 @@ describe("Graph.reset", () => {
       () => ({ ok: true as const }),
       (error: unknown) => ({ ok: false as const, error }),
     );
+
     expect(backend.calls).toHaveLength(2);
     backend.reject(backend.calls[1]!, undefined);
     const outcome = await reset;
+
     expect(outcome).toEqual({ ok: false, error: undefined });
     expect(store.status.get()).toBe("failed");
     expect(store.error.get()).toBeUndefined();
@@ -518,6 +699,7 @@ describe("Graph.reset", () => {
     const first = graph.api.query("first");
     const second = graph.api.query("second");
     const third = graph.api.query("third");
+
     backend.resolve(backend.calls[0]!, 1);
     backend.resolve(backend.calls[1]!, 2);
     backend.resolve(backend.calls[2]!, 3);
@@ -539,6 +721,7 @@ describe("Graph.reset", () => {
     );
     const firstFailure = undefined;
     const secondFailure = new Error("second refresh failed");
+
     backend.reject(backend.calls[3]!, firstFailure);
     backend.resolve(backend.calls[5]!, 4);
     await flush();
@@ -549,6 +732,7 @@ describe("Graph.reset", () => {
       () => undefined,
       (error: unknown) => error,
     );
+
     expect(resetError).toBeInstanceOf(AggregateError);
     expect((resetError as AggregateError).errors).toEqual([firstFailure, secondFailure]);
     expect(third.value.get()).toBe(4);
@@ -579,6 +763,7 @@ describe("Graph.reset", () => {
     );
     const secondReset = graph.reset();
     const firstError = await firstResult;
+
     expect(firstError).toMatchObject({ name: "AbortError" });
     expect(backend.calls[0]!.aborted).toBe(true);
     expect(backend.calls[1]!.aborted).toBe(true);
@@ -622,6 +807,7 @@ describe("Graph.reset", () => {
     });
     const store = graph.api.query({ id: "one" });
     const stop = subscribe(store.value, () => undefined);
+
     backend.resolve(backend.calls[0]!, 10);
     await flush();
 
@@ -634,14 +820,17 @@ describe("Graph.reset", () => {
       () => undefined,
       (error: unknown) => error,
     );
+
     expect(store.value.get()).toBe(14);
     const reset = graph.reset();
+
     expect(oldMutationCall.aborted).toBe(true);
     expect(oldFailureCall.aborted).toBe(true);
     backend.resolve(backend.calls[3]!, 20);
     await expect(reset).resolves.toBeUndefined();
 
     const newMutation = graph.api.mutation({ id: "one", amount: 2 });
+
     expect(store.value.get()).toBe(22);
     backend.resolve(oldMutationCall, undefined);
     await oldMutation;
@@ -681,9 +870,11 @@ describe("Graph.reset", () => {
     const graph = createGraph({
       contract: defineContract({ namespace: "reset-reentrant", operations: { query, mutation } }),
     });
+
     startReset = () => graph.reset();
     const store = graph.api.query(undefined);
     const stop = subscribe(store.value, () => undefined);
+
     backend.resolve(backend.calls[0]!, 10);
     await flush();
 
@@ -691,6 +882,7 @@ describe("Graph.reset", () => {
       () => ({ ok: true as const }),
       (error: unknown) => ({ ok: false as const, error }),
     );
+
     expect(await outcome).toMatchObject({ ok: false, error: { name: "AbortError" } });
     expect(backend.calls.filter((call) => call.name === "reset.reentrant-mutation")).toHaveLength(
       0,
@@ -728,6 +920,36 @@ describe("Graph.reset", () => {
     graph.dispose();
   });
 
+  it("leaves a stream closed after reset when only availability is observed", async () => {
+    let opens = 0;
+    const stream = createStream({
+      name: "reset.availability-stream",
+      key: () => "reset/availability-stream",
+      async *open(_input: void) {
+        opens += 1;
+        yield 7;
+      },
+    });
+    const graph = createGraph({
+      contract: defineContract({ namespace: "reset-availability-stream", operations: { stream } }),
+    });
+    const store = graph.api.stream();
+    const available = Promise.withResolvers<void>();
+    const stop = subscribe(store.available, (value) => {
+      if (value) available.resolve();
+    });
+
+    try {
+      await available.promise;
+      await graph.reset();
+      expect(opens).toBe(1);
+      expect(store.available.get()).toBe(false);
+    } finally {
+      stop();
+      graph.dispose();
+    }
+  });
+
   it("restarts a live stream and rejects emissions from its retired session", async () => {
     const sessions: Array<{
       readonly abortSignal: AbortSignal;
@@ -741,11 +963,13 @@ describe("Graph.reset", () => {
           abortSignal,
           pending: [] as Array<(result: IteratorResult<number>) => void>,
         };
+
         sessions.push(session);
         const iterator: AsyncIterator<number> = {
           next: () => new Promise((resolve) => session.pending.push(resolve)),
           return: async () => ({ done: true, value: undefined }),
         };
+
         return { [Symbol.asyncIterator]: () => iterator };
       },
     });
@@ -754,11 +978,16 @@ describe("Graph.reset", () => {
     });
     const store = graph.api.stream(undefined);
     const stop = subscribe(store.value, () => undefined);
+
     expect(sessions).toHaveLength(1);
 
     const reset = graph.reset();
+
     expect(sessions).toHaveLength(2);
     expect(sessions[0]!.abortSignal.aborted).toBe(true);
+    expect(sessions[0]!.abortSignal.reason).toMatchObject({
+      message: "A graph reset canceled work from the previous state.",
+    });
     expect(store.value.get()).toBeUndefined();
     await expect(reset).resolves.toBeUndefined();
 
@@ -802,6 +1031,7 @@ describe("Graph.reset", () => {
         operations: { completedStream, failedStream, reentrantStream },
       }),
     });
+
     requestResetDuringFinish = () => {
       resetDuringFinish = graph.reset();
     };
@@ -810,6 +1040,7 @@ describe("Graph.reset", () => {
         kind: "accumulate",
         max: 4,
       });
+
       return { value: projection.value, status: projection.status, error: projection.error };
     })();
     const failedReadables = (() => {
@@ -818,6 +1049,7 @@ describe("Graph.reset", () => {
         initial: 10,
         step: (total, item) => total + item,
       });
+
       return { value: projection.value, status: projection.status, error: projection.error };
     })();
     const waitForStatus = (
@@ -826,6 +1058,7 @@ describe("Graph.reset", () => {
     ): Promise<void> =>
       new Promise<void>((resolve) => {
         let stop = (): void => undefined;
+
         stop = subscribe(status, (value) => {
           if (value !== expected) return;
           stop();
@@ -865,11 +1098,13 @@ describe("Graph.reset", () => {
         initial: 20,
         step: (total, item) => total + item,
       });
+
       return { value: projection.value, status: projection.status, error: projection.error };
     })();
     const reentrantFailure = new Error("terminal reset should clear this failure");
     const reentrantStatus = waitForStatus(reentrantReadables.status, "failed");
     const previousResetVersion = graph.resetVersion.get();
+
     backend.emit("reset.reentrant-projection-failure", 5);
     backend.end("reset.reentrant-projection-failure", reentrantFailure);
     await reentrantStatus;
@@ -905,18 +1140,21 @@ describe("Graph.reset", () => {
     expect(store.value.get()).toBe(1);
 
     const endedReset = graph.reset();
+
     expect(backend.calls).toHaveLength(2);
     expect(store.status.get()).toBe("opening");
     expect(store.value.get()).toBeUndefined();
     await expect(endedReset).resolves.toBeUndefined();
 
     const failure = new Error("stream failed before reset");
+
     backend.end("reset.terminal-stream", failure);
     await flush();
     expect(store.status.get()).toBe("failed");
     expect(store.error.get()).toBe(failure);
 
     const failedReset = graph.reset();
+
     expect(backend.calls).toHaveLength(3);
     expect(store.status.get()).toBe("opening");
     expect(store.error.get()).toBeUndefined();
@@ -952,9 +1190,11 @@ describe("Graph.reset", () => {
     const graph = createGraph({
       contract: defineContract({ namespace: "reset-reentrant-open", operations: { stream } }),
     });
+
     startReset = () => graph.reset();
     const store = graph.api.stream(undefined);
     const stop = subscribe(store.status, () => undefined);
+
     expect(iteratorCalls).toBe(1);
 
     const firstReset = graph.reset();
@@ -962,6 +1202,7 @@ describe("Graph.reset", () => {
       () => ({ ok: true as const }),
       (error: unknown) => ({ ok: false as const, error }),
     );
+
     expect(await firstResult).toMatchObject({ ok: false, error: { name: "AbortError" } });
     await expect(nestedReset).resolves.toBeUndefined();
     expect(openCalls).toBe(3);
@@ -1000,6 +1241,7 @@ describe("Graph.reset", () => {
     const graph = createGraph({
       contract: defineContract({ namespace: "reset-reentrant-iterator", operations: { stream } }),
     });
+
     startReset = () => graph.reset();
     const store = graph.api.stream(undefined);
     const stop = subscribe(store.status, () => undefined);
@@ -1009,6 +1251,7 @@ describe("Graph.reset", () => {
       () => ({ ok: true as const }),
       (error: unknown) => ({ ok: false as const, error }),
     );
+
     expect(await firstResult).toMatchObject({ ok: false, error: { name: "AbortError" } });
     await expect(nestedReset).resolves.toBeUndefined();
     expect(openCalls).toBe(3);
@@ -1031,11 +1274,13 @@ describe("Graph.reset", () => {
     });
     const source = graph.api.stream(undefined);
     const projection = project(source, { kind: "accumulate", max: 5 });
+
     backend.emit("reset.projection-stream", 1);
     await flush();
     expect(projection.value.get()).toEqual([1]);
 
     const reset = graph.reset();
+
     await expect(reset).resolves.toBeUndefined();
     expect(projection.value.get()).toEqual([]);
     expect(backend.calls).toHaveLength(2);
@@ -1060,11 +1305,13 @@ describe("Graph.reset", () => {
           abortSignal,
           pending: [] as Array<(result: IteratorResult<number>) => void>,
         };
+
         sessions.push(session);
         const iterator: AsyncIterator<number> = {
           next: () => new Promise((resolve) => session.pending.push(resolve)),
           return: async () => ({ done: true, value: undefined }),
         };
+
         return { [Symbol.asyncIterator]: () => iterator };
       },
     });
@@ -1075,12 +1322,14 @@ describe("Graph.reset", () => {
       }),
     });
     const projection = project(graph, stream, undefined, { kind: "accumulate", max: 5 });
+
     expect(sessions).toHaveLength(1);
     sessions[0]!.pending[0]!({ done: false, value: 1 });
     await flush();
     expect(projection.value.get()).toEqual([1]);
 
     const reset = graph.reset();
+
     expect(sessions).toHaveLength(2);
     expect(sessions[0]!.abortSignal.aborted).toBe(true);
     expect(projection.status.get()).toBe("open");
@@ -1112,11 +1361,13 @@ describe("Graph.reset", () => {
           abortSignal,
           pending: [] as Array<(result: IteratorResult<number>) => void>,
         };
+
         sessions.push(session);
         const iterator: AsyncIterator<number> = {
           next: () => new Promise((resolve) => session.pending.push(resolve)),
           return: async () => ({ done: true, value: undefined }),
         };
+
         return { [Symbol.asyncIterator]: () => iterator };
       },
     });
@@ -1129,6 +1380,7 @@ describe("Graph.reset", () => {
         operations: { stream },
       }),
     });
+
     startReset = () => graph.reset();
     const projection = project(graph, stream, undefined, {
       kind: "reduce",
@@ -1138,9 +1390,11 @@ describe("Graph.reset", () => {
           resetFromReducer = true;
           reset = startReset();
         }
+
         return sum + item;
       },
     });
+
     sessions[0]!.pending[0]!({ done: false, value: 5 });
     await flush();
     await expect(reset).resolves.toBeUndefined();
@@ -1175,6 +1429,7 @@ describe("Graph.reset", () => {
         initial: 10,
         step: (total, item) => total + item,
       });
+
       return { status: projection.status, error: projection.error };
     })();
     const failure = new Error("terminal projection failed");
@@ -1243,6 +1498,7 @@ describe("Graph.reset", () => {
       stderr: "pipe",
     });
     const childError = new TextDecoder().decode(child.stderr);
+
     if (child.exitCode !== 0) throw new Error(childError || `GC child exited ${child.exitCode}`);
   });
 

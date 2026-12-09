@@ -12,10 +12,35 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve, sep } from "node:path";
+import { isAbsolute, join, resolve, sep } from "node:path";
 import { chromium } from "playwright";
 
 const root = resolve(import.meta.dir, "../..");
+const chromeExecutablePath = process.env.AEOLIA_CHROME_EXECUTABLE_PATH;
+const expectedChromeVersion = process.env.AEOLIA_CHROME_EXPECTED_VERSION;
+
+if (
+  expectedChromeVersion !== undefined &&
+  (!expectedChromeVersion.trim() || chromeExecutablePath === undefined)
+)
+  throw new Error("AEOLIA_CHROME_EXPECTED_VERSION requires an explicit Chrome executable");
+
+if (chromeExecutablePath !== undefined) {
+  if (!chromeExecutablePath.trim() || !isAbsolute(chromeExecutablePath))
+    throw new Error("AEOLIA_CHROME_EXECUTABLE_PATH must be a nonempty absolute path");
+
+  let executable;
+
+  try {
+    executable = await stat(chromeExecutablePath);
+  } catch (cause) {
+    throw new Error("Cannot inspect AEOLIA_CHROME_EXECUTABLE_PATH", { cause });
+  }
+
+  if (!executable.isFile())
+    throw new Error("AEOLIA_CHROME_EXECUTABLE_PATH must name a regular file");
+}
+
 const archiveArguments = Bun.argv.slice(2);
 
 if (archiveArguments.length > 1 || archiveArguments[0]?.startsWith("-"))
@@ -23,15 +48,18 @@ if (archiveArguments.length > 1 || archiveArguments[0]?.startsWith("-"))
 
 const archiveArgument = archiveArguments[0];
 let suppliedArchive: string | undefined;
+
 if (archiveArgument !== undefined) {
   try {
     suppliedArchive = await realpath(resolve(process.cwd(), archiveArgument));
     if (!(await stat(suppliedArchive)).isFile()) throw new Error("Path is not a regular file");
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);
+
     throw new Error(`Cannot read package archive "${archiveArgument}": ${reason}`);
   }
 }
+
 const temporary = await mkdtemp(join(tmpdir(), "aeolia-package-"));
 const consumer = join(temporary, "consumer");
 const archive = join(temporary, "aeolia.tgz");
@@ -44,15 +72,18 @@ async function run(args: string[], cwd: string, expectedExit = 0): Promise<strin
     new Response(child.stderr).text(),
     child.exited,
   ]);
+
   assert.equal(exitCode, expectedExit, `${args.join(" ")}\n${stdout}\n${stderr}`);
   return stdout + stderr;
 }
 
 try {
   await mkdir(consumer);
+
   if (suppliedArchive === undefined)
     await run([process.execPath, "pm", "pack", "--filename", archive], root);
   else await copyFile(suppliedArchive, archive);
+
   await writeFile(
     join(consumer, "package.json"),
     JSON.stringify({
@@ -64,6 +95,7 @@ try {
   await run([process.execPath, "install", "--ignore-scripts", "--offline"], consumer);
   const installed = join(consumer, "node_modules", "aeolia");
   const manifest = await Bun.file(join(installed, "package.json")).json();
+
   assert.equal(
     manifest.name,
     sourceManifest.name,
@@ -83,9 +115,12 @@ try {
 
   const fixtures = await readdir(import.meta.dir);
   const typeFixtures = fixtures.filter((name) => name.endsWith(".types.ts"));
+
   assert.ok(typeFixtures.length > 0, "No consumer type fixtures found");
+
   for (const name of [...typeFixtures, "consumer.mjs", "mapped-error.mjs"])
     await copyFile(join(import.meta.dir, name), join(consumer, name));
+
   await writeFile(
     join(consumer, "tsconfig.json"),
     JSON.stringify({
@@ -112,8 +147,10 @@ try {
     join(consumer, "run.mjs"),
     'import { verifyConsumer } from "./consumer.mjs";\nawait verifyConsumer();\nconsole.log("PASS consumer workflow");\n',
   );
+
   for (const runtime of [process.execPath, "node"]) {
     const output = await run([runtime, "run.mjs"], consumer);
+
     assert.match(output, /PASS consumer workflow/);
     console.log(`PASS packed consumer workflow: ${runtime === process.execPath ? "Bun" : "Node"}`);
   }
@@ -124,6 +161,7 @@ try {
     sourceLines.findIndex((line) =>
       line.includes('throw new TypeError("Invalid query declaration.")'),
     ) + 1;
+
   assert.ok(throwLine > 0, "Locate the deliberate declaration error for the source-map check");
   assert.match(error, /TypeError: Invalid query declaration\./);
   assert.ok(
@@ -141,19 +179,24 @@ try {
     ),
   );
   const files = new Map<string, string>([["/consumer.mjs", join(consumer, "consumer.mjs")]]);
+
   for await (const path of new Bun.Glob("dist/**/*").scan({ cwd: installed, onlyFiles: true }))
     files.set("/package/" + path.replaceAll("\\", "/"), join(installed, path));
+
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
     fetch(request) {
       const path = new URL(request.url).pathname;
+
       if (path === "/")
         return new Response(
           `<!doctype html><script type="importmap">${JSON.stringify({ imports })}</script>`,
           { headers: { "content-type": "text/html" } },
         );
+
       const file = files.get(path);
+
       return file === undefined
         ? new Response("Not found", { status: 404 })
         : new Response(Bun.file(file), {
@@ -166,16 +209,33 @@ try {
           });
     },
   });
+
   try {
-    const browser = await chromium.launch();
+    const browser = await (chromeExecutablePath === undefined
+      ? chromium.launch()
+      : chromium.launch({ executablePath: chromeExecutablePath }));
+
     try {
+      const actualChromeVersion = browser.version();
+
+      console.log("Chrome runtime version: " + actualChromeVersion);
+
+      if (expectedChromeVersion !== undefined)
+        assert.equal(
+          actualChromeVersion,
+          expectedChromeVersion,
+          "Unexpected Chrome runtime version",
+        );
+
       const page = await browser.newPage();
       const errors: string[] = [];
+
       page.on("pageerror", (error) => errors.push(error.message));
       await page.goto(server.url.href);
       await page.evaluate(async () => {
         const url = "/consumer.mjs";
         let timer: ReturnType<typeof setTimeout>;
+
         try {
           await Promise.race([
             import(url).then(({ verifyConsumer }) => verifyConsumer()),
@@ -188,7 +248,7 @@ try {
         }
       });
       assert.deepEqual(errors, [], "Browser errors during the packed consumer workflow");
-      console.log(`PASS packed consumer workflow: Chromium ${browser.version()}`);
+      console.log(`PASS packed consumer workflow: Chromium ${actualChromeVersion}`);
     } finally {
       await browser.close();
     }

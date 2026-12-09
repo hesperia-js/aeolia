@@ -8,7 +8,14 @@ import type {
 import { __internal as reactiveInternal } from "../reactive.ts";
 import { addSignalAbort } from "../utils.ts";
 import { Fault } from "../fault.ts";
-import { assertStoreOpen, reportContinuationError } from "./faults.ts";
+import { AbortError, assertStoreOpen, reportContinuationError } from "./faults.ts";
+import {
+  beginQueryProgress,
+  completeQueryProgress,
+  failQueryProgress,
+  interruptQueryProgress,
+  reportQueryProgress,
+} from "./query-progress.ts";
 import {
   isCurrentRequest,
   createCaller,
@@ -17,9 +24,22 @@ import {
   writeElapsedStatuses,
 } from "./status.ts";
 import { interact, scheduleSweep, touch, updateCollectionCandidate } from "./collection.ts";
-import { issue, recordLanding, retirePredictions } from "./store-state.ts";
+import { nextGeneration, recordLanding, retirePredictions } from "./store-state.ts";
+import {
+  beginPhysicalWork,
+  canReplacePhysicalCarrier,
+  createPhysicalCompletion,
+  finishPhysicalWork,
+  normalizePhysicalPromise,
+  physicalCleanup,
+} from "./retirement.ts";
 
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
+
+interface QueryAdmission {
+  assertCurrent(): void;
+  admitted(): void;
+}
 
 export function finishRequest<T>(runtime: StoreRuntime<T>, request: QueryRequest): boolean {
   if (request.settled) return false;
@@ -34,6 +54,7 @@ export function finishRequest<T>(runtime: StoreRuntime<T>, request: QueryRequest
     !request.superseded &&
     request.generation === runtime.generation &&
     request.resetEpoch === runtime.graph.__runtime.resetEpoch;
+
   if (current) runtime.lastSettledAt = Date.now();
   return current;
 }
@@ -56,12 +77,16 @@ export function settleQuerySuccess<T>(
   const state = runtime.graph.__runtime;
   const current = finishRequest(runtime, request);
   const wasActive = runtime.activeRequest === request;
+
   if (wasActive) runtime.activeRequest = undefined;
+
   if (!current || runtime.disposed || !wasActive) {
     scheduleSweep(runtime.graph.__runtime);
     return;
   }
+
   runtime.recoveryDisarmed = false;
+
   try {
     reactiveInternal.batch(() => {
       retirePredictions(runtime, request.predictionIds);
@@ -71,6 +96,9 @@ export function settleQuerySuccess<T>(
     if (!runtime.disposed && request.resetEpoch === state.resetEpoch)
       reportContinuationError(state, error);
   }
+
+  completeQueryProgress(runtime, request);
+
   if (!runtime.disposed && request.resetEpoch === state.resetEpoch) {
     try {
       armStoreTimer(runtime);
@@ -90,12 +118,16 @@ export function settleQueryFailure<T>(
   const state = runtime.graph.__runtime;
   const current = finishRequest(runtime, request);
   const wasActive = runtime.activeRequest === request;
+
   if (wasActive) runtime.activeRequest = undefined;
+
   if (!current || runtime.disposed || !wasActive) {
     scheduleSweep(runtime.graph.__runtime);
     return;
   }
+
   runtime.recoveryDisarmed = request.automaticRecovery;
+
   try {
     reactiveInternal.batch(() => {
       runtime.failing = true;
@@ -108,12 +140,18 @@ export function settleQueryFailure<T>(
     if (!runtime.disposed && request.resetEpoch === state.resetEpoch)
       reportContinuationError(state, error);
   }
+
+  if (request.controller.signal.aborted) interruptQueryProgress(runtime, request, reason);
+  else failQueryProgress(runtime, request, reason);
+
   if (runtime.disposed || request.resetEpoch !== state.resetEpoch) return;
+
   if (request.automaticRecovery)
     reportContinuationError(
       state,
       new Fault("contract", [runtime.key as string, "automatic query recovery exhausted"]),
     );
+
   if (!runtime.disposed && request.resetEpoch === state.resetEpoch) {
     try {
       armStoreTimer(runtime);
@@ -130,9 +168,10 @@ export function startQuery<T>(
   force: boolean,
   abortSignal?: AbortSignal,
   automaticRecovery = false,
+  admission?: QueryAdmission,
 ): Promise<void> {
   return (
-    startQueryRequest(runtime, caller, force, abortSignal, automaticRecovery)?.promise ??
+    startQueryRequest(runtime, caller, force, abortSignal, automaticRecovery, admission)?.promise ??
     Promise.resolve()
   );
 }
@@ -143,127 +182,274 @@ export function startQueryRequest<T>(
   force: boolean,
   abortSignal?: AbortSignal,
   automaticRecovery = false,
+  admission?: QueryAdmission,
 ): QueryRequest | undefined {
   assertStoreOpen(runtime);
   reactiveInternal.assertWritesAllowed(runtime.committed);
   const state = runtime.graph.__runtime;
-  const resetEpoch = state.resetEpoch;
-  interact(state);
-  if (!force) {
+  const expectedGeneration = runtime.generation;
+  const joinCurrent = (): QueryRequest | undefined => {
+    if (force) return undefined;
     const existing = isCurrentRequest(runtime);
-    if (existing != null) {
+
+    if (existing !== undefined) {
       runtime.refreshOnActivation = false;
-      return existing;
+      admission?.admitted();
     }
-  }
-  if (!force && runtime.recoveryDisarmed) return undefined;
-  runtime.refreshOnActivation = false;
-  if (force) {
-    runtime.recoveryDisarmed = false;
-  }
-  if (runtime.activeRequest != null && !runtime.activeRequest.settled) {
-    runtime.activeRequest.superseded = true;
-    runtime.activeRequest.controller.abort();
-    if (state.resetEpoch !== resetEpoch || state.disposed) return undefined;
-  }
-  if (runtime.timer != null) {
-    clearTimeout(runtime.timer);
-    runtime.timer = undefined;
-  }
-  const controller = new AbortController();
-  const removeCallerAbort = addSignalAbort(abortSignal, controller);
-  const generation = issue(runtime);
-  const source: QuerySource<T> = { query: caller.query, input: caller.input };
-  let resolveOutcome!: QueryRequest["resolveOutcome"];
-  const outcome = new Promise<QueryOutcome>((resolve) => {
-    resolveOutcome = resolve;
-  });
-  const request: QueryRequest = {
-    controller,
-    generation,
-    resetEpoch,
-    automaticRecovery,
-    predictionIds: reactiveInternal
-      .signalValue(runtime.predictionStack)
-      .filter((prediction) => prediction.succeeded && !prediction.dead)
-      .map((prediction) => prediction.id),
-    promise: Promise.resolve(),
-    outcome,
-    resolveOutcome,
-    outcomeReported: false,
-    removeCallerAbort,
-    settled: false,
-    superseded: false,
+
+    return existing;
   };
-  runtime.source = source;
-  runtime.requests.add(request);
-  updateCollectionCandidate(runtime);
-  const predecessor = runtime.activeRequest;
-  if (
-    state.resetOperation?.epoch === resetEpoch &&
-    predecessor !== undefined &&
-    !predecessor.settled &&
-    !predecessor.outcomeReported &&
-    predecessor.resetEpoch === resetEpoch
-  ) {
-    predecessor.outcomeReported = true;
-    void outcome.then((result) => predecessor.resolveOutcome(result));
-  }
-  runtime.activeRequest = request;
-  state.activeControllers.add(controller);
-  let setupError: unknown;
-  let setupFailed = false;
-  try {
-    reactiveInternal.batch(() => {
-      runtime.failing = false;
-      runtime.errorCell.set(undefined);
-      touch(runtime);
-      writeAllStatuses(runtime);
-    });
-  } catch (error) {
-    setupError = error;
-    setupFailed = true;
-  }
-  if (state.resetEpoch !== resetEpoch || state.disposed) {
-    if (setupFailed) reportContinuationError(state, setupError);
-    return request;
-  }
-  const onRequestAbort = (): void => {
+  const checkAdmission = (): QueryRequest | undefined => {
+    admission?.assertCurrent();
+    const existing = joinCurrent();
+
     if (
-      !request.superseded &&
-      !request.settled &&
-      runtime.activeRequest === request &&
-      request.generation === runtime.generation &&
-      request.resetEpoch === state.resetEpoch &&
-      !runtime.disposed
+      existing === undefined &&
+      admission !== undefined &&
+      runtime.generation !== expectedGeneration
     )
-      settleQueryFailure(runtime, request, controller.signal.reason);
+      throw new AbortError("Query acquisition lost its generation.");
+
+    return existing;
   };
-  controller.signal.addEventListener("abort", onRequestAbort, { once: true });
-  request.removeRequestAbort = () => controller.signal.removeEventListener("abort", onRequestAbort);
-  if (controller.signal.aborted) onRequestAbort();
-  if (request.resetEpoch !== state.resetEpoch || runtime.disposed) return request;
-  let result: Promise<T>;
+
+  if (force || (!runtime.recoveryDisarmed && isCurrentRequest(runtime) === undefined))
+    nextGeneration(runtime.generation);
+
+  const acquisition = beginPhysicalWork(state.retirement, "acquisition");
+
   try {
-    const options = {
-      abortSignal: controller.signal,
-      graph: state.graph.id,
-      key: runtime.key,
+    const resetEpoch = state.resetEpoch;
+
+    interact(state);
+
+    const joined = checkAdmission();
+
+    if (joined !== undefined) return joined;
+
+    if (!force && runtime.recoveryDisarmed) {
+      admission?.admitted();
+      return undefined;
+    }
+
+    if (runtime.activeRequest != null && !runtime.activeRequest.settled) {
+      const predecessor = runtime.activeRequest;
+
+      predecessor.superseded = true;
+      predecessor.controller.abort();
+      interruptQueryProgress(runtime, predecessor, predecessor.controller.signal.reason);
+      if (state.resetEpoch !== resetEpoch || state.disposed) return undefined;
+    }
+
+    if (admission !== undefined) {
+      const existing = checkAdmission();
+
+      if (existing !== undefined) return existing;
+    }
+
+    nextGeneration(runtime.generation);
+
+    const controller = new AbortController();
+    const unlinkCallerAbort = addSignalAbort(
+      abortSignal,
+      controller,
+      (remove) => physicalCleanup(state.retirement, remove),
+      () => !state.disposed && state.resetEpoch === resetEpoch,
+    );
+    const removeCallerAbort = (): void => physicalCleanup(state.retirement, unlinkCallerAbort);
+
+    if (state.resetEpoch !== resetEpoch || state.disposed) {
+      removeCallerAbort();
+      return undefined;
+    }
+
+    let generation: QueryRequest["generation"];
+
+    try {
+      if (admission !== undefined) {
+        const existing = checkAdmission();
+
+        if (existing !== undefined) {
+          removeCallerAbort();
+          return existing;
+        }
+      }
+
+      generation = nextGeneration(runtime.generation);
+    } catch (error) {
+      removeCallerAbort();
+      throw error;
+    }
+
+    if (runtime.timer !== undefined) {
+      clearTimeout(runtime.timer);
+      runtime.timer = undefined;
+    }
+
+    runtime.generation = generation;
+    runtime.refreshOnActivation = false;
+    if (force) runtime.recoveryDisarmed = false;
+    const source: QuerySource<T> = { query: caller.query, input: caller.input };
+    let resolveOutcome!: QueryRequest["resolveOutcome"];
+    const outcome = new Promise<QueryOutcome>((resolve) => {
+      resolveOutcome = resolve;
+    });
+    const request: QueryRequest = {
+      controller,
+      progressIdentity: Object.freeze({}),
+      generation,
+      resetEpoch,
+      automaticRecovery,
+      predictionIds: reactiveInternal
+        .signalValue(runtime.predictionStack)
+        .filter((prediction) => prediction.succeeded && !prediction.dead)
+        .map((prediction) => prediction.id),
+      promise: Promise.resolve(),
+      outcome,
+      resolveOutcome,
+      outcomeReported: false,
+      callerAbortSignal: abortSignal,
+      removeCallerAbort,
+      settled: false,
+      superseded: false,
     };
-    result = Promise.resolve(caller.query.fetch(caller.input, options));
-  } catch (error) {
-    result = Promise.reject(error);
+
+    runtime.source = source;
+    runtime.requests.add(request);
+    updateCollectionCandidate(runtime);
+    const predecessor = runtime.activeRequest;
+
+    if (
+      state.resetOperation?.epoch === resetEpoch &&
+      predecessor !== undefined &&
+      !predecessor.settled &&
+      !predecessor.outcomeReported &&
+      predecessor.resetEpoch === resetEpoch
+    ) {
+      predecessor.outcomeReported = true;
+      void outcome.then((result) => predecessor.resolveOutcome(result));
+    }
+
+    runtime.activeRequest = request;
+    state.activeControllers.add(controller);
+    admission?.admitted();
+    let setupError: unknown;
+    let setupFailed = false;
+
+    try {
+      reactiveInternal.batch(() => {
+        runtime.failing = false;
+        runtime.errorCell.set(undefined);
+        touch(runtime);
+        writeAllStatuses(runtime);
+      });
+    } catch (error) {
+      setupError = error;
+      setupFailed = true;
+    }
+
+    if (state.resetEpoch !== resetEpoch || state.disposed) {
+      if (setupFailed) reportContinuationError(state, setupError);
+      return request;
+    }
+
+    beginQueryProgress(runtime, request);
+
+    const onRequestAbort = (): void => {
+      if (
+        !request.superseded &&
+        !request.settled &&
+        runtime.activeRequest === request &&
+        request.generation === runtime.generation &&
+        request.resetEpoch === state.resetEpoch &&
+        !runtime.disposed
+      )
+        settleQueryFailure(runtime, request, controller.signal.reason);
+    };
+
+    controller.signal.addEventListener("abort", onRequestAbort, { once: true });
+    request.removeRequestAbort = () =>
+      physicalCleanup(state.retirement, () =>
+        controller.signal.removeEventListener("abort", onRequestAbort),
+      );
+    if (controller.signal.aborted) onRequestAbort();
+    if (request.resetEpoch !== state.resetEpoch || runtime.disposed) return request;
+    const original = beginPhysicalWork(state.retirement, "query");
+    let fetched: unknown;
+    let fetchedReturned = false;
+    let acknowledged = true;
+    let result: Promise<T>;
+
+    try {
+      const options = {
+        abortSignal: controller.signal,
+        graph: state.graph.id,
+        key: runtime.key,
+        reportProgress: (value: unknown) => reportQueryProgress(runtime, request, value),
+      };
+      const settledBeforeFetchRead = request.settled;
+      const activeBeforeFetchRead = runtime.activeRequest;
+      const fetch = caller.query.fetch;
+
+      if (
+        state.disposed ||
+        runtime.disposed ||
+        runtime.activeRequest !== activeBeforeFetchRead ||
+        request.settled !== settledBeforeFetchRead ||
+        (settledBeforeFetchRead
+          ? !controller.signal.aborted || activeBeforeFetchRead !== undefined
+          : activeBeforeFetchRead !== request) ||
+        request.superseded ||
+        request.generation !== runtime.generation ||
+        request.resetEpoch !== state.resetEpoch
+      ) {
+        finishPhysicalWork(original);
+        return request;
+      }
+
+      fetched = Reflect.apply(fetch, caller.query, [caller.input, options]);
+      fetchedReturned = true;
+      original.original = fetched;
+      result = normalizePhysicalPromise(fetched as T | PromiseLike<T>);
+    } catch (error) {
+      if (
+        fetchedReturned &&
+        fetched !== null &&
+        (typeof fetched === "object" || typeof fetched === "function")
+      )
+        acknowledged = false;
+
+      const rejected = createPhysicalCompletion<T>();
+
+      rejected.reject(error);
+      result = rejected.promise;
+    }
+
+    const observer = result.then;
+
+    if (!canReplacePhysicalCarrier(result, observer)) acknowledged = false;
+    request.promise = Reflect.apply(observer, result, [
+      (value: T) => {
+        try {
+          settleQuerySuccess(runtime, request, value);
+        } finally {
+          if (acknowledged) finishPhysicalWork(original);
+        }
+      },
+      (error: unknown) => {
+        try {
+          settleQueryFailure(runtime, request, error);
+        } finally {
+          if (acknowledged) finishPhysicalWork(original);
+        }
+      },
+    ]) as Promise<void>;
+    if (original.active) original.continuation = request.promise;
+    if (setupFailed) throw setupError;
+    return request;
+  } finally {
+    finishPhysicalWork(acquisition);
   }
-  request.promise = result.then(
-    (value) => {
-      settleQuerySuccess(runtime, request, value);
-    },
-    (error) => {
-      settleQueryFailure(runtime, request, error);
-    },
-  );
-  if (setupFailed) throw setupError;
-  return request;
 }
 
 export function callerForSource<T>(
@@ -273,6 +459,7 @@ export function callerForSource<T>(
   const existing = runtime.callers.find(
     (entry) => entry.query === source.query && Object.is(entry.input, source.input),
   );
+
   if (existing != null) return existing;
   const caller = createCaller(
     runtime,
@@ -280,59 +467,75 @@ export function callerForSource<T>(
     source.input,
     asWindow(undefined, source.query.revalidateAfterMs),
   );
+
   runtime.callers.push(caller);
   return caller;
 }
 
 export function armStoreTimer<T>(runtime: StoreRuntime<T>): void {
   assertStoreOpen(runtime);
+
   if (runtime.timer != null) {
     clearTimeout(runtime.timer);
     runtime.timer = undefined;
   }
+
   if (runtime.recoveryDisarmed) return;
   if (runtime.dropped || isCurrentRequest(runtime) != null) return;
   const base = Math.max(runtime.lastLandingAt ?? 0, runtime.lastSettledAt ?? 0);
+
   if (base === 0 && runtime.lastLandingAt === undefined && runtime.lastSettledAt === undefined)
     return;
+
   const at = Date.now();
   let deadline: number | undefined =
     runtime.invalidated && !runtime.failing && runtime.valueLive ? at : undefined;
+
   for (const caller of runtime.callers) {
     if (!Number.isFinite(caller.windowMs)) continue;
     const candidate = base + caller.windowMs;
+
     if (candidate <= at) {
       if (runtime.valueLive || caller.statusCell.peek() === "ready") deadline = at;
       continue;
     }
+
     if (deadline === undefined || candidate < deadline) deadline = candidate;
   }
+
   if (deadline === undefined) return;
   const delay = Math.min(MAX_TIMER_DELAY_MS, Math.max(0, deadline - at));
+
   runtime.timer = setTimeout(() => {
     runtime.timer = undefined;
     if (runtime.disposed || runtime.dropped) return;
     const firedAt = Date.now();
+
     if (firedAt < deadline) {
       armStoreTimer(runtime);
       return;
     }
+
     try {
       writeElapsedStatuses(runtime, base, firedAt);
     } catch (error) {
       reportContinuationError(runtime.graph.__runtime, error);
     }
+
     if (runtime.valueLive && runtime.source != null) {
       const source = runtime.source;
       const caller = callerForSource(runtime, source);
       const recovering = runtime.failing;
+
       try {
         void startQuery(runtime, caller, false, undefined, recovering);
       } catch (error) {
         reportContinuationError(runtime.graph.__runtime, error);
       }
+
       return;
     }
+
     armStoreTimer(runtime);
   }, delay);
 }
@@ -340,12 +543,14 @@ export function armStoreTimer<T>(runtime: StoreRuntime<T>): void {
 export function invalidateStore<T>(runtime: StoreRuntime<T>): void {
   if (runtime.disposed) return;
   interact(runtime.graph.__runtime);
+
   if (runtime.invalidated) {
     // Repeated invalidation is still an interaction for collection's idle
     // period, even though it does not create another state transition.
     touch(runtime);
     return;
   }
+
   runtime.invalidated = true;
   touch(runtime);
   writeAllStatuses(runtime);

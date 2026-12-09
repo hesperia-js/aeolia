@@ -4,6 +4,8 @@ import { computed, watch } from "../../src/reactive.ts";
 import { createGraph } from "../../src/contract/index.ts";
 import { defineContract, createQuery, createStore } from "../../src/contract/index.ts";
 import { testBackend } from "../../src/testing.ts";
+import { adopt, AEOLIA_TAGGED_ENCODING, snapshot } from "../../src/realm.ts";
+import type { Generation } from "../../src/contract/types.ts";
 
 beforeEach(() => {
   jest.useFakeTimers();
@@ -26,8 +28,58 @@ async function flush(): Promise<void> {
 }
 
 describe("Aeolia graph and stores", () => {
+  it.each(["already exhausted", "exhausted by a nested write"] as const)(
+    "refuses an updater when its generation is %s",
+    (mode) => {
+      const nested = mode === "exhausted by a nested write";
+      const definition = createStore({ name: "counter", initial: 4, snapshot: true });
+      const graph = createGraph({ contract: contractWithStore(definition) });
+      const limit = Number.MAX_SAFE_INTEGER;
+
+      try {
+        const store = graph.api.local();
+
+        adopt(graph, {
+          version: 1,
+          namespace: "graph-tests",
+          encoding: AEOLIA_TAGGED_ENCODING,
+          entries: {
+            counter: { value: 4, generation: (limit - (nested ? 2 : 1)) as Generation, age: 0 },
+          },
+        });
+        let entered = 0;
+        let failure: unknown;
+
+        try {
+          store.update(() => {
+            entered += 1;
+            store.set(101);
+            return 100;
+          });
+        } catch (error) {
+          failure = error;
+        }
+
+        expect({
+          entered,
+          failure,
+          value: store.value.get(),
+          generation: Number(snapshot(graph).entries.counter?.generation),
+        }).toEqual({
+          entered: nested ? 1 : 0,
+          failure: expect.any(RangeError),
+          value: nested ? 101 : 4,
+          generation: limit,
+        });
+      } finally {
+        graph.dispose();
+      }
+    },
+  );
+
   it("rejects invalid graph bounds as contract faults", () => {
     const contract = defineContract({ namespace: "graph-tests", operations: {} });
+
     for (const options of [
       { contract, idleMs: Number.POSITIVE_INFINITY },
       { contract, maxPredictions: 0 },
@@ -108,6 +160,7 @@ describe("Aeolia graph and stores", () => {
       idleMs: 10,
     });
     const store = graph.at("temporary");
+
     store.set("value");
     await flush();
     jest.advanceTimersByTime(11);
@@ -121,6 +174,7 @@ describe("Aeolia graph and stores", () => {
     const graph = createGraph({ contract: contractWithStore(definition), idleMs: 1 });
     const store = graph.store(definition);
     const stop = watch(store.value, () => undefined);
+
     await flush();
     jest.advanceTimersByTime(100);
     expect(store.value.get()).toBe(1);
@@ -135,6 +189,7 @@ describe("Aeolia graph and stores", () => {
     const right = createGraph({ contract });
     const leftStore = left.store(definition);
     const rightStore = right.store(definition);
+
     leftStore.set(7);
 
     expect(rightStore.value.get()).toBe(0);
@@ -159,6 +214,7 @@ describe("Aeolia graph and stores", () => {
     const faults: Fault[] = [];
     const stopFaults = onFault(graph, (fault) => faults.push(fault));
     const store = graph.store(definition);
+
     store.set(2);
 
     expect(store.value.get()).toBe(2);
@@ -185,6 +241,7 @@ describe("Aeolia graph and stores", () => {
         reported.push(error);
       },
     });
+
     onFault(graph, () => {
       throw marker;
     });
@@ -212,6 +269,7 @@ describe("Aeolia graph and stores", () => {
     });
     const store = graph.api.query({ id: "7" });
     const call = backend.calls[0]!;
+
     graph.dispose();
     graph.dispose();
 
@@ -239,7 +297,14 @@ describe("Aeolia graph and stores", () => {
     });
     const store = graph.api.query({ id: "moved" });
     const call = backend.calls[0]!;
+
     store.set({ id: "local" });
+    const latest = store.revalidate();
+
+    expect(call.aborted).toBe(true);
+    backend.resolve(backend.calls[1]!, { id: "new" });
+    await latest;
+
     jest.advanceTimersByTime(5);
     backend.resolve(call, { id: "late" });
     await flush();
@@ -262,6 +327,7 @@ describe("Aeolia graph and stores", () => {
     });
     const store = graph.api.query({ id: "status" });
     const call = backend.calls[0]!;
+
     backend.resolve(call, "ready");
     await flush();
     const derived = computed(() => store.status.get());
@@ -269,6 +335,7 @@ describe("Aeolia graph and stores", () => {
     const stop = watch(derived, () => {
       notifications += 1;
     });
+
     expect(derived.get()).toBe("ready");
     jest.advanceTimersByTime(11);
     expect(derived.get()).toBe("stale");
@@ -290,6 +357,7 @@ describe("Aeolia graph and stores", () => {
       idleMs: 10,
     });
     const store = graph.api.query(undefined);
+
     backend.resolve(backend.calls[0]!, 1);
     await flush();
     const stop = watch(store.pending, () => undefined);

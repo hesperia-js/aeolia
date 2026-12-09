@@ -1,4 +1,7 @@
 import type { Readable } from "../reactive.ts";
+import type { Unsubscribe } from "../fault.ts";
+import { isPositionedStreamDefinition } from "./positioned-stream.ts";
+import type { PositionedStreamDefinition, PositionedStreamMember } from "./positioned-types.ts";
 import { isAbortSignal, isObject } from "../utils.ts";
 import type { GraphId, StoreKey, StoreStatus, StreamStatus } from "./identity.ts";
 import { isStoreKey } from "./identity.ts";
@@ -32,14 +35,22 @@ export interface Store<T> {
   readonly value: Readable<T | undefined>;
 
   /**
-   * Commits a local value and advances the store generation.
+   * Whether this store has a visible value, including a present `undefined`
+   * or an effective optimistic prediction. Observing availability retains
+   * the store without starting a fetch or arming its freshness timer.
+   */
+  readonly available: Readable<boolean>;
+
+  /**
+   * Commits a local value beneath any active predictions.
    *
-   * An in-flight request is allowed to settle, but its older result cannot
-   * overwrite this newer generation. Active predictions remain layered over
-   * the new committed value.
+   * For a query, the current request can still publish a result, and the
+   * write preserves freshness, recorded failure, and any refresh already due.
+   * Other stores advance their generation when written.
    *
    * @param value - The value to commit beneath active predictions.
    * @throws A {@link Fault} If the graph or store has been disposed.
+   * @throws A `RangeError` If the write requires an exhausted generation.
    * Synchronous observer, equality, or propagation failures may also be
    * rethrown to the caller.
    */
@@ -54,6 +65,7 @@ export interface Store<T> {
    * @param next - Pure update function used to produce the next committed
    * value.
    * @throws A {@link Fault} If the graph or store has been disposed.
+   * @throws A `RangeError` If the write requires an exhausted generation.
    * Synchronous updater, observer, equality, or propagation failures may also
    * be rethrown to the caller.
    */
@@ -65,10 +77,10 @@ export interface Store<T> {
  *
  * Multiple calls for one key share the value, error, and active request, but
  * each returned view has its own status and freshness window. It remains a
- * writable store, so `set` and `update` can establish local authoritative
- * state while a request is in flight.
+ * writable store. Writes appear immediately while a current fetch can still
+ * publish its result.
  */
-export interface QueryStore<T> extends Store<T> {
+export interface QueryStore<T, P = never> extends Store<T> {
   /**
    * Resolves with the committed query value when this caller is ready.
    *
@@ -90,11 +102,20 @@ export interface QueryStore<T> extends Store<T> {
    */
   readonly ready: Promise<T>;
 
+  /** Reactive progress for the execution currently associated with this key. */
+  readonly progress: Readable<QueryProgressSnapshot<P>>;
+
   /** Whether this caller currently has a fetching or revalidating request. */
   readonly pending: Readable<boolean>;
 
-  /** The latest shared query failure, or `undefined` when none is recorded. */
-  readonly error: Readable<unknown>;
+  /**
+   * The latest shared query failure, or `undefined` when none is recorded.
+   *
+   * `clear()` removes the recorded failure and updates each caller's status.
+   * It preserves freshness and refresh scheduling. Existing settled
+   * `ready` promises retain their outcomes.
+   */
+  readonly error: Readable<unknown> & { clear(): void };
 
   /** The lifecycle status for this query caller. */
   readonly status: Readable<StoreStatus>;
@@ -247,23 +268,24 @@ export interface ValueOptions<T> {
   readonly snapshot?: boolean;
 }
 
-type OptionChecks = readonly (readonly [string, (value: unknown) => boolean])[];
+type OptionChecks = readonly (readonly [
+  string,
+  (value: unknown, afterRead?: () => void, cleanup?: (action: () => void) => void) => boolean,
+])[];
 
-function matchesOptions(value: unknown, checks: OptionChecks): boolean {
+function matchesOptions(
+  value: unknown,
+  checks: OptionChecks,
+  afterRead?: () => void,
+  cleanup?: (action: () => void) => void,
+): boolean {
   if (!isObject(value) || typeof value === "function" || Array.isArray(value)) return false;
   return checks.every(([field, check]) => {
     const option: unknown = Reflect.get(value, field);
-    return option === undefined || check(option);
-  });
-}
 
-function hasOptionFields(value: unknown, checks: OptionChecks): boolean {
-  return (
-    isObject(value) &&
-    typeof value !== "function" &&
-    !Array.isArray(value) &&
-    checks.some(([field]) => Object.hasOwn(value, field))
-  );
+    afterRead?.();
+    return option === undefined || check(option, afterRead, cleanup);
+  });
 }
 
 const valueOptionValidators = {
@@ -292,22 +314,27 @@ function isNamedDeclaration(value: unknown): value is { readonly name: string } 
 }
 
 /** Validates value options; the caller's arbitrary initial data remains unknown. */
-export function isValueOptions(value: unknown): value is ValueOptions<unknown> {
-  return matchesOptions(value, valueOptionChecks);
+export function isValueOptions(
+  value: unknown,
+  afterRead?: () => void,
+): value is ValueOptions<unknown> {
+  return matchesOptions(value, valueOptionChecks, afterRead);
 }
 
 /** Validates the cancellation-only options accepted by explicit revalidation. */
 export function isCancellationOptions(
   value: unknown,
+  afterRead?: () => void,
 ): value is Pick<ValueOptions<unknown>, "abortSignal"> {
-  return (
-    isObject(value) &&
-    typeof value !== "function" &&
-    !Array.isArray(value) &&
-    (!("abortSignal" in value) ||
-      value.abortSignal === undefined ||
-      isAbortSignal(value.abortSignal))
-  );
+  if (!isObject(value) || typeof value === "function" || Array.isArray(value)) return false;
+  const hasSignal = "abortSignal" in value;
+
+  afterRead?.();
+  if (!hasSignal) return true;
+  const signal = value.abortSignal;
+
+  afterRead?.();
+  return signal === undefined || isAbortSignal(signal, afterRead);
 }
 
 /** Options for one query caller, extending keyed value configuration. */
@@ -325,19 +352,40 @@ export interface StoreOptions<T> extends ValueOptions<T> {
   readonly revalidateAfterMs?: number;
 }
 
+/** A query-call listener owned independently from the shared query request. */
+export interface QueryProgressCohortEntry<T, P> {
+  /** Revokes this listener without cancelling the query request. */
+  readonly signal: AbortSignal;
+  /**
+   * Receives the current seed and subsequent progress events in native FIFO order.
+   * The callback can run before the query member returns.
+   * @param event - Current progress or a later accepted event.
+   * @param context - This call's genuine store, live observation and listener-only stop.
+   */
+  onEvent(
+    event: QueryProgressEvent<P>,
+    context: {
+      /** The genuine query-store wrapper returned by this member call. */
+      readonly store: QueryStore<T, P>;
+      /** The live progress observation for that store. */
+      readonly observation: QueryProgressObservation<P>;
+      /** Idempotently removes this listener without cancelling the request. */
+      readonly stop: Unsubscribe;
+    },
+  ): void;
+}
+
 const storeOptionChecks = Object.entries({
   ...valueOptionValidators,
   revalidateAfterMs: (value: unknown) => typeof value === "number",
 } satisfies Record<keyof StoreOptions<unknown>, (value: unknown) => boolean>);
 
 /** Validates query option types; effective freshness bounds are checked when used. */
-export function isStoreOptions(value: unknown): value is StoreOptions<unknown> {
-  return matchesOptions(value, storeOptionChecks);
-}
-
-/** Recognizes the options-only call form, including malformed option values. */
-export function hasStoreOptionFields(value: unknown): boolean {
-  return hasOptionFields(value, storeOptionChecks);
+export function isStoreOptions(
+  value: unknown,
+  afterRead?: () => void,
+): value is StoreOptions<unknown> {
+  return matchesOptions(value, storeOptionChecks, afterRead);
 }
 
 /** Context supplied to a query, mutation, or stream callback. */
@@ -360,8 +408,100 @@ export interface FetchOptions extends CallContext {
   readonly key: StoreKey;
 }
 
+/** Fetch options for a query that can publish execution-scoped progress. */
+export type QueryFetchOptions<P = never> = FetchOptions &
+  ([P] extends [never]
+    ? { readonly reportProgress?: (value: never) => void }
+    : {
+        /**
+         * Publishes one accepted progress value for this actual keyed execution.
+         * Stale, replaced, reset, revoked, terminal, or generation-invalidated
+         * requests are ignored.
+         * Reporting does not settle the fetch promise or write the ordinary query
+         * value; the callback's eventual promise remains the completion authority.
+         * Consumer callback faults are diagnosed after ordered delivery drains and
+         * do not change request settlement.
+         * @throws Fault if native writes are forbidden at the call site.
+         * @throws RangeError if the report revision or internal event sequence is
+         * exhausted.
+         * @param value - The newly assembled progress value. `undefined` is a valid
+         * value and is distinguished from no progress by the query snapshot.
+         */
+        readonly reportProgress: (value: P) => void;
+      });
+
+/** Lifecycle of the most recent query execution that owns a progress snapshot. */
+export type QueryProgressStatus = "idle" | "active" | "complete" | "interrupted" | "failed";
+
+/** Read-only snapshot of one actual query execution's progress metadata. */
+export interface QueryProgressSnapshot<P> {
+  /** Frozen opaque identity of the actual query request; absent before execution. */
+  readonly execution?: object;
+
+  /** Number of accepted reports in this execution; terminal snapshots retain it. */
+  readonly reportRevision: number;
+
+  /** Whether this execution accepted a progress value, including `undefined`. */
+  readonly hasValue: boolean;
+
+  /** The latest accepted progress value when `hasValue` is true. */
+  readonly value: P | undefined;
+
+  /**
+   * Current request lifecycle; progress delivery does not imply completion.
+   * Adoption, reset, cancellation, and replacement can interrupt
+   * a request without settling its original fetch promise.
+   */
+  readonly status: QueryProgressStatus;
+
+  /**
+   * Original interruption or failure reason. It may itself be `undefined`;
+   * `status` distinguishes a failed execution from one without an error.
+   */
+  readonly error: unknown;
+}
+
+/** One current seed or accepted transition delivered by query progress observation. */
+export interface QueryProgressEvent<P> {
+  /** `current` is the one-time seed; `report` and `lifecycle` are ordered transitions. */
+  readonly kind: "current" | "report" | "lifecycle";
+
+  /** Immutable authoritative progress state at the event's position. */
+  readonly snapshot: QueryProgressSnapshot<P>;
+}
+
+/** Non-coalescing observation of one query store's authoritative progress state. */
+export interface QueryProgressObservation<P> {
+  /**
+   * Capture the latest authoritative snapshot without tracking, retaining, or
+   * activating the query. Unlike the ordinary `progress` readable, this state
+   * includes every accepted report even when reactive propagation coalesces.
+   * @throws {Fault} if the query store or its graph has been disposed.
+   */
+  capture(): QueryProgressSnapshot<P>;
+
+  /**
+   * Subscribe to one current seed followed by eligible reports and lifecycle
+   * transitions in FIFO, non-reentrant order. Completion and failure preserve
+   * queued events; replacement or interruption discards queued events from the
+   * displaced execution. Past events are not replayed.
+   * A throwing seed callback removes this subscription and throws synchronously
+   * unless the seed was deferred by an active delivery, in which case the fault
+   * is reported through the graph continuation channel. Later delivery failures
+   * are diagnosed after queued events drain and do not change request settlement.
+   * @throws TypeError if `observer` is not a function.
+   * @throws Fault if the query store or its graph has been disposed.
+   * @param observer - Receives immutable current, report, and lifecycle events.
+   * @returns An idempotent handle that releases this subscription's retention.
+   */
+  subscribe(observer: (event: QueryProgressEvent<P>) => void): Unsubscribe;
+}
+
+/** Acquisition behavior for query member calls. */
+export type QueryAcquisition = "cache" | "fetch";
+
 /** Input used to declare a query operation in a contract. */
-export interface CreateQueryInput<I, T, K extends string> {
+export interface CreateQueryInput<I, T, K extends string, P = never> {
   /** Human-readable operation name used in diagnostics and test records. */
   readonly name: string;
 
@@ -372,7 +512,7 @@ export interface CreateQueryInput<I, T, K extends string> {
    * caller explicitly revalidates. The callback may reject; the graph records
    * that failure on the keyed store and caller status.
    */
-  readonly fetch: (input: I, options: FetchOptions) => Promise<T>;
+  readonly fetch: (input: I, options: QueryFetchOptions<P>) => Promise<T>;
 
   /**
    * Derives the shared store key for an input.
@@ -410,7 +550,7 @@ export interface CreateQueryInput<I, T, K extends string> {
 
 export function isCreateQueryInput(
   value: unknown,
-): value is CreateQueryInput<unknown, unknown, string> {
+): value is CreateQueryInput<unknown, unknown, string, unknown> {
   return (
     isNamedDeclaration(value) &&
     "key" in value &&
@@ -430,16 +570,19 @@ export function isCreateQueryInput(
  * The definition only describes callbacks and keying. It does not invoke the
  * backend or create a store until a graph member call uses it.
  */
-export interface QueryDefinition<I, T, K extends string = string> extends CreateQueryInput<
+export interface QueryDefinition<
   I,
   T,
-  K
-> {
+  K extends string = string,
+  P = never,
+> extends CreateQueryInput<I, T, K, P> {
   /** Discriminator identifying this declaration as a query. */
   readonly kind: "query";
 }
 
-export function isQueryDefinition(value: unknown): value is QueryDefinition<unknown, unknown> {
+export function isQueryDefinition(
+  value: unknown,
+): value is QueryDefinition<unknown, unknown, string, unknown> {
   return isCreateQueryInput(value) && "kind" in value && value.kind === "query";
 }
 
@@ -465,8 +608,9 @@ export interface CreateStreamInput<I, T, K extends string> {
    * Opens an async source of values.
    *
    * The graph supplies a cancellation signal, key, graph ID, and gap marker.
-   * The first caller for a key owns the source session; later callers share
-   * the already-open session.
+   * The first caller for a key owns the source session. Cancelling that
+   * caller's signal forwards its reason to the source. Later callers share
+   * the already-open session without replacing the opening signal.
    */
   readonly open: (input: I, options: OpenOptions) => AsyncIterable<T>;
 
@@ -535,7 +679,7 @@ export interface Affected<I> {
   readonly [affectedBrand]: true;
 
   /** Query whose keyed store is invalidated, revalidated, or predicted. */
-  readonly query: QueryDefinition<any, any, any>;
+  readonly query: QueryDefinition<any, any, any, any>;
 
   /** Maps mutation input to the query input when the affected query needs one. */
   readonly select: (input: I) => unknown;
@@ -653,6 +797,7 @@ export function isCreateMutationInput(
     !Array.isArray(value.affects)
   )
     return false;
+
   for (const effect of value.affects) if (!isAffected(effect)) return false;
   return true;
 }
@@ -694,32 +839,102 @@ export interface MutationOptions {
   readonly optimistic?: ReadonlyMap<StoreKey, (current: unknown, input: unknown) => unknown>;
 }
 
-function isOptimisticMap(value: unknown): value is NonNullable<MutationOptions["optimistic"]> {
+function isOptimisticMap(
+  value: unknown,
+  afterRead?: () => void,
+  cleanup?: (action: () => void) => void,
+): value is NonNullable<MutationOptions["optimistic"]> {
   if (!isObject(value)) return false;
-  const map = value as Partial<ReadonlyMap<unknown, unknown>>;
-  if (
-    typeof map.size !== "number" ||
-    !Number.isInteger(map.size) ||
-    map.size < 0 ||
-    typeof map.get !== "function" ||
-    typeof map.has !== "function" ||
-    typeof map.forEach !== "function" ||
-    typeof map.entries !== "function" ||
-    typeof map.keys !== "function" ||
-    typeof map.values !== "function" ||
-    typeof map[Symbol.iterator] !== "function"
-  )
-    return false;
-  for (const entry of value as Iterable<unknown>) {
-    if (
-      !Array.isArray(entry) ||
-      entry.length !== 2 ||
-      !isStoreKey(entry[0]) ||
-      typeof entry[1] !== "function"
-    )
-      return false;
+  const read = (target: object, key: PropertyKey): unknown => {
+    const result: unknown = Reflect.get(target, key);
+
+    afterRead?.();
+    return result;
+  };
+  const size = read(value, "size");
+
+  if (typeof size !== "number" || !Number.isInteger(size) || size < 0) return false;
+
+  for (const key of ["get", "has", "forEach", "entries", "keys", "values"] as const) {
+    if (typeof read(value, key) !== "function") return false;
   }
-  return true;
+
+  const factory = read(value, Symbol.iterator);
+
+  if (typeof factory !== "function") return false;
+  const iterator: unknown = Reflect.apply(factory, value, []);
+
+  if (!isObject(iterator)) {
+    afterRead?.();
+    throw new TypeError("The optimistic map iterator is not an object.");
+  }
+
+  let needsClose = true;
+  const close = (): void => {
+    if (!needsClose) return;
+    needsClose = false;
+    const action = (): void => {
+      const closeMethod: unknown = Reflect.get(iterator, "return");
+
+      if (closeMethod === undefined || closeMethod === null) return;
+      const result: unknown = Reflect.apply(
+        closeMethod as (...args: never[]) => unknown,
+        iterator,
+        [],
+      );
+
+      if (!isObject(result))
+        throw new TypeError("The optimistic map iterator return is not an object.");
+    };
+
+    if (cleanup === undefined) action();
+    else cleanup(action);
+  };
+
+  try {
+    afterRead?.();
+    const next = read(iterator, "next");
+
+    for (;;) {
+      const step: unknown = Reflect.apply(next as (...args: never[]) => unknown, iterator, []);
+
+      afterRead?.();
+
+      if (!isObject(step))
+        throw new TypeError("The optimistic map iterator result is not an object.");
+
+      if (read(step, "done")) {
+        needsClose = false;
+        return true;
+      }
+
+      const entry = read(step, "value");
+
+      if (
+        !Array.isArray(entry) ||
+        read(entry, "length") !== 2 ||
+        !isStoreKey(read(entry, 0)) ||
+        typeof read(entry, 1) !== "function"
+      ) {
+        try {
+          close();
+        } catch (error) {
+          // An owned close failure cannot replace the invalid-options result.
+          if (cleanup === undefined) throw error;
+        }
+
+        return false;
+      }
+    }
+  } catch (error) {
+    try {
+      close();
+    } catch {
+      // A validation failure keeps its original cause.
+    }
+
+    throw error;
+  }
 }
 
 const mutationOptionChecks = Object.entries({
@@ -728,23 +943,24 @@ const mutationOptionChecks = Object.entries({
 } satisfies Record<keyof MutationOptions, (value: unknown) => boolean>);
 
 /** Validates mutation options and every supplied optimistic producer. */
-export function isMutationOptions(value: unknown): value is MutationOptions {
-  return matchesOptions(value, mutationOptionChecks);
-}
-
-/** Recognizes the options-only call form, including malformed option values. */
-export function hasMutationOptionFields(value: unknown): boolean {
-  return hasOptionFields(value, mutationOptionChecks);
+export function isMutationOptions(
+  value: unknown,
+  afterRead?: () => void,
+  cleanup?: (action: () => void) => void,
+): value is MutationOptions {
+  return matchesOptions(value, mutationOptionChecks, afterRead, cleanup);
 }
 
 /** Any executable query, mutation, or stream declaration. */
 export type OperationDefinition =
-  | QueryDefinition<any, any, any>
+  | QueryDefinition<any, any, any, any>
   | MutationDefinition<any, any>
-  | StreamDefinition<any, any, any>;
+  | StreamDefinition<any, any, any>
+  | PositionedStreamDefinition<any, any, any, any, any>;
 
 export function isOperationDefinition(value: unknown): value is OperationDefinition {
   if (!isObject(value) || !("kind" in value)) return false;
+
   switch (value.kind) {
     case "query":
       return isQueryDefinition(value);
@@ -752,6 +968,8 @@ export function isOperationDefinition(value: unknown): value is OperationDefinit
       return isMutationDefinition(value);
     case "stream":
       return isStreamDefinition(value);
+    case "positioned-stream":
+      return isPositionedStreamDefinition(value);
     default:
       return false;
   }
@@ -800,27 +1018,23 @@ type BrandedOperationOptions<Options extends object> = Options & {
  * an optional second options object overrides matching branded fields.
  */
 export type MemberOf<D> =
-  D extends QueryDefinition<infer I, infer T, any>
-    ? ((input: I, options?: StoreOptions<T>) => QueryStore<T>) &
+  D extends QueryDefinition<infer I, infer T, any, infer P>
+    ? ((input: I, options?: StoreOptions<T>) => QueryStore<T, P>) &
         ([I] extends [void | undefined]
-          ? (() => QueryStore<T>) &
-              ((
-                options: StoreOptions<T> | BrandedOperationOptions<StoreOptions<T>>,
-              ) => QueryStore<T>)
+          ? (() => QueryStore<T, P>) &
+              ((options: BrandedOperationOptions<StoreOptions<T>>) => QueryStore<T, P>)
           : {}) &
         ([I] extends [void | undefined]
           ? (
               options: BrandedOperationOptions<StoreOptions<T>>,
               overrides?: StoreOptions<T>,
-            ) => QueryStore<T>
+            ) => QueryStore<T, P>
           : {})
     : D extends MutationDefinition<infer I, infer R>
       ? ((input: I, options?: MutationOptions) => Promise<R>) &
           ([I] extends [void | undefined]
             ? (() => Promise<R>) &
-                ((
-                  options: MutationOptions | BrandedOperationOptions<MutationOptions>,
-                ) => Promise<R>)
+                ((options: BrandedOperationOptions<MutationOptions>) => Promise<R>)
             : {}) &
           ([I] extends [void | undefined]
             ? (
@@ -828,13 +1042,15 @@ export type MemberOf<D> =
                 overrides?: MutationOptions,
               ) => Promise<R>
             : {})
-      : D extends StreamDefinition<infer I, infer T, any>
-        ? (input: I, options?: ValueOptions<T>) => StreamStore<T>
-        : D extends StoreDefinition<infer T, any>
-          ? () => Store<T>
-          : D extends OperationTree
-            ? { readonly [K in keyof D]: MemberOf<D[K]> }
-            : never;
+      : D extends PositionedStreamDefinition<infer I, infer T, any, infer Position, infer Reader>
+        ? PositionedStreamMember<I, T, Position, Reader>
+        : D extends StreamDefinition<infer I, infer T, any>
+          ? (input: I, options?: ValueOptions<T>) => StreamStore<T>
+          : D extends StoreDefinition<infer T, any>
+            ? () => Store<T>
+            : D extends OperationTree
+              ? { readonly [K in keyof D]: MemberOf<D[K]> }
+              : never;
 
 /** The recursively generated API shape exposed by {@link Graph.api}. */
 export type ContractApi<C extends Contract> =
@@ -842,9 +1058,11 @@ export type ContractApi<C extends Contract> =
 
 /** Extracts query and stream key patterns from a declaration tree. */
 export type StorePatterns<D> =
-  D extends QueryDefinition<any, any, infer K>
+  D extends QueryDefinition<any, any, infer K, any>
     ? K
-    : D extends StreamDefinition<any, any, infer K>
+    : D extends
+          | StreamDefinition<any, any, infer K>
+          | PositionedStreamDefinition<any, any, infer K, any, any>
       ? K
       : D extends StoreDefinition<any, any> | MutationDefinition<any, any>
         ? never
@@ -903,9 +1121,11 @@ type KeyedStoreEntry<P extends string, V> = {
 
 /** Flattens a declaration tree into key-pattern/value pairs; mutations yield no pair. */
 export type KeyedStores<D> =
-  D extends QueryDefinition<any, infer T, infer K>
+  D extends QueryDefinition<any, infer T, infer K, any>
     ? KeyedStoreEntry<K, T>
-    : D extends StreamDefinition<any, infer T, infer K>
+    : D extends
+          | StreamDefinition<any, infer T, infer K>
+          | PositionedStreamDefinition<any, infer T, infer K, any, any>
       ? KeyedStoreEntry<K, T>
       : D extends StoreDefinition<infer T, infer N>
         ? KeyedStoreEntry<N, T>
@@ -1003,6 +1223,9 @@ export interface Graph<C extends Contract = Contract> {
   /** Opaque unique identity for this graph and its callback context. */
   readonly id: GraphId;
 
+  /** Whether the graph still accepts work. Reading this property is nonreactive. */
+  readonly active: boolean;
+
   /**
    * Monotonic identity for the graph's current state epoch.
    *
@@ -1082,6 +1305,24 @@ export interface Graph<C extends Contract = Contract> {
   reset(): Promise<void>;
 
   /**
+   * Cancels the requests, stream sessions, projection source generations and
+   * reset operation present at entry, retaining stores and readable values.
+   *
+   * Uses `reason`, or a new `AbortError` when it is undefined. Cancellation
+   * does not reset or dispose the graph, roll back mutations, or prevent new
+   * work, including work started by abort listeners or existing timers.
+   * Iterator cleanup remains best-effort and unawaited. Synchronous failures
+   * that escape cleanup are collected in an `AggregateError` after all captured
+   * work has been attempted. Calling this on a disposed graph does nothing.
+   *
+   * @param reason - Abort reason shared by the captured work. An undefined
+   * value selects a new cancellation `AbortError`.
+   * @throws AggregateError containing synchronous failures that escape the
+   * captured cancellation and cleanup actions.
+   */
+  cancelPending(reason?: unknown): void;
+
+  /**
    * Permanently disposes the graph.
    *
    * Disposal aborts active requests, mutation callbacks, stream sessions, and
@@ -1090,4 +1331,20 @@ export interface Graph<C extends Contract = Contract> {
    * reads through held store readables fail with a `disposed` {@link Fault}.
    */
   dispose(): void;
+
+  /**
+   * Disposes this graph and joins its original operations and cleanup.
+   *
+   * Retirement waits for original query and mutation work, stream and projection
+   * reads, iterator returns, and cleanup, including work removed by an earlier
+   * reset or disposal. A source that never acknowledges completion keeps it
+   * pending. Semantic operation failures keep their existing channels; cleanup
+   * failures reject the shared promise. After admission, repeated and reentrant
+   * calls return the same promise.
+   *
+   * @returns The graph's shared physical retirement promise.
+   * @throws A {@link Fault} If the first call would close a live graph from a
+   * write-restricted reactive scope. No retirement is admitted in that case.
+   */
+  retire(): Promise<void>;
 }

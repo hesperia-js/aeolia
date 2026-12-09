@@ -42,6 +42,7 @@ function setup() {
     idleMs: 10,
   });
   const store = graph.api.stream();
+
   return {
     graph,
     store,
@@ -49,6 +50,7 @@ function setup() {
     returns: () => returns,
     async emit(value: number) {
       const pending = item;
+
       item = Promise.withResolvers<IteratorResult<number>>();
       nextPull = Promise.withResolvers<void>();
       pending.resolve({ done: false, value });
@@ -63,8 +65,10 @@ function setup() {
 
 it("collects an unobserved emitting stream from its last listener departure", async () => {
   const source = setup();
+
   try {
     const stop = subscribe(source.store.value, () => undefined);
+
     await source.emit(1);
     jest.advanceTimersByTime(20);
     expect(source.signal().aborted).toBe(false);
@@ -89,12 +93,15 @@ it("collects an unobserved emitting stream from its last listener departure", as
 
 it("starts a new complete retention period after a returning listener departs", async () => {
   const source = setup();
+
   try {
     const stopFirst = subscribe(source.store.value, () => undefined);
+
     await source.emit(1);
     stopFirst();
     jest.advanceTimersByTime(8);
     const stopSecond = subscribe(source.store.status, () => undefined);
+
     jest.advanceTimersByTime(50);
     expect(source.signal().aborted).toBe(false);
     stopSecond();
@@ -110,6 +117,7 @@ it("starts a new complete retention period after a returning listener departs", 
 
 it("expires a never-observed stream despite continuous source activity", async () => {
   const source = setup();
+
   try {
     jest.advanceTimersByTime(4);
     await source.emit(1);
