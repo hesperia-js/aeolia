@@ -124,13 +124,22 @@ test("adopts required query caches with local precedence and ordered publication
 
     async function receiver(browserWins: boolean) {
       const graph = createGraph({ contract });
-      const privateClaim = preparePassiveTransferClaim(graph, graph.api.privateQuery, undefined, {
-        initial: 3,
-      });
+      const privateClaim = preparePassiveTransferClaim<void, number, never>(
+        graph,
+        graph.api.privateQuery,
+        undefined,
+        {
+          initial: 3,
+        },
+      );
       const browserStore = browserWins
         ? graph.api.transferable(undefined, { initial: 60 })
         : undefined;
-      const baseClaim = preparePassiveTransferClaim(graph, graph.api.transferable, undefined);
+      const baseClaim = preparePassiveTransferClaim<void, number, never>(
+        graph,
+        graph.api.transferable,
+        undefined,
+      );
       const localState = signal(0);
       const mappedPage = signal("browser-old");
       const page = { root: "old" };
