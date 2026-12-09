@@ -6,10 +6,16 @@ import { storeSubscribe } from "../subscribe.ts";
 import { __internal as reactiveInternal, computed, signal, subscribe } from "../reactive.ts";
 import { assertStoreOpen, graphFault } from "./faults.ts";
 import type { GraphRuntimeState, Prediction, StoreRuntime } from "./runtime.ts";
-import { configureDeclaredStore, issue, recordLanding } from "./store-state.ts";
+import {
+  configureDeclaredStore,
+  issue,
+  nextGeneration,
+  publishCommittedValue,
+  recordLanding,
+} from "./store-state.ts";
 import { interact, isLive, scheduleSweep, touch, updateCollectionCandidate } from "./collection.ts";
 import { armStoreTimer } from "./query-request.ts";
-import { runtimeByStore } from "./registry.ts";
+import { nativeTransferReadables, runtimeByStore } from "./registry.ts";
 
 export const STORE_ABSENT = Symbol("aeolia.store-absent");
 
@@ -20,6 +26,7 @@ export function storeEquals<T>(
 ): boolean {
   if (a === undefined && b === undefined) return true;
   if (a === undefined || b === undefined) return false;
+
   try {
     return runtime.equals(a, b);
   } catch {
@@ -30,6 +37,7 @@ export function storeEquals<T>(
 
 interface StoreReadableObservation {
   readonly isValue?: boolean;
+  readonly isAvailability?: boolean;
   readonly armsFreshness?: boolean;
 }
 
@@ -39,6 +47,7 @@ export function observeStoreReadable<T>(
   observation: StoreReadableObservation = {},
 ): void {
   const state = runtime.graph.__runtime;
+
   runtime.readStops.push(
     reactiveInternal.onActualRead(readable, () => {
       assertStoreOpen(runtime);
@@ -50,15 +59,25 @@ export function observeStoreReadable<T>(
       runtime.liveReadableCount += live ? 1 : -1;
       if (runtime.liveReadableCount < 0) runtime.liveReadableCount = 0;
       if (observation.isValue === true) runtime.valueLive = live;
+      if (observation.isAvailability === true) runtime.availabilityLive = live;
+
       if (runtime.stream !== undefined) {
         if (live) runtime.stream.unobservedSince = undefined;
         else if (!isLive(runtime)) runtime.stream.unobservedSince = Date.now();
       }
+
       if (live) {
         touch(runtime);
-        runtime.onReadableActivation?.();
+
+        if (
+          observation.isAvailability !== true &&
+          (runtime.keyedKind !== "stream" || observation.isValue === true)
+        )
+          runtime.onReadableActivation?.();
+
         if (observation.armsFreshness === true) armStoreTimer(runtime);
       }
+
       updateCollectionCandidate(runtime);
       scheduleSweep(state);
     }),
@@ -72,27 +91,45 @@ export function subscribeStore<T>(
   assertStoreOpen(runtime);
   const presentValue = computed<symbol | T | undefined>(
     () => {
-      if (!runtime.presence.get()) return STORE_ABSENT;
-      return runtime.value.get();
+      runtime.lifecycle.get();
+      // Disposal clears presence before notifying lifecycle readers.
+      runtime.presence.get();
+      if (runtime.disposed || runtime.graph.__runtime.disposed) return STORE_ABSENT;
+      const value = runtime.value.get();
+
+      return runtime.store.available.get() ? value : STORE_ABSENT;
     },
     {
       equals: () => false,
       label: `store:${String(runtime.key)}:subscription-value`,
     },
   );
+
   return subscribe(presentValue, (value) => {
     if (value !== STORE_ABSENT) observer(value as T);
   });
 }
 
+function isQueryWrite<T>(runtime: StoreRuntime<T>): boolean {
+  return !runtime.declared && runtime.keyedKind === "query" && runtime.streamSource === undefined;
+}
+
 export function directWrite<T>(runtime: StoreRuntime<T>, value: T): void {
   assertStoreOpen(runtime);
   reactiveInternal.assertWritesAllowed(runtime.committed);
+
+  const isQuery = isQueryWrite(runtime);
+
+  if (!isQuery) issue(runtime);
   interact(runtime.graph.__runtime);
-  issue(runtime);
-  // Direct writes issue a generation but intentionally do not abort a request.
+
   try {
-    recordLanding(runtime, value);
+    if (isQuery) {
+      runtime.dropped = false;
+      reactiveInternal.batch(() => publishCommittedValue(runtime, value));
+    } else {
+      recordLanding(runtime, value);
+    }
   } finally {
     armStoreTimer(runtime);
   }
@@ -102,6 +139,7 @@ export function makeStore<T>(
   state: GraphRuntimeState<any>,
   key: ReturnType<typeof storeKey>,
   definition?: StoreDefinition<T>,
+  retain = true,
 ): StoreRuntime<T> {
   let runtime!: StoreRuntime<T>;
   const committed = signal<T | undefined>(definition?.initial, {
@@ -142,26 +180,46 @@ export function makeStore<T>(
       const committedValue = committed.get();
       const predictions = predictionStack.get();
       let result = committedValue;
+
       for (const prediction of predictions) result = prediction.apply(result);
       return result;
     },
     { equals: (a, b) => storeEquals(runtime, a, b), label: `store:${String(key)}` },
+  );
+  const available = computed(
+    () => {
+      lifecycle.get();
+      assertStoreOpen(runtime);
+      if (presence.get()) return true;
+      const predictions = predictionStack.get();
+
+      if (predictions.length === 0) return false;
+      // Check effective predictions without adding a live dependency on the value.
+      committed.get();
+      folded.peek();
+      assertStoreOpen(runtime);
+      return predictionStack.peek().some((prediction) => !prediction.dead) || presence.peek();
+    },
+    { label: `store:${String(key)}:available` },
   );
 
   const store: Store<T> = {
     key,
     graph: state.graph.id,
     value: folded,
+    available,
     set(value: T): void {
       directWrite(runtime, value);
     },
     update(next: (current: T | undefined) => T): void {
       assertStoreOpen(runtime);
       reactiveInternal.assertWritesAllowed(runtime.committed);
+      if (!isQueryWrite(runtime)) nextGeneration(runtime.generation);
       interact(state);
       directWrite(runtime, next(reactiveInternal.signalValue(runtime.committed)));
     },
   };
+
   Object.defineProperty(store, storeSubscribe, {
     configurable: false,
     enumerable: false,
@@ -184,6 +242,7 @@ export function makeStore<T>(
     requests: new Set(),
     livenessStops: [],
     readStops: [],
+    streamToken: undefined,
     ...(definition?.initial === undefined ? {} : { initial: definition.initial }),
     equals: definition?.equals ?? Object.is,
     snapshot: definition?.snapshot ?? false,
@@ -202,17 +261,21 @@ export function makeStore<T>(
     lastInteraction: Date.now(),
     collectionIndex: -1,
     liveReadableCount: 0,
+    progressReadableCount: 0,
+    availabilityLive: false,
     readyWaiterCount: 0,
     valueLive: false,
     dropped: false,
     disposed: false,
   };
   const report = (fault: Fault): void => graphFault(state, fault);
+
   for (const readable of [
     committed,
     predictionStack,
     presence,
     folded,
+    available,
     lifecycle,
     errorCell,
     error,
@@ -222,10 +285,27 @@ export function makeStore<T>(
     reactiveInternal.bindReadable(readable, { graphId: state.graph.id, reportFault: report });
 
   observeStoreReadable(runtime, folded, { isValue: true, armsFreshness: true });
-  observeStoreReadable(runtime, presence);
+  observeStoreReadable(runtime, available, { isAvailability: true });
   observeStoreReadable(runtime, error, { armsFreshness: true });
-  runtimeByStore.set(store, runtime as StoreRuntime<unknown>);
-  if (definition != null) touch(runtime);
+  const native = runtime as StoreRuntime<unknown>;
+
+  runtimeByStore.set(store, native);
+
+  for (const [facet, readable] of Object.entries({
+    committed,
+    predictions: predictionStack,
+    presence,
+    value: folded,
+    available,
+    lifecycle,
+    "error-cell": errorCell,
+    error,
+    "stream-status-cell": streamStatusCell,
+    "stream-status": streamStatus,
+  }))
+    nativeTransferReadables.set(readable, { runtime: native, facet });
+
+  if (definition != null && retain) touch(runtime);
   return runtime;
 }
 
@@ -236,12 +316,15 @@ export function getOrCreateStore<T>(
 ): StoreRuntime<T> {
   interact(state);
   const existing = state.stores.get(String(key));
+
   if (existing != null) {
     if (definition != null) configureDeclaredStore(existing as StoreRuntime<T>, definition);
     touch(existing);
     return existing as StoreRuntime<T>;
   }
+
   const runtime = makeStore(state, key, definition);
+
   state.stores.set(String(key), runtime as StoreRuntime<unknown>);
   return runtime;
 }

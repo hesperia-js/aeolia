@@ -4,6 +4,7 @@ import {
   defineContract,
   createStream,
   snapshot,
+  subscribe,
   watch,
   type Graph,
   type StreamDefinition,
@@ -49,10 +50,138 @@ function streamMember<T>(graph: Graph): StreamStore<T> {
   const api = graph.api as unknown as {
     readonly stream: (input: void, options?: ValueOptions<T>) => StreamStore<T>;
   };
+
   return api.stream(undefined);
 }
 
 describe("stream stores", () => {
+  for (const phase of ["open", "iterator"] as const) {
+    it(`retires a stream cancelled during ${phase} and admits a later session`, async () => {
+      const backend = testBackend();
+      const openSuccessor = backend.stream<void, number>("cancel-setup.successor");
+      const reason = new Error(`cancel during ${phase}`);
+      let opens = 0;
+      let acquisitions = 0;
+      let nextCalls = 0;
+      let returns = 0;
+      let firstSignal: AbortSignal | undefined;
+      const stream = createStream({
+        name: "cancel-setup",
+        key: () => "cancel-setup/one",
+        open: (input: void, options): AsyncIterable<number> => {
+          opens += 1;
+          if (opens > 1) return openSuccessor(input, options);
+          firstSignal = options.abortSignal;
+          if (phase === "open") graph.cancelPending(reason);
+          return {
+            [Symbol.asyncIterator]() {
+              acquisitions += 1;
+              if (phase === "iterator") graph.cancelPending(reason);
+              return {
+                next: () => {
+                  nextCalls += 1;
+                  return Promise.resolve({ done: false as const, value: 99 });
+                },
+                return: () => {
+                  returns += 1;
+                  return Promise.resolve({ done: true as const, value: undefined });
+                },
+              };
+            },
+          };
+        },
+      });
+      const graph = createGraph({
+        contract: defineContract({ namespace: "cancel-setup", operations: { stream } }),
+      });
+
+      try {
+        const cancelled = graph.api.stream(undefined, { initial: 7 });
+
+        expect(firstSignal!.reason).toBe(reason);
+        expect(cancelled.status.get()).toBe("closed");
+        expect(cancelled.pending.get()).toBe(false);
+        expect(cancelled.value.get()).toBe(7);
+        expect(acquisitions).toBe(phase === "open" ? 0 : 1);
+        expect(returns).toBe(phase === "open" ? 0 : 1);
+        expect(nextCalls).toBe(0);
+        const successor = graph.api.stream(undefined);
+        const received = Promise.withResolvers<void>();
+        const stop = subscribe(successor.value, (value) => {
+          if (value === 8) received.resolve();
+        });
+
+        try {
+          backend.emit("cancel-setup.successor", 8);
+          await received.promise;
+        } finally {
+          stop();
+        }
+
+        expect(successor.value.get()).toBe(8);
+        expect(successor.status.get()).toBe("live");
+        expect(backend.calls[0]!.aborted).toBe(false);
+        expect(nextCalls).toBe(0);
+        expect(opens).toBe(2);
+        expect(graph.resetVersion.get()).toBe(0);
+      } finally {
+        graph.dispose();
+      }
+    });
+  }
+
+  it("keeps a same-epoch successor failure when old iterator cleanup reopens and closes the source", () => {
+    const failure = new Error("successor cannot open");
+    const signals: AbortSignal[] = [];
+    let opens = 0;
+    let returns = 0;
+    const stream = createStream({
+      name: "cancel-successor",
+      key: () => "cancel-successor/one",
+      open: (_input: void, options): AsyncIterable<number> => {
+        opens += 1;
+        signals.push(options.abortSignal);
+        if (opens === 2) throw failure;
+        return {
+          [Symbol.asyncIterator]() {
+            return {
+              next: () => new Promise<IteratorResult<number>>(() => undefined),
+              return: () => {
+                returns += 1;
+                graph.api.stream(undefined);
+                return Promise.resolve({ done: true as const, value: undefined });
+              },
+            };
+          },
+        };
+      },
+    });
+    const graph = createGraph({
+      contract: defineContract({ namespace: "cancel-successor", operations: { stream } }),
+    });
+
+    try {
+      const store = graph.api.stream(undefined, { initial: 4 });
+      const reason = new Error("cancel old source");
+
+      graph.cancelPending(reason);
+      expect(opens).toBe(2);
+      expect(returns).toBe(1);
+      expect(signals[0]!.reason).toBe(reason);
+      expect(signals[1]!.aborted).toBe(true);
+      expect(store.status.get()).toBe("failed");
+      expect(store.error.get()).toBe(failure);
+      expect(store.value.get()).toBe(4);
+      expect(graph.resetVersion.get()).toBe(0);
+      graph.cancelPending();
+      expect(returns).toBe(1);
+      expect(store.status.get()).toBe("failed");
+      expect(store.error.get()).toBe(failure);
+    } finally {
+      graph.dispose();
+    }
+  });
+
   it("accepts a later explicit snapshot policy after an opener omitted it", () => {
     const backend = testBackend();
     const stream = numberStream(backend, "snapshot-policy");
@@ -73,6 +202,7 @@ describe("stream stores", () => {
     const graph = streamGraph(stream);
 
     const first = streamMember<number>(graph);
+
     expect(backend.calls).toHaveLength(1);
     expect(first.status.get()).toBe("opening");
     expect(first.pending.get()).toBe(true);
@@ -82,6 +212,7 @@ describe("stream stores", () => {
     // StreamStore view over the same keyed Store and stream lifecycle.
     first.value.get();
     const second = streamMember<number>(graph);
+
     expect(backend.calls).toHaveLength(1);
     expect(second.value).toBe(first.value);
     expect(second.status.get()).toBe("opening");
@@ -143,6 +274,7 @@ describe("stream stores", () => {
     expect(first.value.get()).toBe(1);
 
     const reopened = streamMember<number>(graph);
+
     expect(backend.calls).toHaveLength(2);
     expect(reopened.status.get()).toBe("opening");
     expect(reopened.pending.get()).toBe(true);
@@ -152,12 +284,14 @@ describe("stream stores", () => {
     expect(first.status.get()).toBe("opening");
 
     const streamFailure = new Error("source failed");
+
     backend.end("lifecycle", streamFailure);
     await flush();
     expect(reopened.status.get()).toBe("failed");
     expect(reopened.pending.get()).toBe(false);
     expect(reopened.error.get()).toBe(streamFailure);
     const third = streamMember<number>(graph);
+
     expect(backend.calls).toHaveLength(3);
     expect(third.status.get()).toBe("opening");
     graph.dispose();
@@ -174,6 +308,7 @@ describe("stream stores", () => {
     });
     const graph = streamGraph(stream);
     const store = streamMember<number>(graph);
+
     expect(store.status.get()).toBe("failed");
     expect(store.pending.get()).toBe(false);
     expect(store.error.get()).toBe(reason);
@@ -216,30 +351,54 @@ describe("stream stores", () => {
     graph.dispose();
   });
 
-  it("uses the opener's abort signal for a shared stream and ignores a joiner's signal", async () => {
+  it("forwards the opener's reason only to its own keyed stream", async () => {
     const backend = testBackend();
-    const stream = numberStream(backend, "shared-abort");
-    const graph = streamGraph(stream);
+    const signals = new Map<string, AbortSignal>();
+    const open = backend.stream<string, number>("shared-abort");
+    const stream = createStream({
+      name: "shared-abort",
+      key: (input: string) => input,
+      open: (input, options) => {
+        signals.set(input, options.abortSignal);
+        return open(input, options);
+      },
+    });
+    const graph = createGraph({
+      contract: defineContract({ namespace: "stream-abort-scope", operations: { stream } }),
+    });
     const opener = new AbortController();
     const joiner = new AbortController();
-    const api = graph.api as unknown as {
-      readonly stream: (input: void, options?: ValueOptions<number>) => StreamStore<number>;
-    };
+    const reason = new Error("the opening caller cancelled");
 
-    const first = api.stream(undefined, { abortSignal: opener.signal });
-    const call = backend.calls[0]!;
-    api.stream(undefined, { abortSignal: joiner.signal });
-    joiner.abort();
-    expect(call.aborted).toBe(false);
-    opener.abort();
-    expect(call.aborted).toBe(true);
-    await flush();
-    expect(first.status.get()).toBe("closed");
+    try {
+      const first = graph.api.stream("shared", { abortSignal: opener.signal });
+      const other = graph.api.stream("other");
 
-    const reopened = api.stream(undefined);
-    expect(backend.calls).toHaveLength(2);
-    expect(reopened.status.get()).toBe("opening");
-    graph.dispose();
+      graph.api.stream("shared", { abortSignal: joiner.signal });
+      expect(backend.calls).toHaveLength(2);
+
+      const sourceSignal = signals.get("shared")!;
+      const otherSignal = signals.get("other")!;
+
+      joiner.abort(new Error("the joining caller cancelled"));
+      expect(sourceSignal.aborted).toBe(false);
+      opener.abort(reason);
+      expect(sourceSignal.aborted).toBe(true);
+      expect(otherSignal.aborted).toBe(false);
+      expect(sourceSignal.reason === reason).toBe(true);
+
+      await flush();
+      expect(first.status.get()).toBe("closed");
+      expect(other.status.get()).toBe("opening");
+
+      const reopened = graph.api.stream("shared");
+
+      expect(backend.calls).toHaveLength(3);
+      expect(reopened.status.get()).toBe("opening");
+      expect(signals.get("shared")?.aborted).toBe(false);
+    } finally {
+      await graph.retire();
+    }
   });
 
   it("does not open a source for an already-aborted opener", () => {
@@ -247,12 +406,14 @@ describe("stream stores", () => {
     const stream = numberStream(backend, "pre-aborted");
     const graph = streamGraph(stream);
     const opener = new AbortController();
+
     opener.abort();
     const api = graph.api as unknown as {
       readonly stream: (input: void, options?: ValueOptions<number>) => StreamStore<number>;
     };
 
     const store = api.stream(undefined, { abortSignal: opener.signal });
+
     expect(backend.calls).toHaveLength(0);
     expect(store.status.get()).toBe("closed");
     graph.dispose();
@@ -317,6 +478,7 @@ describe("stream stores", () => {
     const store = api.stream(undefined, { abortSignal: owner.signal });
     const stop = watch(store.status, () => undefined);
     const reset = graph.reset();
+
     expect(backend.calls).toHaveLength(2);
     expect(signals).toHaveLength(2);
     expect(backend.calls[0]!.aborted).toBe(true);
@@ -340,9 +502,11 @@ describe("stream stores", () => {
       readonly stream: (input: void, options?: ValueOptions<number>) => StreamStore<number>;
     };
     const preAbortedOwner = new AbortController();
+
     preAbortedOwner.abort();
     const closed = secondApi.stream(undefined, { abortSignal: preAbortedOwner.signal });
     const stopClosed = watch(closed.status, () => undefined);
+
     await expect(secondGraph.reset()).resolves.toBeUndefined();
     expect(preAbortedBackend.calls).toHaveLength(0);
     expect(closed.status.get()).toBe("closed");
@@ -357,11 +521,13 @@ describe("stream stores", () => {
     const stored = streamMember<number>(graph);
     const runtime = graphInternal.runtimeOf(stored);
     const before = runtime.generation;
+
     backend.emit("zero-max", 2);
     await flush();
     expect(runtime.generation).toBe(before + 1);
     stored.set(3);
     const afterWrite = runtime.generation;
+
     backend.emit("zero-max", 4);
     await flush();
     expect(runtime.generation).toBe(afterWrite + 1);

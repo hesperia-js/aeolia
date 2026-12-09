@@ -1,7 +1,6 @@
 import type { Generation, Graph, StoreKey } from "./contract/types.ts";
 import { Fault } from "./fault.ts";
 import { __internal as graphInternal } from "./contract/engine.ts";
-import { __internal as reactiveInternal } from "./reactive.ts";
 
 /**
  * The branded identifier of a snapshot value encoding.
@@ -38,33 +37,20 @@ export interface SnapshotEntry {
   readonly generation: Generation;
 
   /**
-   * Milliseconds elapsed since the value's last committed landing when the
-   * snapshot was created.
+   * Milliseconds elapsed since the store's last landing, or `null` when
+   * the store has a committed value without a landing time.
    *
    * Adoption uses this age to reconstruct freshness timing in the target
    * graph instead of treating every adopted value as newly landed.
    */
-  readonly age: number;
+  readonly age: number | null;
 }
 
 type ValidatedSnapshotEntry = Omit<SnapshotEntry, "generation"> & {
   readonly generation: number;
 };
 
-/**
- * The portable envelope produced by {@link snapshot} and consumed by
- * {@link adopt}.
- *
- * The envelope carries selected committed values and timing metadata. It does
- * not carry a contract, callbacks, signal identities, active requests,
- * timers, optimistic predictions, streams, or projections. To reconstruct
- * state in another graph, create that graph with the same contract namespace
- * and adopt this envelope into it.
- */
-export interface Snapshot {
-  /** The snapshot format version. Aeolia currently accepts only version `1`. */
-  readonly version: 1;
-
+interface SnapshotEnvelope {
   /**
    * The contract namespace that owns the captured keys.
    *
@@ -75,6 +61,10 @@ export interface Snapshot {
 
   /** The value encoding used by every entry in this envelope. */
   readonly encoding: EncodingId;
+}
+
+interface RawSnapshot extends SnapshotEnvelope {
+  readonly version: 3;
 
   /**
    * Snapshot entries keyed by their stringified {@link StoreKey}.
@@ -86,6 +76,20 @@ export interface Snapshot {
    */
   readonly entries: Readonly<Record<string, SnapshotEntry>>;
 }
+
+interface LegacySnapshot extends SnapshotEnvelope {
+  readonly version: 1;
+  readonly entries: Readonly<Record<string, SnapshotEntry & { readonly age: number }>>;
+}
+
+/**
+ * A portable snapshot of committed values and their landing times.
+ *
+ * {@link snapshot} writes version 3. {@link adopt} also reads version 1,
+ * which always records a numeric landing age. Adopt the snapshot into an
+ * open graph with the same contract namespace.
+ */
+export type Snapshot = RawSnapshot | LegacySnapshot;
 
 /**
  * The result of attempting to adopt a snapshot.
@@ -117,6 +121,7 @@ function childPointer(pointer: string, segment: string | number): string {
 
 function isPlainObject(value: object): boolean {
   const prototype = Object.getPrototypeOf(value);
+
   return prototype === Object.prototype || prototype === null;
 }
 
@@ -132,6 +137,7 @@ function isRuntimeTag(value: object, name: "Date" | "Map" | "Set" | "Promise"): 
   } catch {
     // A hostile Symbol.hasInstance should still produce an encoding fault.
   }
+
   try {
     return Object.prototype.toString.call(value) === `[object ${name}]`;
   } catch {
@@ -150,17 +156,20 @@ function encodePlainContents(
 ): Record<string, unknown> {
   const result: Record<string, unknown> = {};
   const keys = Object.keys(value);
+
   for (const key of keys) {
     // The read is deliberately performed exactly once.  If an accessor
     // throws, snapshot() turns that boundary failure into an encoding fault
     // naming the store rather than letting a raw accessor error escape.
     const member = (value as Record<string, unknown>)[key];
+
     defineEnumerableDataProperty(
       result,
       key,
       encodeValue(member, childPointer(pointer, key), seen, false),
     );
   }
+
   return result;
 }
 
@@ -185,6 +194,7 @@ function encodeValue(
 ): unknown {
   if (value === undefined) return { $undefined: true };
   if (value === null || typeof value === "string" || typeof value === "boolean") return value;
+
   if (typeof value === "number") {
     if (Number.isNaN(value)) return { $num: "NaN" };
     if (value === Number.POSITIVE_INFINITY) return { $num: "Inf" };
@@ -192,16 +202,19 @@ function encodeValue(
     if (Object.is(value, -0)) return { $num: "-0" };
     return value;
   }
+
   if (typeof value === "bigint") return { $bigint: value.toString(10) };
   if (typeof value === "symbol" || typeof value === "function") return noEncodedForm();
 
   const object = value as object;
   const previous = seen.get(object);
+
   if (previous != null) return { $ref: previous };
 
   if (isRuntimeTag(object, "Date")) {
     seen.set(object, pointer);
     const milliseconds = Date.prototype.getTime.call(object);
+
     return { $date: Number.isNaN(milliseconds) ? null : new Date(milliseconds).toISOString() };
   }
 
@@ -209,14 +222,17 @@ function encodeValue(
     seen.set(object, pointer);
     const entries: unknown[] = [];
     let index = 0;
+
     for (const [key, member] of (object as Map<unknown, unknown>).entries()) {
       const entryPointer = childPointer(childPointer(pointer, "$map"), index);
+
       entries.push([
         encodeValue(key, childPointer(entryPointer, 0), seen, false),
         encodeValue(member, childPointer(entryPointer, 1), seen, false),
       ]);
       index += 1;
     }
+
     return { $map: entries };
   }
 
@@ -224,22 +240,26 @@ function encodeValue(
     seen.set(object, pointer);
     const members: unknown[] = [];
     let index = 0;
+
     for (const member of (object as Set<unknown>).values()) {
       members.push(
         encodeValue(member, childPointer(childPointer(pointer, "$set"), index), seen, false),
       );
       index += 1;
     }
+
     return { $set: members };
   }
 
   if (Array.isArray(object)) {
     seen.set(object, pointer);
     const result: unknown[] = Array.from({ length: object.length });
+
     for (let index = 0; index < object.length; index += 1) {
       // Holes intentionally become the explicit undefined tag.
       result[index] = encodeValue(object[index], childPointer(pointer, index), seen, false);
     }
+
     return result;
   }
 
@@ -249,6 +269,7 @@ function encodeValue(
   // must point to the wrapper position, not recurse through the payload.
   seen.set(object, pointer);
   const keys = Object.keys(object);
+
   if (!payloadContext && keys.length === 1 && keys[0]!.startsWith("$")) {
     // A plain object with one $-prefixed member would otherwise be
     // indistinguishable from a tagged wrapper. Encode its member in an
@@ -256,6 +277,7 @@ function encodeValue(
     // without wrapping it again.
     return { $plain: encodePlainContents(object, childPointer(pointer, "$plain"), seen) };
   }
+
   return encodePlainContents(object, pointer, seen);
 }
 
@@ -281,13 +303,17 @@ function decodeValue(
   ) {
     return encoded;
   }
+
   if (typeof encoded !== "object") throw new DecodeFailure("encoded value is not JSON data");
   if (activeSources.has(encoded)) throw new DecodeFailure("encoded value is cyclic");
   activeSources.add(encoded);
+
   try {
     if (Array.isArray(encoded)) {
       const result: unknown[] = Array.from({ length: encoded.length });
+
       references.set(pointer, result);
+
       for (let index = 0; index < encoded.length; index += 1) {
         result[index] = decodeValue(
           encoded[index],
@@ -296,19 +322,23 @@ function decodeValue(
           activeSources,
         );
       }
+
       return result;
     }
 
     const object = encoded as Record<string, unknown>;
     const keys = Object.keys(object);
+
     if (keys.length === 1 && keys[0]!.startsWith("$")) {
       const tag = keys[0]!;
       const payload = object[tag];
+
       switch (tag) {
         case "$ref": {
           if (typeof payload !== "string" || !validPointer(payload) || !references.has(payload)) {
             throw new DecodeFailure("invalid $ref");
           }
+
           return references.get(payload);
         }
         case "$undefined":
@@ -323,6 +353,7 @@ function decodeValue(
         case "$bigint":
           if (typeof payload !== "string" || !/^-?\d+$/.test(payload))
             throw new DecodeFailure("invalid $bigint payload");
+
           try {
             return BigInt(payload);
           } catch {
@@ -331,16 +362,20 @@ function decodeValue(
         case "$date": {
           if (payload === null) {
             const result = new Date(Number.NaN);
+
             references.set(pointer, result);
             return result;
           }
+
           if (
             typeof payload !== "string" ||
             !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/.test(payload)
           ) {
             throw new DecodeFailure("invalid $date payload");
           }
+
           const result = new Date(payload);
+
           if (Number.isNaN(result.getTime())) throw new DecodeFailure("invalid $date payload");
           references.set(pointer, result);
           return result;
@@ -348,11 +383,15 @@ function decodeValue(
         case "$map": {
           if (!Array.isArray(payload)) throw new DecodeFailure("invalid $map payload");
           const result = new Map<unknown, unknown>();
+
           references.set(pointer, result);
+
           for (let index = 0; index < payload.length; index += 1) {
             const entry = payload[index];
+
             if (!Array.isArray(entry) || entry.length !== 2)
               throw new DecodeFailure("invalid $map entry");
+
             const base = childPointer(pointer, "$map");
             const key = decodeValue(
               entry[0],
@@ -366,14 +405,18 @@ function decodeValue(
               references,
               activeSources,
             );
+
             result.set(key, member);
           }
+
           return result;
         }
         case "$set": {
           if (!Array.isArray(payload)) throw new DecodeFailure("invalid $set payload");
           const result = new Set<unknown>();
+
           references.set(pointer, result);
+
           for (let index = 0; index < payload.length; index += 1) {
             result.add(
               decodeValue(
@@ -384,6 +427,7 @@ function decodeValue(
               ),
             );
           }
+
           return result;
         }
         case "$plain": {
@@ -395,9 +439,12 @@ function decodeValue(
           ) {
             throw new DecodeFailure("invalid $plain payload");
           }
+
           const result: Record<string, unknown> = {};
+
           references.set(pointer, result);
           const base = childPointer(pointer, "$plain");
+
           for (const key of Object.keys(payload)) {
             const member = decodeValue(
               (payload as Record<string, unknown>)[key],
@@ -405,8 +452,10 @@ function decodeValue(
               references,
               activeSources,
             );
+
             defineEnumerableDataProperty(result, key, member);
           }
+
           return result;
         }
         default:
@@ -415,7 +464,9 @@ function decodeValue(
     }
 
     const result: Record<string, unknown> = {};
+
     references.set(pointer, result);
+
     for (const key of keys) {
       const member = decodeValue(
         object[key],
@@ -423,8 +474,10 @@ function decodeValue(
         references,
         activeSources,
       );
+
       defineEnumerableDataProperty(result, key, member);
     }
+
     return result;
   } finally {
     activeSources.delete(encoded);
@@ -435,38 +488,60 @@ function snapshotFault(involved: readonly string[]): Fault {
   return new Fault("snapshot", involved);
 }
 
-function assertSnapshotEnvelope(graph: Graph, value: unknown): asserts value is Snapshot {
+function readSnapshotEnvelope(
+  graph: Graph,
+  value: unknown,
+): { readonly version: Snapshot["version"]; readonly entries: Readonly<Record<string, unknown>> } {
   // This call also makes snapshot/adopt on a disposed graph terminal, like
   // every other graph-owned operation.
   const namespace = graphInternal.realmNamespace(graph);
+
   if (value === null || typeof value !== "object" || Array.isArray(value)) throw snapshotFault([]);
   const candidate = value as Record<string, unknown>;
-  if (!hasOwn(candidate, "version") || candidate.version !== 1) throw snapshotFault(["version"]);
+
+  if (!hasOwn(candidate, "version")) throw snapshotFault(["version"]);
+  const version = candidate.version;
+
+  if (version !== 1 && version !== 3) throw snapshotFault(["version"]);
+
   if (!hasOwn(candidate, "encoding") || candidate.encoding !== AEOLIA_TAGGED_ENCODING)
     throw snapshotFault(["encoding"]);
+
   if (!hasOwn(candidate, "namespace") || candidate.namespace !== namespace)
     throw snapshotFault(["namespace"]);
-  if (
-    !hasOwn(candidate, "entries") ||
-    candidate.entries === null ||
-    typeof candidate.entries !== "object" ||
-    Array.isArray(candidate.entries)
-  ) {
+
+  if (!hasOwn(candidate, "entries")) throw snapshotFault(["entries"]);
+  const entries = candidate.entries;
+
+  if (entries === null || typeof entries !== "object" || Array.isArray(entries))
     throw snapshotFault(["entries"]);
-  }
+
+  return { version, entries: entries as Readonly<Record<string, unknown>> };
 }
 
-function ownSnapshotEntry(value: unknown): ValidatedSnapshotEntry {
+function ownSnapshotEntry(value: unknown, version: Snapshot["version"]): ValidatedSnapshotEntry {
   if (value === null || typeof value !== "object" || Array.isArray(value))
     throw new DecodeFailure("entry is not an object");
+
   const entry = value as Record<string, unknown>;
+
   if (!hasOwn(entry, "value") || !hasOwn(entry, "generation") || !hasOwn(entry, "age"))
     throw new DecodeFailure("entry is incomplete");
-  if (!Number.isSafeInteger(entry.generation) || (entry.generation as number) < 0)
+
+  const generation = entry.generation;
+
+  if (typeof generation !== "number" || !Number.isSafeInteger(generation) || generation < 0)
     throw new DecodeFailure("invalid generation");
-  if (typeof entry.age !== "number" || !Number.isFinite(entry.age) || entry.age < 0)
+
+  const age = entry.age;
+
+  if (
+    !(version === 3 && age === null) &&
+    (typeof age !== "number" || !Number.isFinite(age) || age < 0)
+  )
     throw new DecodeFailure("invalid age");
-  return { value: entry.value, generation: entry.generation as number, age: entry.age };
+
+  return { value: entry.value, generation, age: age as number | null };
 }
 
 /**
@@ -503,10 +578,11 @@ function ownSnapshotEntry(value: unknown): ValidatedSnapshotEntry {
  * adopt(targetGraph, state);
  * ```
  */
-export function snapshot(graph: Graph): Snapshot {
+export function snapshot(graph: Graph): RawSnapshot {
   const stores = [...graphInternal.realmStores(graph)].sort((left, right) => {
     const leftKey = String(left.key);
     const rightKey = String(right.key);
+
     return leftKey < rightKey ? -1 : leftKey > rightKey ? 1 : 0;
   });
   const now = Date.now();
@@ -514,23 +590,27 @@ export function snapshot(graph: Graph): Snapshot {
     string,
     SnapshotEntry
   >;
+
   for (const store of stores) {
     if (!store.snapshot || !store.hasCommitted) continue;
     const key = String(store.key);
     let encoded: unknown;
+
     try {
       encoded = encodeValue(store.committedValue(), "", new Map<object, string>(), false);
     } catch (error) {
       if (error instanceof Fault && error.kind === "encoding") throw error;
       throw new Fault("encoding", [key]);
     }
+
     const landing = store.lastLandingAt;
-    const age = landing === undefined ? 0 : Math.max(0, now - landing);
+    const age = landing === undefined ? null : Math.max(0, now - landing);
     const entry: SnapshotEntry = Object.freeze({
       value: encoded,
       generation: store.generation as Generation,
       age,
     });
+
     Object.defineProperty(entries, key, {
       value: entry,
       enumerable: true,
@@ -538,8 +618,9 @@ export function snapshot(graph: Graph): Snapshot {
       writable: false,
     });
   }
+
   return Object.freeze({
-    version: 1 as const,
+    version: 3 as const,
     namespace: graphInternal.realmNamespace(graph),
     encoding: AEOLIA_TAGGED_ENCODING,
     entries: Object.freeze(entries),
@@ -557,7 +638,7 @@ export function snapshot(graph: Graph): Snapshot {
  * from landing.
  *
  * Adoption creates or configures keyed store state as needed, restores each
- * entry's landing age for freshness, and issues a fresh local generation
+ * entry's landing age for freshness when present, and issues a fresh local generation
  * newer than both the local and incoming generation. An older in-flight
  * response therefore cannot overwrite an adopted value. Adopted values are
  * committed values, not optimistic predictions.
@@ -584,9 +665,7 @@ export function snapshot(graph: Graph): Snapshot {
  * ```
  */
 export function adopt(graph: Graph, value: Snapshot): AdoptionReport {
-  assertSnapshotEnvelope(graph, value);
-  const entries = (value as Snapshot).entries as Readonly<Record<string, unknown>>;
-  const adopted: StoreKey[] = [];
+  const { version, entries } = readSnapshotEnvelope(graph, value);
   const skipped: StoreKey[] = [];
   const pending: Array<
     ValidatedSnapshotEntry & {
@@ -598,16 +677,18 @@ export function adopt(graph: Graph, value: Snapshot): AdoptionReport {
 
   for (const key of Object.keys(entries)) {
     let storeKeyValue: StoreKey | undefined;
+
     try {
       storeKeyValue = key.length === 0 ? undefined : (key as StoreKey);
       if (storeKeyValue === undefined) throw new DecodeFailure("empty store key");
-      const entry = ownSnapshotEntry(entries[key]);
+      const entry = ownSnapshotEntry(entries[key], version);
       const decoded = decodeValue(
         entry.value,
         "",
         new Map<string, unknown>(),
         new WeakSet<object>(),
       );
+
       pending.push({
         key,
         storeKey: storeKeyValue,
@@ -620,17 +701,14 @@ export function adopt(graph: Graph, value: Snapshot): AdoptionReport {
     }
   }
 
-  reactiveInternal.batch(() => {
-    for (const entry of pending) {
-      graphInternal.adoptRealmEntry(
-        graph,
-        entry.key,
-        entry.value,
-        entry.generation,
-        now - entry.age,
-      );
-      adopted.push(entry.storeKey);
-    }
-  });
+  graphInternal.adoptRealmEntries(
+    graph,
+    pending.map((entry) => ({
+      ...entry,
+      landingAt: entry.age === null ? undefined : now - entry.age,
+    })),
+  );
+  const adopted = pending.map((entry) => entry.storeKey);
+
   return Object.freeze({ adopted: Object.freeze(adopted), skipped: Object.freeze(skipped) });
 }

@@ -1,0 +1,273 @@
+import { expect, it } from "bun:test";
+import {
+  adopt,
+  AEOLIA_TAGGED_ENCODING,
+  callQueryWithProgress,
+  createGraph,
+  createQuery,
+  defineContract,
+  observeQueryProgress,
+  queryOptions,
+} from "../../src/index.ts";
+import type { Generation, QueryProgressCohortEntry, QueryProgressEvent } from "../../src/index.ts";
+
+type Progress = number | undefined;
+
+it.each(["owner revocation", "caller abort"] as const)(
+  "refuses a cohort before dispatch and removes its listeners after %s",
+  (transition) => {
+    const { graph, calls } = makeQuery();
+    const cause = new Error("caller no longer owns this query");
+    const caller = new AbortController();
+    const seen: string[] = [];
+    let revoked = false;
+    const entry: QueryProgressCohortEntry<number, Progress> = {
+      signal: new AbortController().signal,
+      onEvent(event) {
+        seen.push(event.kind);
+
+        if (transition === "caller abort") caller.abort(cause);
+        else revoked = true;
+      },
+    };
+
+    try {
+      expect(() =>
+        callQueryWithProgress(
+          graph.api.query,
+          ["one", { abortSignal: caller.signal }],
+          [entry],
+          () => {
+            if (revoked) throw cause;
+          },
+        ),
+      ).toThrow(transition === "owner revocation" ? cause : "Query acquisition caller was aborted");
+      expect(calls).toHaveLength(0);
+      graph.api.query("one");
+      expect(calls).toHaveLength(1);
+      expect(seen).toEqual(["current"]);
+    } finally {
+      graph.dispose();
+      for (const call of calls) call.resolve(0);
+    }
+  },
+);
+
+it.each(["cancelPending", "reset", "adopt"] as const)(
+  "interrupts the displaced progress execution on %s and ignores its late reports",
+  async (transition) => {
+    const { graph, calls } = makeQuery();
+    const store = graph.api.query("one");
+    const observation = observeQueryProgress(store);
+    const old = observation.capture();
+    const reason = new Error("request cancelled");
+
+    try {
+      if (transition === "cancelPending") graph.cancelPending(reason);
+      else if (transition === "reset") await graph.reset();
+      else
+        adopt(graph, {
+          version: 1,
+          namespace: "raw-progress",
+          encoding: AEOLIA_TAGGED_ENCODING,
+          entries: { one: { value: 7, generation: 0 as Generation, age: 0 } },
+        });
+
+      const interrupted = observation.capture();
+
+      expect(interrupted).toMatchObject({
+        execution: old.execution,
+        status: "interrupted",
+        reportRevision: 2,
+        hasValue: true,
+      });
+      if (transition === "cancelPending") expect(interrupted.error).toBe(reason);
+      expect(calls[0]!.signal.aborted).toBe(transition !== "adopt");
+      expect(store.value.get()).toBe(transition === "adopt" ? 7 : undefined);
+      calls[0]!.report(12);
+      expect(observation.capture()).toBe(interrupted);
+    } finally {
+      graph.dispose();
+      for (const call of calls) call.resolve(0);
+    }
+  },
+);
+
+function makeQuery() {
+  const calls: Array<{
+    readonly report: (value: Progress) => void;
+    readonly resolve: (value: number) => void;
+    readonly signal: AbortSignal;
+  }> = [];
+  const query = createQuery<string, number, string, Progress>({
+    name: "raw-progress",
+    key: (key) => key,
+    fetch: (_key, { reportProgress, abortSignal }) => {
+      const done = Promise.withResolvers<number>();
+
+      calls.push({ report: reportProgress, resolve: done.resolve, signal: abortSignal });
+      reportProgress(1);
+      reportProgress(undefined);
+      return done.promise;
+    },
+  });
+
+  return {
+    calls,
+    graph: createGraph({
+      contract: defineContract({ namespace: "raw-progress", operations: { query } }),
+    }),
+  };
+}
+
+function listener(signal = new AbortController().signal) {
+  const reports: Progress[] = [];
+  const events: Array<QueryProgressEvent<Progress>> = [];
+  let store: unknown;
+  let receiver: unknown;
+  const entry: QueryProgressCohortEntry<number, Progress> = {
+    signal,
+    onEvent(event, context) {
+      store = context.store;
+      receiver = this;
+      events.push(event);
+      if (event.kind === "report") reports.push(event.snapshot.value);
+    },
+  };
+
+  return { entry, reports, events, store: () => store, receiver: () => receiver };
+}
+
+it("enrolls both call listeners before synchronous reports and joins a late listener without replay", async () => {
+  const { graph, calls } = makeQuery();
+  const firstSignal = new AbortController();
+  const first = listener(firstSignal.signal);
+  const second = listener();
+  const late = listener();
+
+  try {
+    const store = callQueryWithProgress(graph.api.query, ["one"], [first.entry, second.entry]);
+
+    expect(first.reports).toEqual([1, undefined]);
+    expect(second.reports).toEqual([1, undefined]);
+    expect(first.store()).toBe(store);
+    expect(second.store()).toBe(store);
+    expect(first.receiver()).toBe(first.entry);
+    expect(store.value.get()).toBeUndefined();
+    const joined = callQueryWithProgress(graph.api.query, ["one"], [late.entry]);
+
+    expect(calls).toHaveLength(1);
+    expect(
+      late.events.map(({ kind, snapshot }) => [kind, snapshot.hasValue, snapshot.reportRevision]),
+    ).toEqual([["current", true, 2]]);
+    expect(observeQueryProgress(joined).capture().execution).toBe(store.progress.get().execution);
+    firstSignal.abort();
+    calls[0]!.report(4);
+    expect(first.reports).toEqual([1, undefined]);
+    expect(second.reports).toEqual([1, undefined, 4]);
+    expect(late.reports).toEqual([4]);
+    expect(calls[0]!.signal.aborted).toBe(false);
+    calls[0]!.resolve(7);
+    expect(await store.ready).toBe(7);
+    expect(store.progress.get()).toMatchObject({ status: "complete", value: 4, reportRevision: 3 });
+  } finally {
+    graph.dispose();
+    for (const call of calls) call.resolve(0);
+  }
+});
+
+it("keeps reports on a local draft and discards reports from a replaced request", async () => {
+  const { graph, calls } = makeQuery();
+  const store = graph.api.query("one");
+  const observation = observeQueryProgress(store);
+  const previous = observation.capture().execution;
+  const revisions: Progress[] = [];
+  const stop = observation.subscribe((event) => {
+    if (event.kind === "report") revisions.push(event.snapshot.value);
+  });
+
+  try {
+    store.set(5);
+    calls[0]!.report(3);
+    expect(observation.capture().execution).toBe(previous);
+    expect(store.value.get()).toBe(5);
+    expect(revisions).toEqual([3]);
+    const refresh = store.revalidate();
+
+    expect(calls[0]!.signal.aborted).toBe(true);
+    expect(observation.capture().execution).not.toBe(previous);
+    calls[0]!.report(8);
+    calls[1]!.report(9);
+    expect(revisions).toEqual([3, 1, undefined, 9]);
+    calls[0]!.resolve(8);
+    calls[1]!.resolve(10);
+    await refresh;
+    expect(store.value.get()).toBe(10);
+  } finally {
+    stop();
+    graph.dispose();
+    for (const call of calls) call.resolve(0);
+  }
+});
+
+it("enrolls a listener during delivery at the current frontier and queues its next report", async () => {
+  const { graph, calls } = makeQuery();
+  const store = graph.api.query("one");
+  const late = listener();
+  let duringDispatch: number | undefined;
+  const stop = observeQueryProgress(store).subscribe((event) => {
+    if (event.kind !== "report" || event.snapshot.value !== 3) return;
+    callQueryWithProgress(graph.api.query, ["one"], [late.entry]);
+    calls[0]!.report(4);
+    duringDispatch = late.events.length;
+  });
+
+  try {
+    calls[0]!.report(3);
+    expect(duringDispatch).toBe(0);
+    expect(late.events.map(({ kind, snapshot }) => [kind, snapshot.value])).toEqual([
+      ["current", 3],
+      ["report", 4],
+    ]);
+    expect(calls).toHaveLength(1);
+  } finally {
+    stop();
+    graph.dispose();
+    calls[0]!.resolve(0);
+  }
+});
+
+it("passes branded options and explicit overrides through the normal member admission", () => {
+  const query = createQuery<void, number, "one", number>({
+    name: "progress-options",
+    key: () => "one",
+    fetch: () => Promise.resolve(3),
+  });
+  const graph = createGraph({
+    contract: defineContract({ namespace: "progress-options", operations: { query } }),
+  });
+
+  try {
+    let seen: number | undefined;
+    const store = callQueryWithProgress(
+      graph.api.query,
+      [queryOptions({ initial: 1 }), { initial: 2 }],
+      [
+        {
+          signal: new AbortController().signal,
+          onEvent(_event, { store: acquired }) {
+            seen = acquired.value.get();
+          },
+        },
+      ],
+    );
+
+    expect(store.value.get()).toBe(2);
+    expect(seen).toBe(2);
+    const wrapper = () => graph.api.query();
+
+    expect(() => callQueryWithProgress(wrapper, [], [])).toThrow(TypeError);
+  } finally {
+    graph.dispose();
+  }
+});

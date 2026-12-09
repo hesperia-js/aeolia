@@ -38,24 +38,39 @@ test("the published entry point resolves to the built ESM artifact", async () =>
 
   const packageName = manifest.name;
   const publicApi = await import(packageName);
+
   expect(Object.keys(publicApi).sort()).toEqual([
     "AEOLIA_TAGGED_ENCODING",
     "Fault",
     "Signal",
+    "acknowledgePositionedFold",
     "adopt",
     "affects",
     "afterPropagation",
+    "callQueryWithProgress",
+    "capturePositionedStore",
+    "captureReactiveConstruction",
     "computed",
     "createGraph",
     "createMutation",
     "createObserver",
+    "createPositionedStream",
     "createQuery",
     "createStore",
     "createStream",
     "defineContract",
+    "isPositionedStoreCheckpointCurrent",
+    "normalizeOperationArguments",
+    "observeQueryProgress",
     "onFault",
+    "positionedFoldReceipt",
+    "preparePassiveTransferClaim",
+    "preparePositionedStoreRestore",
+    "prepareRequiredTransferAdoption",
+    "prepareRequiredTransferCapture",
     "project",
     "queryOptions",
+    "queryStoreLifetime",
     "readableBrand",
     "signal",
     "snapshot",
@@ -67,32 +82,45 @@ test("the published entry point resolves to the built ESM artifact", async () =>
 
   const state = new publicApi.Signal.State(2);
   const doubled = new publicApi.Signal.Computed(() => state.get() * 2);
+
   expect(doubled.get()).toBe(4);
 
   for (const [subpath, names] of [
     [
       "contract",
       [
+        "acknowledgePositionedFold",
         "affects",
+        "callQueryWithProgress",
+        "capturePositionedStore",
         "createGraph",
         "createMutation",
+        "createPositionedStream",
         "createQuery",
         "createStore",
         "createStream",
         "defineContract",
+        "isPositionedStoreCheckpointCurrent",
         "project",
+        "normalizeOperationArguments",
+        "observeQueryProgress",
+        "positionedFoldReceipt",
+        "preparePositionedStoreRestore",
         "queryOptions",
+        "queryStoreLifetime",
         "storeKey",
       ],
     ],
   ] as const) {
     const subsystem = await import(`${packageName}/${subpath}`);
+
     expect(Object.keys(subsystem).sort()).toEqual([...names].sort());
     for (const name of names) expect(subsystem[name]).toBe(publicApi[name]);
   }
 
   const reactivePackageName = `${packageName}/reactive`;
   const reactivePackage = await import(reactivePackageName);
+
   expect(Object.keys(reactivePackage).sort()).toEqual([
     "Signal",
     "afterPropagation",
@@ -109,12 +137,14 @@ test("the published entry point resolves to the built ESM artifact", async () =>
   expect(reactivePackage.subscribe).not.toBe(publicApi.subscribe);
   expect(reactivePackage.readableBrand).toBe(publicApi.readableBrand);
   const factoryState = reactivePackage.signal(3);
+
   expect(publicApi.Signal.isState(factoryState)).toBe(true);
   const mixed = new publicApi.Signal.Computed(() => factoryState.get() + state.get());
   let notifications = 0;
   const stop = reactivePackage.watch(mixed, () => {
     notifications += 1;
   });
+
   factoryState.set(4);
   expect(notifications).toBe(1);
   expect(mixed.get()).toBe(6);
@@ -123,6 +153,7 @@ test("the published entry point resolves to the built ESM artifact", async () =>
 
   const values: number[] = [];
   const stopValues = reactivePackage.subscribe(mixed, (value: number) => values.push(value));
+
   state.set(3);
   expect(values).toEqual([6, 7]);
   stopValues();
@@ -131,7 +162,52 @@ test("the published entry point resolves to the built ESM artifact", async () =>
 test("bundled public functions and classes retain their runtime names", async () => {
   const packageName = "aeolia";
   const publicApi = await import(packageName);
+
   for (const name of ["signal", "computed", "Fault", "createGraph", "createQuery"]) {
     expect(publicApi[name].name).toBe(name);
   }
+});
+
+test("built argument normalization exposes effective caller options without consuming input", async () => {
+  const { normalizeOperationArguments, queryOptions } = await import("aeolia");
+  const input = { abortSignal: "authored filter" };
+  const direct = normalizeOperationArguments("mutation", input);
+
+  expect(direct.input).toBe(input);
+  expect(direct.options).toBeUndefined();
+
+  const caller = new AbortController();
+  const override = new AbortController();
+  const branded = queryOptions({ abortSignal: caller.signal });
+  const call = normalizeOperationArguments("mutation", branded, { abortSignal: override.signal });
+
+  expect(call.input).toBeUndefined();
+  expect(call.options).toMatchObject({ abortSignal: override.signal });
+
+  const expired = new Error("adapter owner expired");
+  let authorityExpired = false;
+  let laterReads = 0;
+
+  expect(() =>
+    normalizeOperationArguments(
+      "query",
+      queryOptions({ initial: 1 }),
+      {
+        get initial() {
+          authorityExpired = true;
+
+          return 2;
+        },
+        get revalidateAfterMs() {
+          laterReads++;
+
+          return 5_000;
+        },
+      },
+      () => {
+        if (authorityExpired) throw expired;
+      },
+    ),
+  ).toThrow(expired);
+  expect(laterReads).toBe(0);
 });

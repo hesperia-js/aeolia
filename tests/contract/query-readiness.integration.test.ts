@@ -3,7 +3,8 @@ import { adopt, snapshot } from "../../src/realm.ts";
 import { createGraph } from "../../src/contract/index.ts";
 import { Fault } from "../../src/fault.ts";
 import { affects, createMutation, createQuery, defineContract } from "../../src/contract/index.ts";
-import { subscribe, watch, withoutWrites } from "../../src/reactive.ts";
+import { computed, watch, withoutWrites } from "../../src/reactive.ts";
+import { subscribe } from "../../src/subscribe.ts";
 import { testBackend } from "../../src/testing.ts";
 
 beforeEach(() => {
@@ -41,25 +42,100 @@ function graphFor(
 }
 
 describe("QueryStore.ready", () => {
+  it.each(["direct", "computed"] as const)(
+    "refreshes on reset for a live %s availability reader without fetching on subscription",
+    async (mode) => {
+      const backend = testBackend();
+      const graph = graphFor(backend);
+      const store = graph.api.query("reset-availability", {
+        initial: undefined,
+        revalidateAfterMs: 1,
+      });
+      const readable = mode === "direct" ? store.available : computed(() => store.available.get());
+      const values: boolean[] = [];
+      const stop = subscribe(readable, (available) => values.push(available));
+      let reset: Promise<void> | undefined;
+
+      try {
+        expect(values).toEqual([true]);
+        jest.advanceTimersByTime(2);
+        expect(backend.calls).toHaveLength(0);
+        reset = graph.reset();
+        void reset.catch(() => undefined);
+        expect(backend.calls).toHaveLength(1);
+        expect(values).toEqual([true, false]);
+        backend.resolve(backend.calls[0]!, 8);
+        await reset;
+        expect(values).toEqual([true, false, true]);
+        expect(store.value.get()).toBe(8);
+
+        stop();
+        await graph.reset();
+        const stopNewReader = subscribe(readable, () => undefined);
+
+        try {
+          expect(backend.calls).toHaveLength(1);
+        } finally {
+          stopNewReader();
+        }
+      } finally {
+        stop();
+        graph.dispose();
+        await reset?.catch(() => undefined);
+      }
+    },
+  );
+
+  it("refreshes an empty query on reset for a Store subscriber", async () => {
+    const backend = testBackend();
+    const graph = graphFor(backend);
+    const store = graph.api.query("reset-empty-store-subscriber");
+    const values: Array<number | undefined> = [];
+    const stop = subscribe(store, (value) => values.push(value));
+    let reset: Promise<void> | undefined;
+
+    try {
+      expect(store.available.get()).toBe(false);
+      expect(values).toEqual([]);
+      expect(backend.calls).toHaveLength(1);
+      reset = graph.reset();
+      void reset.catch(() => undefined);
+      expect(backend.calls).toHaveLength(2);
+      expect(backend.calls[0]?.aborted).toBe(true);
+      backend.resolve(backend.calls[1]!, undefined);
+      await reset;
+      expect(store.available.get()).toBe(true);
+      expect(values).toEqual([undefined]);
+    } finally {
+      stop();
+      graph.dispose();
+      await reset?.catch(() => undefined);
+    }
+  });
+
   it("is lazy, waits through stale state, and resolves initial or undefined values", async () => {
     const backend = testBackend();
     const graph = graphFor(backend);
     const initial = graph.api.query("initial", { initial: 7, revalidateAfterMs: 1 });
     const initialReady = initial.ready;
+
     expect(backend.calls).toHaveLength(0);
     await expect(initialReady).resolves.toBe(7);
 
     jest.advanceTimersByTime(2);
     expect(initial.status.get()).toBe("stale");
     const staleReady = initial.ready;
+
     expect(backend.calls).toHaveLength(0);
     const refresh = initial.revalidate();
+
     backend.resolve(backend.calls[0]!, 8);
     await refresh;
     await expect(staleReady).resolves.toBe(8);
 
     const undefinedStore = graph.api.query("undefined");
     const call = backend.calls[1]!;
+
     backend.resolve(call, undefined);
     await flush();
     await expect(undefinedStore.ready).resolves.toBeUndefined();
@@ -71,15 +147,18 @@ describe("QueryStore.ready", () => {
     const backend = testBackend();
     const graph = graphFor(backend);
     const store = graph.api.query("reset-ready");
+
     backend.resolve(backend.calls[0]!, 7);
     await flush();
     await expect(store.ready).resolves.toBe(7);
 
     await expect(graph.reset()).resolves.toBeUndefined();
     const ready = store.ready;
+
     expect(backend.calls).toHaveLength(1);
 
     const revalidation = store.revalidate();
+
     expect(backend.calls).toHaveLength(2);
     backend.resolve(backend.calls[1]!, 9);
     await revalidation;
@@ -99,6 +178,7 @@ describe("QueryStore.ready", () => {
       if (outcome === "ready") await expect(store.ready).resolves.toBe(7);
       else {
         const failure = new Error("offline");
+
         backend.reject(backend.calls[0]!, failure);
         await flush();
         await expect(store.ready).rejects.toBe(failure);
@@ -115,18 +195,21 @@ describe("QueryStore.ready", () => {
       const backend = testBackend();
       const graph = graphFor(backend);
       const store = graph.api.query(`reset-ready-${readable}`);
+
       backend.resolve(backend.calls[0]!, 7);
       await flush();
       await expect(store.ready).resolves.toBe(7);
 
       await expect(graph.reset()).resolves.toBeUndefined();
       const ready = store.ready;
+
       expect(backend.calls).toHaveLength(1);
 
       const stop =
         readable === "status"
           ? subscribe(store.status, () => undefined)
           : subscribe(store.pending, () => undefined);
+
       expect(backend.calls).toHaveLength(2);
       backend.resolve(backend.calls[1]!, 9);
       await expect(ready).resolves.toBe(9);
@@ -142,6 +225,7 @@ describe("QueryStore.ready", () => {
     const store = graph.api.query("failure");
     const ready = store.ready;
     const failure = new Error("offline");
+
     backend.reject(backend.calls[0]!, failure);
     await expect(ready).rejects.toBe(failure);
     await expect(store.ready).rejects.toBe(failure);
@@ -153,6 +237,7 @@ describe("QueryStore.ready", () => {
     const graph = graphFor(backend);
     const store = graph.api.query("zero-window", { revalidateAfterMs: 0 });
     const ready = store.ready;
+
     backend.resolve(backend.calls[0]!, 8);
     await expect(ready).resolves.toBe(8);
     expect(store.status.get()).toBe("ready");
@@ -170,6 +255,7 @@ describe("QueryStore.ready", () => {
     const store = graph.api.query("zero-live", { revalidateAfterMs: 0 });
     const stop = watch(store.value, () => undefined);
     const initialReady = store.ready;
+
     backend.resolve(backend.calls[0]!, 8);
     await expect(initialReady).resolves.toBe(8);
     expect(store.status.get()).toBe("ready");
@@ -178,6 +264,7 @@ describe("QueryStore.ready", () => {
     expect(store.status.get()).toBe("revalidating");
     expect(backend.calls).toHaveLength(2);
     const refreshedReady = store.ready;
+
     backend.resolve(backend.calls[1]!, 9);
     await expect(refreshedReady).resolves.toBe(9);
 
@@ -190,6 +277,7 @@ describe("QueryStore.ready", () => {
     const graph = graphFor(backend);
     const zero = graph.api.query("mixed-window", { revalidateAfterMs: 0 });
     const long = graph.api.query("mixed-window", { revalidateAfterMs: 100 });
+
     backend.resolve(backend.calls[0]!, 8);
     await expect(zero.ready).resolves.toBe(8);
     await expect(long.ready).resolves.toBe(8);
@@ -206,6 +294,7 @@ describe("QueryStore.ready", () => {
     const graph = graphFor(backend);
     const store = graph.api.query("error-retry");
     const failure = new Error("offline");
+
     backend.reject(backend.calls[0]!, failure);
     await flush();
 
@@ -214,8 +303,10 @@ describe("QueryStore.ready", () => {
     const stop = subscribe(store.error, (error) => {
       if (armed && error === undefined) retryReady = store.ready;
     });
+
     armed = true;
     const retry = store.revalidate();
+
     backend.resolve(backend.calls[1]!, 42);
     await retry;
     await expect(retryReady).resolves.toBe(42);
@@ -229,8 +320,10 @@ describe("QueryStore.ready", () => {
     const store = graph.api.query("supersede");
     const ready = store.ready;
     const first = backend.calls[0]!;
+
     store.revalidate();
     const second = backend.calls[1]!;
+
     expect(first.aborted).toBe(true);
     backend.reject(first, new Error("superseded"));
     await flush();
@@ -239,29 +332,73 @@ describe("QueryStore.ready", () => {
     graph.dispose();
   });
 
-  it("resolves a waiting value from a local committed write", async () => {
-    const backend = testBackend();
-    const graph = graphFor(backend);
-    const store = graph.api.query("local");
-    const ready = store.ready;
-    store.set(9);
-    await expect(ready).resolves.toBe(9);
-    graph.dispose();
-  });
+  it.each(["fulfills", "rejects"] as const)(
+    "preserves a waiting fetch that %s after a local write",
+    async (outcome) => {
+      const backend = testBackend();
+      const graph = graphFor(backend);
+      const store = graph.api.query("local");
+      const values: Array<number | undefined> = [];
+      const stop = subscribe(store.value, (value) => values.push(value));
+      const ready = store.ready;
+      const rejected = new Error("remote failed");
+      let settled = false;
+      const result = ready.then(
+        (value) => {
+          settled = true;
+          return { value };
+        },
+        (error: unknown) => {
+          settled = true;
+          return { error };
+        },
+      );
 
-  it("does not let a late abort affect readiness after a local landing", async () => {
+      try {
+        graph.at("ready/local").set(4);
+        await flush();
+        expect(values).toEqual([undefined, 4]);
+        expect(store.pending.get()).toBe(true);
+        expect(settled).toBe(false);
+        expect(backend.calls).toHaveLength(1);
+
+        if (outcome === "fulfills") {
+          backend.resolve(backend.calls[0]!, 7);
+          expect(await result).toEqual({ value: 7 });
+          expect(values).toEqual([undefined, 4, 7]);
+        } else {
+          backend.reject(backend.calls[0]!, rejected);
+          expect(await result).toEqual({ error: rejected });
+          expect(store.error.get()).toBe(rejected);
+          expect(values).toEqual([undefined, 4]);
+        }
+      } finally {
+        stop();
+        graph.dispose();
+      }
+    },
+  );
+
+  it("can still abort the active request after a local write", async () => {
     const backend = testBackend();
     const controller = new AbortController();
     const graph = graphFor(backend);
-    const store = graph.api.query("late-abort", { abortSignal: controller.signal });
-    const ready = store.ready;
-    store.set(9);
-    expect(store.status.get()).toBe("ready");
-    controller.abort();
-    expect(store.status.get()).toBe("ready");
-    expect(store.error.get()).toBeUndefined();
-    await expect(ready).resolves.toBe(9);
-    graph.dispose();
+    const store = graph.api.query("active-abort", { abortSignal: controller.signal });
+    const result = store.ready.catch((error: unknown) => error);
+
+    try {
+      store.set(9);
+      expect(store.pending.get()).toBe(true);
+      controller.abort();
+      expect(backend.calls[0]?.aborted).toBe(true);
+      const failure = await result;
+
+      expect(failure).toHaveProperty("name", "AbortError");
+      expect(store.error.get()).toBe(failure);
+      expect(store.value.get()).toBe(9);
+    } finally {
+      graph.dispose();
+    }
   });
 
   it("returns the committed base while an optimistic prediction is visible", async () => {
@@ -286,8 +423,10 @@ describe("QueryStore.ready", () => {
     });
     const store = graph.api.query("optimistic", { initial: 0 });
     const pendingMutation = graph.api.mutation("optimistic");
+
     expect(store.value.get()).toBe(1);
     const ready = store.ready;
+
     await expect(ready).resolves.toBe(0);
     backend.resolve(backend.calls[0]!, "ok");
     await pendingMutation;
@@ -306,6 +445,7 @@ describe("QueryStore.ready", () => {
         store.set(2);
       }
     });
+
     backend.resolve(backend.calls[0]!, 1);
     await expect(ready).resolves.toBe(2);
     expect(store.value.get()).toBe(2);
@@ -313,25 +453,46 @@ describe("QueryStore.ready", () => {
     graph.dispose();
   });
 
-  it("rejects when later revalidation fails despite a retained committed value", async () => {
+  it("keeps the shared fetch error across writes until it is explicitly cleared", async () => {
     const backend = testBackend();
     const graph = graphFor(backend);
-    const store = graph.api.query("retained");
-    backend.resolve(backend.calls[0]!, 5);
-    await flush();
-    const refresh = store.revalidate();
+    const definition = graph.api.query;
+    const store = definition("retained", { revalidateAfterMs: 10 });
+    const second = definition("retained", { revalidateAfterMs: 10 });
     const failure = new Error("offline");
-    backend.reject(backend.calls[1]!, failure);
-    await refresh;
-    await expect(store.ready).rejects.toBe(failure);
-    expect(store.error.get()).toBe(failure);
-    expect(store.value.get()).toBe(5);
-    graph.dispose();
+
+    try {
+      backend.resolve(backend.calls[0]!, 5);
+      await store.ready;
+      jest.advanceTimersByTime(11);
+      const refresh = store.revalidate();
+
+      backend.reject(backend.calls[1]!, failure);
+      await refresh;
+      const rejected = store.ready;
+
+      await expect(rejected).rejects.toBe(failure);
+      store.set(9);
+      store.update((value) => (value ?? 0) + 1);
+      expect(second.value.get()).toBe(10);
+      expect(second.error).toBe(store.error);
+      expect(second.error.get()).toBe(failure);
+      expect(second.status.get()).toBe("failed");
+
+      store.error.clear();
+      expect(second.error.get()).toBeUndefined();
+      expect(second.status.get()).toBe("stale");
+      expect(backend.calls).toHaveLength(2);
+      await expect(rejected).rejects.toBe(failure);
+    } finally {
+      graph.dispose();
+    }
   });
 
   it("resolves from adoption without waiting for the superseded request", async () => {
     const sourceBackend = testBackend();
     const source = graphFor(sourceBackend);
+
     source.api.query("adopt");
     sourceBackend.resolve(sourceBackend.calls[0]!, 11);
     await flush();
@@ -341,6 +502,7 @@ describe("QueryStore.ready", () => {
     const target = graphFor(targetBackend);
     const targetStore = target.api.query("adopt");
     const ready = targetStore.ready;
+
     adopt(target, encoded);
     await expect(ready).resolves.toBe(11);
     source.dispose();
@@ -355,10 +517,12 @@ describe("QueryStore.ready", () => {
     });
     const store = graph.api.query("cancel", { abortSignal: controller.signal });
     const ready = store.ready;
+
     controller.abort();
     expect(store.pending.get()).toBe(false);
     expect(store.status.get()).toBe("failed");
     const cancellation = store.error.get();
+
     expect(cancellation).toMatchObject({ name: "AbortError" });
     await expect(ready).rejects.toBe(cancellation);
     graph.dispose();
@@ -367,11 +531,13 @@ describe("QueryStore.ready", () => {
   it("rejects an already-aborted caller's readiness without waiting for its host callback", async () => {
     const backend = testBackend();
     const controller = new AbortController();
+
     controller.abort();
     const graph = createGraph({
       contract: defineContract({ namespace: "query-ready", operations: { query: query(backend) } }),
     });
     const store = graph.api.query("pre-aborted", { abortSignal: controller.signal });
+
     await expect(store.ready).rejects.toMatchObject({ name: "AbortError" });
     expect(backend.calls).toHaveLength(1);
     expect(backend.calls[0]!.aborted).toBe(true);
@@ -380,6 +546,7 @@ describe("QueryStore.ready", () => {
     const revalidation = store.revalidate().then(() => {
       revalidationSettled = true;
     });
+
     expect(backend.calls).toHaveLength(2);
     await Promise.resolve();
     expect(revalidationSettled).toBe(false);
@@ -394,6 +561,7 @@ describe("QueryStore.ready", () => {
     const graph = graphFor(backend);
     const store = graph.api.query("dispose");
     const ready = store.ready;
+
     graph.dispose();
     await expect(ready).rejects.toMatchObject({
       constructor: Fault,
@@ -405,6 +573,7 @@ describe("QueryStore.ready", () => {
     const backend = testBackend();
     const graph = graphFor(backend, { idleMs: 1 });
     const held = graph.api.query("collect");
+
     backend.resolve(backend.calls[0]!, 3);
     await flush();
     jest.advanceTimersByTime(2);
@@ -412,6 +581,7 @@ describe("QueryStore.ready", () => {
     const readyAfterCollection = held.ready;
 
     const reactivated = graph.api.query("collect");
+
     expect(backend.calls).toHaveLength(2);
     backend.resolve(backend.calls[1]!, 4);
     await expect(readyAfterCollection).resolves.toBe(4);
@@ -442,6 +612,7 @@ describe("QueryStore.ready", () => {
     const store = graph.api.query("automatic-recovery", { revalidateAfterMs: 1 });
     const stop = watch(store.value, () => undefined);
     const initialFailure = new Error("initial offline");
+
     backend.reject(backend.calls[0]!, initialFailure);
     await flush();
     expect(store.status.get()).toBe("failed");
@@ -449,6 +620,7 @@ describe("QueryStore.ready", () => {
     jest.advanceTimersByTime(2);
     expect(backend.calls).toHaveLength(2);
     const recoveryFailure = new Error("recovery offline");
+
     backend.reject(backend.calls[1]!, recoveryFailure);
     await flush();
     expect(store.status.get()).toBe("failed");
@@ -464,6 +636,7 @@ describe("QueryStore.ready", () => {
     const graph = graphFor(backend);
     const store = graph.api.query("retry-recovery", { revalidateAfterMs: 1 });
     const stop = watch(store.value, () => undefined);
+
     backend.reject(backend.calls[0]!, new Error("initial offline"));
     await flush();
 
@@ -474,6 +647,7 @@ describe("QueryStore.ready", () => {
     expect(backend.calls).toHaveLength(2);
 
     const retry = store.revalidate();
+
     expect(backend.calls).toHaveLength(3);
     backend.resolve(backend.calls[2]!, 42);
     await retry;
@@ -490,18 +664,22 @@ describe("QueryStore.ready", () => {
     const graph = graphFor(backend);
     const first = graph.api.query("member-recovery", { revalidateAfterMs: 1 });
     const initialFailure = new Error("initial offline");
+
     backend.reject(backend.calls[0]!, initialFailure);
     await flush();
     expect(first.status.get()).toBe("failed");
 
     const second = graph.api.query("member-recovery");
+
     expect(backend.calls).toHaveLength(2);
     const recoveryFailure = new Error("recovery offline");
+
     backend.reject(backend.calls[1]!, recoveryFailure);
     await flush();
     expect(second.status.get()).toBe("failed");
 
     const third = graph.api.query("member-recovery");
+
     expect(backend.calls).toHaveLength(2);
     expect(third.status.get()).toBe("failed");
     graph.dispose();
@@ -512,18 +690,26 @@ describe("QueryStore.ready", () => {
     const graph = graphFor(backend);
     const store = graph.api.query("local-after-recovery", { revalidateAfterMs: 1 });
     const stop = watch(store.value, () => undefined);
+
     try {
       const initial = store.ready.catch((error: unknown) => error);
+
       backend.reject(backend.calls[0]!, new Error("initial failure"));
       await initial;
       jest.advanceTimersByTime(2);
       const recovery = store.ready.catch((error: unknown) => error);
-      backend.reject(backend.calls[1]!, new Error("recovery failure"));
+
+      const failure = new Error("recovery failure");
+
+      backend.reject(backend.calls[1]!, failure);
       await recovery;
 
       store.set(42);
+      expect(store.error.get()).toBe(failure);
+      store.error.clear();
       expect(store.error.get()).toBeUndefined();
       const second = graph.api.query("local-after-recovery", { revalidateAfterMs: 1 });
+
       expect(second.value.get()).toBe(42);
       jest.advanceTimersByTime(20);
       expect(backend.calls).toHaveLength(2);
@@ -531,6 +717,7 @@ describe("QueryStore.ready", () => {
       expect(backend.calls).toHaveLength(2);
 
       const retry = store.revalidate();
+
       expect(backend.calls).toHaveLength(3);
       backend.resolve(backend.calls[2]!, 43);
       await retry;
@@ -546,14 +733,17 @@ describe("QueryStore.ready", () => {
     const graph = graphFor(backend);
     const store = graph.api.query("successful-recovery", { revalidateAfterMs: 1 });
     const stop = watch(store.value, () => undefined);
+
     try {
       const initial = store.ready.catch((error: unknown) => error);
+
       backend.reject(backend.calls[0]!, new Error("initial failure"));
       await initial;
       jest.advanceTimersByTime(2);
       expect(backend.calls).toHaveLength(2);
 
       const recovered = store.ready;
+
       backend.resolve(backend.calls[1]!, 42);
       expect(await recovered).toBe(42);
       expect(store.status.get()).toBe("ready");
@@ -561,6 +751,7 @@ describe("QueryStore.ready", () => {
       expect(backend.calls).toHaveLength(3);
 
       const refresh = store.ready.catch((error: unknown) => error);
+
       backend.reject(backend.calls[2]!, new Error("later refresh failure"));
       await refresh;
       jest.advanceTimersByTime(2);
@@ -568,6 +759,7 @@ describe("QueryStore.ready", () => {
 
       const failedRecovery = store.ready.catch((error: unknown) => error);
       const failure = new Error("later recovery failed");
+
       backend.reject(backend.calls[3]!, failure);
       expect(await failedRecovery).toBe(failure);
       jest.advanceTimersByTime(20);
@@ -592,12 +784,14 @@ describe("QueryStore.ready", () => {
     });
     const store = graph.api.query("timed-recovery", { revalidateAfterMs: 1 });
     const stop = watch(store.value, () => undefined);
+
     backend.resolve(backend.calls[0]!, 1);
     await flush();
 
     jest.advanceTimersByTime(2);
     expect(backend.calls).toHaveLength(2);
     const refreshFailure = new Error("refresh offline");
+
     backend.reject(backend.calls[1]!, refreshFailure);
     await flush();
     expect(store.status.get()).toBe("failed");
@@ -605,6 +799,7 @@ describe("QueryStore.ready", () => {
     jest.advanceTimersByTime(2);
     expect(backend.calls).toHaveLength(3);
     const recoveryFailure = new Error("recovery offline");
+
     backend.reject(backend.calls[2]!, recoveryFailure);
     await flush();
     expect(faults).toHaveLength(1);

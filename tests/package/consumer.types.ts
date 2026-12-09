@@ -128,9 +128,11 @@ function typecheckOnly(): void {
   const derived: Signal.Computed<number> = new Signal.Computed(() => state.get());
   const readable: Signal<number> = derived;
   const watcher: Signal.subtle.Watcher = new Signal.subtle.Watcher(() => {});
+
   watcher.watch(readable);
   watcher.unwatch(readable);
   let controlled!: Observer;
+
   controlled = createObserver({
     notify() {
       afterPropagation(() => {
@@ -153,21 +155,34 @@ function typecheckOnly(): void {
   const erasedAffectSpec: AffectSpec<{ readonly id: string }, unknown, unknown> =
     mutation.affects[0]!;
   const graph = createGraph({ contract });
+  const retirement: Promise<void> = graph.retire();
+
+  void retirement;
   const declared = graph.api.store();
   const queried = graph.api.query({ id: "1" });
+
   graph.api.query({ id: "2" }, undefined);
   const changed = graph.api.mutation({ id: "1" });
   const streamed = graph.api.stream({ id: "1" });
   const inferredQuery = graph.api.inferredInputlessQuery();
+
+  // @ts-expect-error A sole unbranded object is input, so an inputless query rejects it.
+  graph.api.inferredInputlessQuery({ initial: 2 });
+  graph.api.inferredInputlessQuery(undefined, { initial: 2 });
   graph.api.inferredInputlessQuery(queryOptions({}));
   graph.api.inferredInputlessQuery(queryOptions({ initial: 2 }));
   graph.api.inferredInputlessQuery(queryOptions({ initial: 2 }), { revalidateAfterMs: 20 });
   const readonlyQueryOptions = queryOptions({ initial: 2 });
+
   // @ts-expect-error Branded options are a readonly shallow copy.
   readonlyQueryOptions.initial = 3;
   // @ts-expect-error The branded option retains the query's number value type.
   graph.api.inferredInputlessQuery(queryOptions({ initial: "wrong" }));
   const inferredMutation = graph.api.inferredInputlessMutation();
+
+  // @ts-expect-error A sole unbranded object is input, so an inputless mutation rejects it.
+  graph.api.inferredInputlessMutation({ abortSignal: new AbortController().signal });
+  graph.api.inferredInputlessMutation(undefined, { abortSignal: new AbortController().signal });
   graph.api.inferredInputlessMutation(queryOptions({}));
   graph.api.inferredInputlessMutation(queryOptions({}), {
     abortSignal: new AbortController().signal,
@@ -200,18 +215,22 @@ function typecheckOnly(): void {
   void inferredQuery.value.get();
   void inferredMutation;
   const ready: Promise<{ readonly id: string }> = queried.ready;
+
   void ready;
   const stopValues = subscribe(queried.value, (value) => {
     void (value satisfies { readonly id: string } | undefined);
   });
+
   stopValues();
   const stopStoreValues = subscribe(queried, (value) => {
     void (value satisfies { readonly id: string });
   });
+
   stopStoreValues();
   const stopStreamValues = subscribe(streamed, (value) => {
     void (value satisfies { readonly id: string });
   });
+
   stopStreamValues();
   void queried.revalidate(fetchOptions);
   void changed;
@@ -228,6 +247,7 @@ function typecheckOnly(): void {
   const declaredSurvivesWidePattern: Equal<DeclaredValue, number | undefined> = true;
   const widenedPatternClaimsNothing: Equal<UnknownValue, unknown> = true;
   const widenedAtIsUnknown: Equal<WidenedValue, unknown> = true;
+
   void addressedIsTyped;
   void declaredSurvivesWidePattern;
   void widenedPatternClaimsNothing;
@@ -244,6 +264,7 @@ function typecheckOnly(): void {
   // @ts-expect-error Stream member options do not accept a freshness window.
   void graph.api.stream({ id: "1" }, { revalidateAfterMs: 1000 });
   const foreign = createStore({ name: "foreign", initial: 1 });
+
   // @ts-expect-error A graph accepts only store definitions declared by its contract.
   void graph.store(foreign);
 }

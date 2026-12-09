@@ -27,6 +27,7 @@ async function fixture(on: "invalidate" | "revalidate" = "revalidate") {
   const values: Array<number | undefined> = [];
   const stop = subscribe(store.value, (value) => values.push(value));
   const ready = store.ready;
+
   backend.resolve(backend.calls[0]!, 0);
   await ready;
   return {
@@ -44,22 +45,27 @@ async function fixture(on: "invalidate" | "revalidate" = "revalidate") {
 
 test("reconciles equal and corrected results without exposing the old base or applying a prediction twice", async () => {
   const f = await fixture();
+
   try {
     const mutation = f.graph.api.mutation(42);
+
     expect(f.values).toEqual([undefined, 0, 42]);
     f.backend.resolve(f.backend.calls[1]!, undefined);
     await mutation;
     expect(f.store.status.get()).toBe("revalidating");
     expect(f.values).toEqual([undefined, 0, 42]);
     const ready = f.store.ready;
+
     f.backend.resolve(f.backend.calls[2]!, 42);
     expect(await ready).toBe(42);
     expect(f.values).toEqual([undefined, 0, 42]);
 
     const corrected = f.graph.api.mutation(1);
+
     f.backend.resolve(f.backend.calls[3]!, undefined);
     await corrected;
     const correctedReady = f.store.ready;
+
     f.backend.resolve(f.backend.calls[4]!, 44);
     expect(await correctedReady).toBe(44);
     expect(f.values).toEqual([undefined, 0, 42, 43, 44]);
@@ -70,12 +76,15 @@ test("reconciles equal and corrected results without exposing the old base or ap
 
 test("retains an unconfirmed prediction on refresh failure and reconciles it on retry", async () => {
   const f = await fixture();
+
   try {
     const mutation = f.graph.api.mutation(42);
+
     f.backend.resolve(f.backend.calls[1]!, undefined);
     await mutation;
     const failure = new Error("refresh unavailable");
     const ready = f.store.ready;
+
     f.backend.reject(f.backend.calls[2]!, failure);
     await expect(ready).rejects.toBe(failure);
     expect(f.store.error.get()).toBe(failure);
@@ -84,6 +93,7 @@ test("retains an unconfirmed prediction on refresh failure and reconciles it on 
     expect(f.values).toEqual([undefined, 0, 42]);
     const retry = f.store.revalidate();
     const retriedReady = f.store.ready;
+
     f.backend.resolve(f.backend.calls[3]!, 42);
     await retry;
     expect(await retriedReady).toBe(42);
@@ -96,17 +106,21 @@ test("retains an unconfirmed prediction on refresh failure and reconciles it on 
 
 test("a refresh retires its covered prediction but preserves a newer pending mutation", async () => {
   const f = await fixture();
+
   try {
     const first = f.graph.api.mutation(1);
+
     f.backend.resolve(f.backend.calls[1]!, undefined);
     await first;
     const second = f.graph.api.mutation(10);
     const ready = f.store.ready;
+
     f.backend.resolve(f.backend.calls[2]!, 1);
     expect(await ready).toBe(1);
     expect(f.store.value.get()).toBe(11);
     expect(f.values).toEqual([undefined, 0, 1, 11]);
     const failure = new Error("mutation refused");
+
     f.backend.reject(f.backend.calls[3]!, failure);
     await expect(second).rejects.toBe(failure);
     expect(f.values).toEqual([undefined, 0, 1, 11, 1]);
@@ -117,9 +131,11 @@ test("a refresh retires its covered prediction but preserves a newer pending mut
 
 test("unobserved invalidation retains a successful prediction until an explicitly started refresh", async () => {
   const f = await fixture("invalidate");
+
   try {
     f.stop();
     const mutation = f.graph.api.mutation(42);
+
     f.backend.resolve(f.backend.calls[1]!, undefined);
     await mutation;
     expect(f.backend.calls).toHaveLength(2);
@@ -127,6 +143,7 @@ test("unobserved invalidation retains a successful prediction until an explicitl
     expect(f.store.value.get()).toBe(42);
     const refresh = f.store.revalidate();
     const ready = f.store.ready;
+
     f.backend.resolve(f.backend.calls[2]!, 42);
     await refresh;
     expect(await ready).toBe(42);
@@ -140,16 +157,20 @@ test.each(["invalidate", "revalidate"] as const)(
   "a superseded %s refresh cannot retire predictions owned by the newer reconciliation",
   async (on) => {
     const f = await fixture(on);
+
     try {
       const first = f.graph.api.mutation(1);
+
       f.backend.resolve(f.backend.calls[1]!, undefined);
       await first;
       const obsoleteRefresh = f.backend.calls[2]!;
       const second = f.graph.api.mutation(10);
+
       f.backend.resolve(f.backend.calls[3]!, undefined);
       await second;
       expect(obsoleteRefresh.aborted).toBe(true);
       const ready = f.store.ready;
+
       f.backend.resolve(obsoleteRefresh, 1);
       await Promise.resolve();
       expect(f.store.status.get()).toBe("revalidating");
@@ -165,9 +186,11 @@ test.each(["invalidate", "revalidate"] as const)(
 
 test("a request started before mutation success cannot retire its later successful prediction", async () => {
   const f = await fixture("invalidate");
+
   try {
     const oldRefresh = f.store.revalidate();
     const mutation = f.graph.api.mutation(42);
+
     f.backend.resolve(f.backend.calls[2]!, undefined);
     await mutation;
     expect(f.backend.calls[1]!.aborted).toBe(true);
@@ -176,6 +199,7 @@ test("a request started before mutation success cannot retire its later successf
     expect(f.values).toEqual([undefined, 0, 42]);
 
     const reconciliation = f.store.ready;
+
     f.backend.resolve(f.backend.calls[3]!, 42);
     await reconciliation;
     expect(f.values).toEqual([undefined, 0, 42]);

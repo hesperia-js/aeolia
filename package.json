@@ -1,6 +1,6 @@
 {
   "name": "aeolia",
-  "version": "1.0.0-alpha.1-build101320260219",
+  "version": "1.0.0-alpha.2",
   "description": "A framework-agnostic reactive state layer built on signals",
   "keywords": [
     "javascript",
@@ -68,10 +68,11 @@
   },
   "dependencies": {},
   "devDependencies": {
+    "@stylistic/eslint-plugin": "6.0.1",
     "@types/bun": "1.4.2",
     "oxfmt": "0.72.0",
     "oxlint": "1.87.0",
-    "playwright": "1.63.0",
+    "playwright": "1.65.0",
     "tsdown": "0.23.0",
     "typescript": "7.0.2"
   },

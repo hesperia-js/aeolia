@@ -2,21 +2,25 @@ import type {
   Contract,
   Graph,
   QueryDefinition,
+  QueryProgressSnapshot,
+  QueryProgressEvent,
   Readable,
   Store,
   StoreDefinition,
   StoreKey,
   StoreStatus,
-  StreamDefinition,
   StreamStatus,
 } from "./types.ts";
 import type { Fault, Unsubscribe } from "../fault.ts";
 import type { Computed, WritableSignal } from "../reactive.ts";
+import type { NativeStreamDefinition, PositionedStreamEvent } from "./positioned-types.ts";
+import type { PositionedFrame, PositionedSession } from "./positioned-stream.ts";
+import type { PhysicalWork, ResetCleanupScope, RetirementOwner } from "./retirement.ts";
 
 export type TimerHandle = ReturnType<typeof setTimeout>;
 
 export interface QuerySource<T> {
-  readonly query: QueryDefinition<unknown, T, any>;
+  readonly query: QueryDefinition<unknown, T, any, any>;
   readonly input: unknown;
 }
 
@@ -40,6 +44,7 @@ export interface QueryCaller<T> extends QuerySource<T> {
 
 export interface QueryRequest {
   readonly controller: AbortController;
+  readonly progressIdentity: object;
   readonly generation: number;
   /** Reset identity under which this request was issued. */
   readonly resetEpoch: number;
@@ -51,29 +56,63 @@ export interface QueryRequest {
   outcome: Promise<QueryOutcome>;
   resolveOutcome: (outcome: QueryOutcome) => void;
   outcomeReported: boolean;
+  readonly callerAbortSignal?: AbortSignal;
   removeCallerAbort: () => void;
   removeRequestAbort?: () => void;
   settled: boolean;
   superseded: boolean;
 }
 
+export interface QueryProgressListener {
+  readonly observer: (event: QueryProgressEvent<unknown>) => void;
+  active: boolean;
+  frontier: number;
+  /** Stops a call-owned listener when its signal, caller, or native owner retires. */
+  cohortStop?: (retiring?: boolean) => void;
+}
+
+export interface QueryProgressDelivery {
+  readonly sequence: number;
+  readonly event: QueryProgressEvent<unknown>;
+  readonly request?: QueryRequest;
+  readonly target?: QueryProgressListener;
+}
+
+/** Plain per-query authority behind the coalescing reactive projection. */
+export interface QueryProgressAuthority {
+  current: QueryProgressSnapshot<unknown>;
+  request?: QueryRequest;
+  sequence: number;
+  readonly listeners: Set<QueryProgressListener>;
+  readonly queue: QueryProgressDelivery[];
+  readonly continuationErrors: unknown[];
+  dispatching: boolean;
+}
+
 export type QueryOutcome = { readonly ok: true } | { readonly ok: false; readonly error: unknown };
 
 export interface StreamSession<T> {
+  readonly physical: PhysicalWork;
   readonly controller: AbortController;
+  readonly token: object;
   /** Reset identity under which this session was opened. */
   readonly resetEpoch: number;
   readonly listeners: Set<(event: StreamEvent<T>) => void>;
-  iterator?: AsyncIterator<T>;
+  readonly positioned?: PositionedSession<T>;
+  iterator?: AsyncIterator<T | PositionedStreamEvent<unknown, T>>;
+  removeCallerAbort?: () => void;
+  removeControllerAbort?: () => void;
   /** Start of the current uninterrupted interval without live readables. */
   unobservedSince?: number;
   ended: boolean;
   emitted: boolean;
+  consuming: boolean;
 }
 
 export interface StreamSource<T> {
-  readonly stream: StreamDefinition<unknown, T, any>;
+  readonly stream: NativeStreamDefinition<unknown, T, any>;
   readonly input: unknown;
+  readonly member?: object;
   readonly abortSignal?: AbortSignal;
 }
 
@@ -85,13 +124,14 @@ export interface GraphResetOperation {
 }
 
 export interface GraphProjection {
+  readonly captureCancellation: () => ((reason: unknown) => void) | undefined;
   readonly reset: () => (() => void) | undefined;
   readonly restart: () => void;
   readonly dispose: () => void;
 }
 
 export type StreamEvent<T> =
-  | { readonly kind: "value"; readonly value: T }
+  | { readonly kind: "value"; readonly value: T; readonly positioned?: PositionedFrame<T> }
   | { readonly kind: "gap" }
   | { readonly kind: "close"; readonly failed: boolean; readonly reason?: unknown };
 
@@ -113,16 +153,20 @@ export interface StoreRuntime<T> {
   readonly errorCell: WritableSignal<unknown>;
   readonly streamStatusCell: WritableSignal<StreamStatus>;
   readonly streamStatus: Computed<StreamStatus>;
-  readonly callers: QueryCaller<T>[];
+  callers: QueryCaller<T>[];
   readonly requests: Set<QueryRequest>;
   readonly livenessStops: Unsubscribe[];
   readonly readStops: Unsubscribe[];
+  keyedKind?: "query" | "stream";
+  queryError?: Computed<unknown> & { clear(): void };
   source?: QuerySource<T>;
   streamSource?: StreamSource<T>;
+  restoredReaderStore?: boolean;
   onReadableActivation?: () => void;
   refreshOnActivation: boolean;
   activeRequest?: QueryRequest;
   stream?: StreamSession<T>;
+  streamToken?: object;
   timer?: TimerHandle;
   initial?: T;
   equals: (a: T, b: T) => boolean;
@@ -142,6 +186,11 @@ export interface StoreRuntime<T> {
   generation: number;
   lastInteraction: number;
   liveReadableCount: number;
+  progressReadableCount: number;
+  queryProgressAuthority?: QueryProgressAuthority;
+  queryProgressCell?: WritableSignal<QueryProgressSnapshot<unknown>>;
+  queryProgressReadable?: Readable<QueryProgressSnapshot<unknown>>;
+  availabilityLive: boolean;
   readyWaiterCount: number;
   valueLive: boolean;
   collectionIndex: number;
@@ -159,11 +208,20 @@ export interface GraphRuntimeState<C extends Contract> {
   readonly idleMs: number;
   readonly maxPredictions: number;
   readonly onUnobservedFault?: (error: unknown) => void;
-  readonly stores: Map<string, StoreRuntime<unknown>>;
+  stores: Map<string, StoreRuntime<unknown>>;
   readonly declaredStores: Map<string, StoreDefinition<unknown>>;
   readonly faultObservers: Set<(fault: Fault) => void>;
   readonly activeControllers: Set<AbortController>;
-  readonly projections: Set<GraphProjection>;
+  readonly retirement: RetirementOwner;
+  readonly resetCleanupScopes: Set<ResetCleanupScope>;
+  resetCleanupScope?: ResetCleanupScope;
+  disposal?: {
+    readonly steps: Generator<() => void, void, void>;
+    active: boolean;
+    complete: boolean;
+    resumeWork?: PhysicalWork;
+  };
+  projections: Set<GraphProjection>;
   readonly collectionHeap: CollectionCandidate[];
   stopAbort?: Unsubscribe;
   collectionTimer?: TimerHandle;

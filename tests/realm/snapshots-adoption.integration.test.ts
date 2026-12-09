@@ -55,9 +55,11 @@ describe("realm snapshots and adoption", () => {
       fetch: backend.respond("realm.value"),
     });
     const source = createGraph({ contract: queryContract({ query }) });
+
     source.api.query(undefined, { initial: value });
     const encoded = snapshot(source);
     const root = encoded.entries["realm/value"]!.value as Record<string, unknown>;
+
     expect(root.date).toEqual({ $ref: "/map/$map/0/0" });
     expect((root.map as { $map: unknown[][] }).$map[0]![0]).toEqual({
       $date: "2024-01-02T03:04:05.000Z",
@@ -68,13 +70,17 @@ describe("realm snapshots and adoption", () => {
 
     const target = createGraph({ contract: queryContract({ query }) });
     const report = adopt(target, encoded);
+
     expect(report.adopted.map(String)).toEqual(["realm/value"]);
     const decoded = target.at("realm/value").value.get() as Record<string, unknown>;
+
     expect(decoded.date).toBeInstanceOf(Date);
     const decodedMap = decoded.map as Map<unknown, unknown>;
     const decodedKey = [...decodedMap.keys()][0]!;
+
     expect(decodedKey === decoded.date).toBe(true);
     const decodedSet = decodedMap.get(decodedKey) as Set<number>;
+
     expect(decodedSet).toBeInstanceOf(Set);
     expect([...decodedSet][0]).toBeNaN();
     expect(Object.is(decoded.negativeZero, -0)).toBe(true);
@@ -87,10 +93,12 @@ describe("realm snapshots and adoption", () => {
   it("round-trips cycles, aliases, sparse arrays, and the $plain escape", () => {
     const backend = testBackend();
     const cyclic: Record<string, unknown> = {};
+
     cyclic.self = cyclic;
     const alias = { value: 7 };
     const dollar: Record<string, unknown> = { $status: "ok" };
     const array = Array.from<unknown>({ length: 2 });
+
     array[1] = alias;
     const query = createQuery({
       name: "realm.graph",
@@ -98,17 +106,22 @@ describe("realm snapshots and adoption", () => {
       fetch: backend.respond("realm.graph"),
     });
     const source = createGraph({ contract: queryContract({ query }) });
+
     source.api.query(undefined, { initial: { cyclic, alias, again: alias, dollar, array } });
     const encoded = snapshot(source);
     const root = encoded.entries["realm/graph"]!.value as Record<string, unknown>;
+
     expect(root.dollar).toEqual({ $plain: { $status: "ok" } });
     expect((root.cyclic as Record<string, unknown>).self).toEqual({ $ref: "/cyclic" });
     const target = createGraph({ contract: queryContract({ query }) });
+
     adopt(target, encoded);
     const decoded = target.at("realm/graph").value.get() as Record<string, unknown>;
+
     expect((decoded.cyclic as Record<string, unknown>).self).toBe(decoded.cyclic);
     expect(decoded.alias).toBe(decoded.again);
     const decodedArray = decoded.array as unknown[];
+
     expect(decodedArray).toHaveLength(2);
     expect(decodedArray[0]).toBeUndefined();
     expect(Object.prototype.hasOwnProperty.call(decodedArray, "0")).toBe(true);
@@ -120,6 +133,7 @@ describe("realm snapshots and adoption", () => {
   it("handles invalid dates and Date values from another realm", () => {
     const backend = testBackend();
     const foreignDate = vm.runInNewContext("new Date(0)") as Date;
+
     expect(foreignDate instanceof Date).toBe(false);
     const query = createQuery({
       name: "realm.date",
@@ -127,15 +141,19 @@ describe("realm snapshots and adoption", () => {
       fetch: backend.respond("realm.date"),
     });
     const source = createGraph({ contract: queryContract({ query }) });
+
     source.api.query(undefined, { initial: { foreignDate, invalid: new Date(Number.NaN) } });
     const encoded = snapshot(source);
+
     expect(encoded.entries["realm/date"]!.value).toEqual({
       foreignDate: { $date: "1970-01-01T00:00:00.000Z" },
       invalid: { $date: null },
     });
     const target = createGraph({ contract: queryContract({ query }) });
+
     adopt(target, encoded);
     const value = target.at("realm/date").value.get() as Record<string, Date>;
+
     expect(value.foreignDate).toBeInstanceOf(Date);
     expect(value.foreignDate!.getTime()).toBe(0);
     expect(value.invalid).toBeInstanceOf(Date);
@@ -158,10 +176,12 @@ describe("realm snapshots and adoption", () => {
       fetch: backend.respond("realm.second"),
     });
     const source = createGraph({ contract: queryContract({ first, second }) });
+
     source.api.first(undefined, { initial: shared });
     source.api.second(undefined, { initial: shared });
     const encoded = snapshot(source);
     const target = createGraph({ contract: queryContract({ first, second }) });
+
     adopt(target, encoded);
     expect(target.at("realm/first").value.get()).not.toBe(target.at("realm/second").value.get());
     source.dispose();
@@ -171,6 +191,7 @@ describe("realm snapshots and adoption", () => {
   it("keeps own prototype-looking keys and ignores symbol keys", () => {
     const backend = testBackend();
     const value: Record<string, unknown> = {};
+
     Object.defineProperty(value, "__proto__", {
       value: { safe: true },
       enumerable: true,
@@ -180,6 +201,7 @@ describe("realm snapshots and adoption", () => {
     value.visible = "yes";
     value["$tag"] = "literal";
     const dropped = Symbol("dropped");
+
     (value as Record<PropertyKey, unknown>)[dropped] = "gone";
     const query = createQuery({
       name: "realm.keys",
@@ -187,11 +209,14 @@ describe("realm snapshots and adoption", () => {
       fetch: backend.respond("realm.keys"),
     });
     const source = createGraph({ contract: queryContract({ query }) });
+
     source.api.query(undefined, { initial: value });
     const encoded = snapshot(source);
     const target = createGraph({ contract: queryContract({ query }) });
+
     adopt(target, encoded);
     const decoded = target.at("realm/keys").value.get() as Record<string, unknown>;
+
     expect(Object.keys(decoded)).toEqual(["__proto__", "visible", "$tag"]);
     expect(decoded["__proto__"]).toEqual({ safe: true });
     expect(Object.getPrototypeOf(decoded)).toBe(Object.prototype);
@@ -204,6 +229,7 @@ describe("realm snapshots and adoption", () => {
     const contract = defineContract({ namespace: "realm-tests", operations: {} });
     const graph = createGraph({ contract });
     const entries: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+
     entries.bad = { value: { $nope: true }, generation: 0, age: 0 };
     entries.badPayload = { value: { $date: 5 }, generation: 0, age: 0 };
     entries.good = { value: { ok: true }, generation: 0, age: 0 };
@@ -213,10 +239,78 @@ describe("realm snapshots and adoption", () => {
       encoding: "aeolia-tagged/1",
       entries,
     } as never);
+
     expect(report.adopted.map(String)).toEqual(["good"]);
     expect(report.skipped.map(String)).toEqual(["bad", "badPayload"]);
     expect(graph.at("good").value.get()).toEqual({ ok: true });
     graph.dispose();
+  });
+
+  it("distinguishes a local draft from a fetched value across a snapshot round trip", async () => {
+    const sourceBackend = testBackend();
+    const targetBackend = testBackend();
+    const makeGraph = (backend: ReturnType<typeof testBackend>) =>
+      createGraph({
+        contract: queryContract({
+          query: createQuery({
+            name: "realm.draft",
+            key: (input: string) => input,
+            revalidateAfterMs: 100,
+            fetch: backend.respond<string, number | undefined>("realm.draft"),
+          }),
+        }),
+      });
+    const source = makeGraph(sourceBackend);
+    const target = makeGraph(targetBackend);
+    const local = source.api.query("draft");
+    const presentUndefined = source.api.query("present-undefined");
+    const fetched = source.api.query("fetched");
+    const restoredLocal = target.api.query("draft");
+    const restoredUndefined = target.api.query("present-undefined");
+    const restoredFetched = target.api.query("fetched");
+
+    try {
+      local.set(4);
+      presentUndefined.set(undefined);
+      jest.setSystemTime(20);
+      sourceBackend.resolve(sourceBackend.calls[2]!, 7);
+      await expect(fetched.ready).resolves.toBe(7);
+
+      const landed = snapshot(source);
+
+      expect({
+        draftAge: landed.entries.draft?.age,
+        undefinedAge: landed.entries["present-undefined"]?.age,
+        fetchedAge: landed.entries.fetched?.age,
+        version: landed.version,
+      }).toEqual({ draftAge: null, undefinedAge: null, fetchedAge: 0, version: 3 });
+
+      jest.setSystemTime(40);
+      fetched.update((value) => (value ?? 0) + 1);
+      const transferable: Snapshot = JSON.parse(JSON.stringify(snapshot(source)));
+      const report = adopt(target, transferable);
+
+      expect(report.adopted.map(String)).toEqual(["draft", "fetched", "present-undefined"]);
+      expect(report.skipped).toEqual([]);
+      expect(restoredLocal.value.get()).toBe(4);
+      expect(restoredLocal.status.get()).toBe("stale");
+      expect(restoredUndefined.value.get()).toBeUndefined();
+      expect(restoredUndefined.status.get()).toBe("stale");
+      expect(restoredFetched.value.get()).toBe(8);
+      expect(restoredFetched.status.get()).toBe("ready");
+
+      const recaptured = snapshot(target);
+
+      expect(recaptured.entries.draft?.age).toBeNull();
+      expect(recaptured.entries["present-undefined"]).toMatchObject({
+        value: { $undefined: true },
+        age: null,
+      });
+      expect(recaptured.entries.fetched?.age).toBe(20);
+    } finally {
+      source.dispose();
+      target.dispose();
+    }
   });
 
   it("rejects unsupported envelope metadata before adopting anything", () => {
@@ -228,18 +322,21 @@ describe("realm snapshots and adoption", () => {
       encoding: "aeolia-tagged/1" as EncodingId,
       entries: {},
     };
+
     for (const candidate of [
       { ...valid, version: 2 },
       { ...valid, encoding: "future/2" },
       { ...valid, namespace: "other" },
     ]) {
       expect(() => adopt(graph, candidate as Snapshot)).toThrow(Fault);
+
       try {
         adopt(graph, candidate as Snapshot);
       } catch (error) {
         expect((error as Fault).kind).toBe("snapshot");
       }
     }
+
     expect(Object.keys(snapshot(graph).entries)).toHaveLength(0);
     graph.dispose();
   });
@@ -251,6 +348,7 @@ describe("realm snapshots and adoption", () => {
       negativeAge: { value: 1, generation: 0, age: -1 },
       fractionalGeneration: { value: 2, generation: 1.5, age: 0 },
       infinityAge: { value: 3, generation: 0, age: Number.POSITIVE_INFINITY },
+      missingLandingInV1: { value: 5, generation: 0, age: null },
       good: { value: 4, generation: 3, age: 0 },
     };
     const report = adopt(graph, {
@@ -259,15 +357,87 @@ describe("realm snapshots and adoption", () => {
       encoding: "aeolia-tagged/1",
       entries,
     } as never);
+
     expect(report.skipped.map(String)).toEqual([
       "negativeAge",
       "fractionalGeneration",
       "infinityAge",
+      "missingLandingInV1",
     ]);
     expect(report.adopted.map(String)).toEqual(["good"]);
     expect(graph.at("good").value.get()).toBe(4);
     graph.dispose();
   });
+
+  it.each(["present", "absent"] as const)(
+    "refuses V1 adoption atomically when an equality callback exhausts a later Store with an earlier %s row",
+    (prior) => {
+      let reenter: (() => void) | undefined;
+      const seed = createStore({ name: "prior", initial: 1, snapshot: true });
+      const trigger = createStore({
+        name: "trigger",
+        initial: 2,
+        snapshot: true,
+        equals: (before, after) => {
+          const write = reenter;
+
+          reenter = undefined;
+          write?.();
+          return Object.is(before, after);
+        },
+      });
+      const later = createStore({ name: "later", initial: 3, snapshot: true });
+      const graph = createGraph({ contract: queryContract({ seed, trigger, later }) });
+      const max = Number.MAX_SAFE_INTEGER;
+      const envelope = {
+        version: 1 as const,
+        namespace: "realm-tests",
+        encoding: "aeolia-tagged/1" as EncodingId,
+      };
+      const entry = (value: number, generation = 0) => ({
+        value,
+        generation: generation as Snapshot["entries"][string]["generation"],
+        age: 0,
+      });
+
+      try {
+        if (prior === "present") graph.api.seed();
+        const triggerStore = graph.api.trigger();
+        const laterStore = graph.api.later();
+        const key = prior === "present" ? "prior" : "uncreated";
+
+        adopt(graph, { ...envelope, entries: { later: entry(3, max - 2) } });
+        expect(Number(snapshot(graph).entries.later?.generation)).toBe(max - 1);
+        reenter = () => laterStore.set(99);
+        let failure: unknown;
+
+        try {
+          adopt(graph, {
+            ...envelope,
+            entries: { [key]: entry(4), trigger: entry(5), later: entry(6) },
+          });
+        } catch (error) {
+          failure = error;
+        }
+
+        expect({
+          failure,
+          prior: graph.at(key).value.get(),
+          trigger: triggerStore.value.get(),
+          child: laterStore.value.get(),
+          generation: Number(snapshot(graph).entries.later?.generation),
+        }).toEqual({
+          failure: expect.any(RangeError),
+          prior: prior === "present" ? 1 : undefined,
+          trigger: 2,
+          child: 99,
+          generation: max,
+        });
+      } finally {
+        graph.dispose();
+      }
+    },
+  );
 
   it("adopts all entries in one internal pass and omits predictions", async () => {
     const backend = testBackend();
@@ -292,9 +462,11 @@ describe("realm snapshots and adoption", () => {
     const source = createGraph({ contract: queryContract({ query, mutation }) });
     const queryStore = source.api.query(undefined, { initial: { count: 0 } });
     const mutationPromise = source.api.mutation(undefined);
+
     await flush();
     expect(queryStore.value.get()).toEqual({ count: 1 });
     const encoded = snapshot(source);
+
     expect(encoded.entries["realm/predicted"]!.value).toEqual({ count: 0 });
 
     const target = createGraph({ contract: queryContract({ query }) });
@@ -305,6 +477,7 @@ describe("realm snapshots and adoption", () => {
     const stop = watch(combined, () => {
       notifications += 1;
     });
+
     adopt(target, {
       version: 1,
       namespace: "realm-tests",
@@ -334,16 +507,21 @@ describe("realm snapshots and adoption", () => {
       fetch: backend.respond("realm.fresh"),
     });
     const source = createGraph({ contract: queryContract({ query }) });
+
     source.api.query(undefined, { initial: "server" });
     jest.advanceTimersByTime(50);
     const encoded = snapshot(source);
+
     expect(encoded.entries["realm/fresh"]!.age).toBe(50);
     const target = createGraph({ contract: queryContract({ query }) });
+
     adopt(target, encoded);
     expect(backend.calls).toHaveLength(0);
     const queryStore = target.api.query(undefined);
+
     expect(queryStore.status.get()).toBe("ready");
     const stop = watch(queryStore.value, () => undefined);
+
     jest.advanceTimersByTime(49);
     expect(backend.calls).toHaveLength(0);
     jest.advanceTimersByTime(1);
@@ -363,6 +541,7 @@ describe("realm snapshots and adoption", () => {
       fetch: backend.respond("realm.old"),
     });
     const graph = createGraph({ contract: queryContract({ query }) });
+
     adopt(graph, {
       version: 1,
       namespace: "realm-tests",
@@ -370,6 +549,7 @@ describe("realm snapshots and adoption", () => {
       entries: { "realm/old": { value: "old", generation: 2, age: 100 } },
     } as never);
     const store = graph.api.query(undefined, { revalidateAfterMs: 50 });
+
     expect(backend.calls).toHaveLength(1);
     expect(store.value.get()).toBe("old");
     expect(store.status.get()).toBe("revalidating");
@@ -384,6 +564,7 @@ describe("realm snapshots and adoption", () => {
       fetch: backend.respond("realm.configure"),
     });
     const graph = createGraph({ contract: queryContract({ query }) });
+
     adopt(graph, {
       version: 1,
       namespace: "realm-tests",
@@ -393,6 +574,7 @@ describe("realm snapshots and adoption", () => {
     // The stated initial configures the previously unconfigured at-store but
     // must not overwrite a value adoption has already landed.
     const store = graph.api.query(undefined, { initial: "configured" });
+
     expect(store.value.get()).toBe("adopted");
     expect(store.status.get()).toBe("ready");
     expect(backend.calls).toHaveLength(0);
@@ -407,6 +589,7 @@ describe("realm snapshots and adoption", () => {
       open: backend.stream<void, string>("realm.stream-configure"),
     });
     const graph = createGraph({ contract: queryContract({ stream }) });
+
     adopt(graph, {
       version: 1,
       namespace: "realm-tests",
@@ -417,6 +600,7 @@ describe("realm snapshots and adoption", () => {
     } as never);
 
     const store = graph.api.stream(undefined, { initial: "configured" });
+
     expect(store.value.get()).toBe("adopted");
     expect(store.status.get()).toBe("opening");
     expect(backend.calls).toHaveLength(1);
@@ -433,6 +617,7 @@ describe("realm snapshots and adoption", () => {
     const graph = createGraph({ contract: queryContract({ query }) });
     const store = graph.api.query(undefined);
     const oldCall = backend.calls[0]!;
+
     adopt(graph, {
       version: 1,
       namespace: "realm-tests",
@@ -459,6 +644,7 @@ describe("realm snapshots and adoption", () => {
       fetch: backend.respond("realm.accessor"),
     });
     const value: Record<string, unknown> = {};
+
     Object.defineProperty(value, "throws", {
       enumerable: true,
       get: () => {
@@ -466,23 +652,29 @@ describe("realm snapshots and adoption", () => {
       },
     });
     const graph = createGraph({ contract: queryContract({ badFunction, badAccessor }) });
+
     graph.api.badFunction(undefined, { initial: () => undefined });
     expect(() => snapshot(graph)).toThrow(Fault);
+
     try {
       snapshot(graph);
     } catch (error) {
       expect((error as Fault).kind).toBe("encoding");
       expect((error as Fault).involved).toEqual(["realm/fn"]);
     }
+
     const accessorGraph = createGraph({ contract: queryContract({ badAccessor }) });
+
     accessorGraph.api.badAccessor(undefined, { initial: value });
     expect(() => snapshot(accessorGraph)).toThrow(Fault);
+
     try {
       snapshot(accessorGraph);
     } catch (error) {
       expect((error as Fault).kind).toBe("encoding");
       expect((error as Fault).involved).toEqual(["realm/accessor"]);
     }
+
     graph.dispose();
     accessorGraph.dispose();
   });
@@ -497,6 +689,7 @@ describe("realm snapshots and adoption", () => {
       ["weak-map", new WeakMap<object, unknown>()],
       ["class", new CustomValue()],
     ];
+
     for (const [name, value] of unsupported) {
       const backend = testBackend();
       const query = createQuery({
@@ -505,7 +698,9 @@ describe("realm snapshots and adoption", () => {
         fetch: backend.respond(`realm.unsupported.${name}`),
       });
       const graph = createGraph({ contract: queryContract({ query }) });
+
       graph.api.query(undefined, { initial: value });
+
       try {
         snapshot(graph);
         throw new Error("expected an encoding fault");
@@ -514,6 +709,7 @@ describe("realm snapshots and adoption", () => {
         expect((error as Fault).kind).toBe("encoding");
         expect((error as Fault).involved).toEqual([`realm/unsupported/${name}`]);
       }
+
       graph.dispose();
     }
   });
@@ -534,10 +730,12 @@ describe("realm snapshots and adoption", () => {
       }),
     });
     const atOnly = graph.at("realm/at-only");
+
     atOnly.set("private");
     graph.api.persisted();
     graph.api.query(undefined, { initial: 2 });
     const encoded = snapshot(graph);
+
     expect(Object.keys(encoded.entries)).toEqual(["persisted", "realm/omit"]);
     graph.dispose();
     expect(() => snapshot(graph)).toThrow("disposed");

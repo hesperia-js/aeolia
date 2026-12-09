@@ -8,8 +8,34 @@ export {
   createGraph,
   storeKey,
 } from "./api.ts";
-export { project } from "./projection.ts";
-export { queryOptions } from "./query-options.ts";
+export {
+  acknowledgePositionedFold,
+  capturePositionedStore,
+  isPositionedStoreCheckpointCurrent,
+  positionedFoldReceipt,
+  project,
+} from "./projection.ts";
+export { createPositionedStream } from "./positioned-stream.ts";
+export { preparePositionedStoreRestore } from "./positioned-restore.ts";
+export type {
+  CreatePositionedStreamInput,
+  PositionedFoldReceipt,
+  PositionedStoreCheckpoint,
+  PositionedStoreRestoration,
+  PositionedStoreRestoreSeed,
+  PositionedStreamDefinition,
+  PositionedStreamEvent,
+  PositionedStreamMember,
+  PositionedStreamOpenOptions,
+  PositionedStreamSource,
+} from "./positioned-types.ts";
+export { normalizeOperationArguments, queryOptions } from "./query-options.ts";
+export {
+  callQueryWithProgress,
+  observeQueryProgress,
+  queryStoreLifetime,
+  type QueryStoreLifetime,
+} from "./query.ts";
 export type {
   AccumulatePolicy,
   Projection,
@@ -46,6 +72,12 @@ export type {
   OperationDefinition,
   OperationTree,
   QueryDefinition,
+  QueryFetchOptions,
+  QueryProgressCohortEntry,
+  QueryProgressEvent,
+  QueryProgressObservation,
+  QueryProgressSnapshot,
+  QueryProgressStatus,
   QueryStore,
   Store,
   StoreAt,

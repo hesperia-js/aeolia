@@ -8,6 +8,7 @@ import {
   createStore,
   createStream,
   project,
+  queryStoreLifetime,
   snapshot,
   subscribe,
 } from "../../src/index.ts";
@@ -16,6 +17,98 @@ import { testBackend } from "../../src/testing.ts";
 async function flush() {
   for (let turn = 0; turn < 5; turn++) await Promise.resolve();
 }
+
+test("query lifetime observes idle collection without retaining the query", async () => {
+  jest.useFakeTimers();
+  jest.setSystemTime(0);
+
+  const query = createQuery({
+    name: "query-lifetime",
+    key: () => "same-query",
+    fetch: async () => 0,
+  });
+  const graph = createGraph({
+    contract: { namespace: "query-lifetime", operations: { query } },
+    idleMs: 10,
+  });
+  const source = graph.api.query(undefined, { initial: 1 });
+  const original = queryStoreLifetime(source);
+  const states: boolean[] = [];
+  const stop = subscribe(original.active, (active) => states.push(active));
+
+  try {
+    await flush();
+    jest.advanceTimersByTime(11);
+    expect(states).toEqual([true, false]);
+    expect(original.isCurrent()).toBe(false);
+    expect(source.value.get()).toBeUndefined();
+
+    const next = graph.api.query(undefined, { initial: 1 });
+
+    expect(next.value).toBe(source.value);
+    expect(queryStoreLifetime(next).isCurrent()).toBe(true);
+    expect(queryStoreLifetime(source).active.get()).toBe(false);
+  } finally {
+    stop();
+    await graph.retire();
+    jest.clearAllTimers();
+    jest.useRealTimers();
+  }
+});
+
+test("query lifetime ends during reset and on graph disposal without refreshing", async () => {
+  const originalFetch = Promise.withResolvers<number>();
+  let fetches = 0;
+  let currentDuringAbort: boolean | undefined;
+  let lifetime: ReturnType<typeof queryStoreLifetime>;
+  const query = createQuery({
+    name: "reset-lifetime",
+    key: () => "same-query",
+    fetch: (_input: void, { abortSignal }) => {
+      fetches++;
+      abortSignal.addEventListener(
+        "abort",
+        () => {
+          currentDuringAbort = lifetime.isCurrent();
+        },
+        { once: true },
+      );
+
+      return originalFetch.promise;
+    },
+  });
+  const graph = createGraph({ contract: { namespace: "reset-lifetime", operations: { query } } });
+  const first = graph.api.query();
+
+  lifetime = queryStoreLifetime(first);
+  const originalStates: boolean[] = [];
+  const stop = subscribe(lifetime.active, (active) => originalStates.push(active));
+
+  try {
+    await graph.reset();
+    expect(currentDuringAbort).toBe(false);
+    expect(originalStates).toEqual([true, false]);
+    expect(fetches).toBe(1);
+
+    const next = graph.api.query(undefined, { initial: 2 });
+    const successor = queryStoreLifetime(next);
+    const nextStates: boolean[] = [];
+    const stopNext = subscribe(successor.active, (active) => nextStates.push(active));
+
+    try {
+      expect(queryStoreLifetime(first).isCurrent()).toBe(false);
+      graph.dispose();
+      expect(successor.isCurrent()).toBe(false);
+      expect(nextStates).toEqual([true, false]);
+    } finally {
+      stopNext();
+    }
+  } finally {
+    stop();
+    originalFetch.resolve(1);
+    await graph.retire();
+  }
+});
 
 function fixture(idleMs?: number) {
   const backend = testBackend();
@@ -28,6 +121,7 @@ function fixture(idleMs?: number) {
     contract: { namespace: "presence", operations: { stream } },
     idleMs,
   });
+
   return { backend, stream, graph };
 }
 
@@ -38,6 +132,7 @@ test("store subscription skips absence but delivers a real undefined and retaine
   const raw: Array<number | undefined> = [];
   const stop = subscribe(store, (value) => values.push(value));
   const stopRaw = subscribe(store.value, (value) => raw.push(value));
+
   try {
     expect(values).toStrictEqual([]);
     expect(raw).toStrictEqual([undefined]);
@@ -51,6 +146,7 @@ test("store subscription skips absence but delivers a real undefined and retaine
     expect(values).toStrictEqual([undefined, 1]);
     const late: Array<number | undefined> = [];
     const stopLate = subscribe(store, (value) => late.push(value));
+
     expect(late).toStrictEqual([1]);
     stopLate();
     stop();
@@ -69,6 +165,7 @@ test("explicit initial undefined is present even while the stream is waiting", (
   const store = graph.api.stream("seed", { initial: undefined });
   const values: Array<number | undefined> = [];
   const stop = subscribe(store, (value) => values.push(value));
+
   expect(values).toStrictEqual([undefined]);
   expect(store.pending.get()).toBe(true);
   stop();
@@ -81,6 +178,7 @@ test("closing or failing a stream without an emission does not fabricate a value
     const store = graph.api.stream("empty");
     const values: Array<number | undefined> = [];
     const stop = subscribe(store, (value) => values.push(value));
+
     backend.end("values", reason);
     await flush();
     expect(values).toStrictEqual([]);
@@ -105,10 +203,12 @@ test("query results and direct writes establish presence without placeholder cal
   const stop = subscribe(store, (value) => values.push(value));
   const localValues: Array<number | undefined> = [];
   const stopLocal = subscribe(graph.api.local(), (value) => localValues.push(value));
+
   try {
     expect(localValues).toStrictEqual([undefined]);
     expect(values).toStrictEqual([]);
     const ready = store.ready;
+
     backend.resolve(backend.calls[0]!, undefined);
     await ready;
     expect(values).toStrictEqual([undefined]);
@@ -130,6 +230,7 @@ test("adoption establishes presence for a held empty stream store", () => {
   const store = target.graph.api.stream("adopt", { snapshot: true });
   const values: Array<number | undefined> = [];
   const stop = subscribe(store, (value) => values.push(value));
+
   expect(values).toStrictEqual([]);
   adopt(target.graph, encoded);
   expect(values).toStrictEqual([undefined]);
@@ -151,6 +252,7 @@ test("projections retain seeds and consume repeated source events independently 
   const counts: number[] = [];
   const stopArray = subscribe(accumulation, (value) => arrays.push(value));
   const stopCount = subscribe(reduction, (value) => counts.push(value));
+
   try {
     expect(arrays).toStrictEqual([[]]);
     expect(counts).toEqual([0]);
@@ -177,6 +279,7 @@ test("store subscription respects forced same-reference changes and callback wri
     counts.push(value.count);
     if (value.count === 1) store.set({ count: 2 });
   });
+
   item.count = 1;
   store.set(item);
   expect(counts).toEqual([0, 1, 2]);
@@ -191,6 +294,7 @@ test("an empty held store can become present through a direct undefined write", 
   const store = graph.api.stream("direct");
   const values: Array<number | undefined> = [];
   const stop = subscribe(store, (value) => values.push(value));
+
   expect(values).toStrictEqual([]);
   store.set(undefined);
   expect(values).toStrictEqual([undefined]);
@@ -204,9 +308,11 @@ test("store subscriptions retain live streams and release them after unsubscribe
   jest.useFakeTimers();
   jest.setSystemTime(0);
   const { graph, backend } = fixture(1);
+
   try {
     const store = graph.api.stream("live");
     const stop = subscribe(store, () => undefined);
+
     await flush();
     jest.advanceTimersByTime(5);
     expect(backend.calls[0]!.aborted).toBe(false);
@@ -217,6 +323,7 @@ test("store subscriptions retain live streams and release them after unsubscribe
 
     const seeded = graph.api.stream("throwing", { initial: 3 });
     const failure = new Error("observer failed");
+
     expect(() =>
       subscribe(seeded, () => {
         throw failure;
@@ -256,12 +363,15 @@ test("an optimistic value is observable before the first committed query result"
   const store = graph.api.query(undefined);
   const values: number[] = [];
   const stop = subscribe(store, (value) => values.push(value));
+
   try {
     const changed = graph.api.mutation(42);
+
     expect(values).toStrictEqual([42]);
     backend.resolve(backend.calls[1]!, undefined);
     await changed;
     const ready = store.ready;
+
     backend.resolve(backend.calls[2]!, 42);
     expect(await ready).toBe(42);
     expect(values).toStrictEqual([42]);
@@ -273,8 +383,10 @@ test("an optimistic value is observable before the first committed query result"
 
 test("an empty store rejects a non-callable observer at registration", () => {
   const { graph } = fixture();
+
   try {
     const store = graph.api.stream("invalid-observer");
+
     expect(() => subscribe(store, null as never)).toThrow(TypeError);
   } finally {
     graph.dispose();
