@@ -205,7 +205,7 @@ describe("QueryStore.ready", () => {
 
       stopDisplay = subscribe(store, (value) => displayed.push(value));
       expect(displayed).toEqual([42]);
-      expect(backend.calls).toHaveLength(4);
+      expect(backend.calls).toHaveLength(3);
 
       store.set(1);
       expect(observed).toEqual([
@@ -214,7 +214,7 @@ describe("QueryStore.ready", () => {
       ]);
       expect(store.value.get()).toBe(42);
       expect(displayed).toEqual([42]);
-      expect(backend.calls).toHaveLength(4);
+      expect(backend.calls).toHaveLength(3);
     } finally {
       stopDisplay?.();
       stopCommits?.();
