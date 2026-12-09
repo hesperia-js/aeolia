@@ -159,6 +159,115 @@ export interface QueryStoreLifetime {
   isCurrent(): boolean;
 }
 
+/** A snapshot of whether a query Store has committed a value, including `undefined`. */
+export type QueryCommitSnapshot<T> =
+  | { readonly hasValue: false }
+  | { readonly hasValue: true; readonly value: T };
+
+/**
+ * Observe the committed base of a genuine query Store without observing its
+ * displayed value. The observer receives the current snapshot immediately and
+ * then receives committed changes that pass the Store's equality function.
+ *
+ * The snapshot distinguishes no committed value from a committed `undefined`.
+ * Predictions do not produce notifications or run as a result of this
+ * observation. It does not activate the displayed Store or start a fetch.
+ * Observation ends when the Store incarnation is collected, reset, or disposed.
+ * Calling it with an already retired handle returns an unsubscribe without
+ * delivering a snapshot.
+ *
+ * @param store - The original query Store handle.
+ * @param observer - Synchronous callback receiving the current snapshot and
+ *   later committed changes.
+ * @returns An idempotent function that stops observation.
+ * @throws TypeError if the handle is not an Aeolia query Store or the observer
+ *   is not a function.
+ * @throws Lifecycle and callback failures synchronously, following the
+ *   underlying subscription behavior.
+ */
+export function observeQueryCommits<T, P>(
+  store: QueryStore<T, P>,
+  observer: (snapshot: QueryCommitSnapshot<T>) => void,
+): Unsubscribe {
+  const entry = queryRuntimeByStore.get(store);
+
+  if (entry === undefined) throw new TypeError("The value is not an Aeolia query store");
+
+  if (typeof observer !== "function")
+    throw new TypeError("Query commit observer must be a function");
+
+  const { runtime } = entry;
+  const lifetime = queryStoreLifetime(store);
+
+  if (!lifetime.isCurrent()) return () => undefined;
+
+  const state = runtime.graph.__runtime;
+  const snapshot = computed<QueryCommitSnapshot<T>>(
+    () => {
+      runtime.hasCommittedSignal.get();
+      if (!runtime.hasCommitted) return Object.freeze({ hasValue: false as const });
+      return Object.freeze({ hasValue: true as const, value: runtime.committed.get() as T });
+    },
+    {
+      equals: (a, b) => {
+        if (a.hasValue !== b.hasValue) return false;
+        if (!a.hasValue || !b.hasValue) return true;
+        return Object.is(a.value, b.value);
+      },
+      label: `query:${String(runtime.key)}:committed-observation`,
+    },
+  );
+
+  reactiveInternal.bindReadable(snapshot, {
+    graphId: state.graph.id,
+    reportFault: (fault) => graphFault(state, fault),
+  });
+
+  let stopped = false;
+  let stopSnapshot: Unsubscribe | undefined;
+  let stopLifetime: Unsubscribe | undefined;
+  let previousHasValue: boolean | undefined;
+  const stop = (): void => {
+    if (stopped) return;
+    stopped = true;
+    stopSnapshot?.();
+    stopLifetime?.();
+  };
+
+  try {
+    stopLifetime = subscribe(lifetime.active, (active) => {
+      if (!active) stop();
+    });
+
+    if (stopped) {
+      stopLifetime();
+      return stop;
+    }
+
+    stopSnapshot = subscribe(snapshot, (next) => {
+      if (stopped) return;
+
+      if (!lifetime.isCurrent()) {
+        stop();
+        return;
+      }
+
+      if (previousHasValue === true && !next.hasValue) {
+        stop();
+        return;
+      }
+
+      previousHasValue = next.hasValue;
+      observer(next);
+    });
+    if (stopped) stopSnapshot();
+    return stop;
+  } catch (error) {
+    stop();
+    throw error;
+  }
+}
+
 /**
  * Observe the lifetime of an actual query acquisition without retaining its value,
  * requesting a refresh, or acquiring a new Store.

@@ -114,6 +114,7 @@ function clearRuntime(
   }
 
   if (!owns()) return;
+  runtime.hasCommittedSignal.set(resetInitial);
   touch(runtime);
   updateCollectionCandidate(runtime);
 }

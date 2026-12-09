@@ -161,6 +161,7 @@ function adoptRealmEntries(graph: Graph, entries: readonly RealmAdoptionEntry[])
       runtime.errorCell.set(undefined);
       write.publish();
       runtime.presence.set(true);
+      runtime.hasCommittedSignal.set(true);
     }
 
     for (const { runtime } of rows) {

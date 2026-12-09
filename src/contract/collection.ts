@@ -356,6 +356,7 @@ export function dropStore<T>(runtime: StoreRuntime<T>): void {
   if (!current()) return;
   runtime.callers.length = 0;
   runtime.dropped = true;
+  runtime.hasCommittedSignal.set(false);
   clearQueryProgress(runtime);
   runtime.lastInteraction = Date.now();
   updateCollectionCandidate(runtime);

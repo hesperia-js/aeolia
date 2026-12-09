@@ -32,8 +32,10 @@ export type {
 export { normalizeOperationArguments, queryOptions } from "./query-options.ts";
 export {
   callQueryWithProgress,
+  observeQueryCommits,
   observeQueryProgress,
   queryStoreLifetime,
+  type QueryCommitSnapshot,
   type QueryStoreLifetime,
 } from "./query.ts";
 export type {

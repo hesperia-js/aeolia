@@ -3,6 +3,7 @@ import { adopt, snapshot } from "../../src/realm.ts";
 import { createGraph } from "../../src/contract/index.ts";
 import { Fault } from "../../src/fault.ts";
 import { affects, createMutation, createQuery, defineContract } from "../../src/contract/index.ts";
+import { observeQueryCommits, type QueryCommitSnapshot } from "../../src/index.ts";
 import { computed, watch, withoutWrites } from "../../src/reactive.ts";
 import { subscribe } from "../../src/subscribe.ts";
 import { testBackend } from "../../src/testing.ts";
@@ -141,6 +142,109 @@ describe("QueryStore.ready", () => {
     await expect(undefinedStore.ready).resolves.toBeUndefined();
     expect(undefinedStore.value.peek()).toBeUndefined();
     graph.dispose();
+  });
+
+  it("observes committed changes while a constant prediction holds the displayed value", async () => {
+    const backend = testBackend();
+    let predictionEvaluations = 0;
+    const queryInput = "masked";
+    const query = createQuery({
+      name: "commits.query",
+      key: (input: string) => `commits/${input}`,
+      fetch: backend.respond<string, number | undefined>("commits.query"),
+    });
+    const mutation = createMutation({
+      name: "commits.mutation",
+      run: backend.perform<number, void>("commits.mutation"),
+      affects: [
+        affects(query, {
+          select: (_delta: number) => queryInput,
+          on: "invalidate",
+          optimistic: (_current, _delta) => {
+            predictionEvaluations += 1;
+            return 42;
+          },
+        }),
+      ],
+    });
+    const graph = createGraph({
+      contract: { namespace: "commits", operations: { query, mutation } },
+    });
+    const store = graph.api.query(queryInput);
+    const ready = store.ready;
+    const observed: QueryCommitSnapshot<number | undefined>[] = [];
+    const displayed: Array<number | undefined> = [];
+    let stopCommits: (() => void) | undefined;
+    let stopDisplay: (() => void) | undefined;
+
+    try {
+      backend.resolve(backend.calls[0]!, 0);
+      await ready;
+
+      const mutationResult = graph.api.mutation(1);
+
+      backend.resolve(backend.calls[1]!, undefined);
+      await mutationResult;
+      expect(backend.calls).toHaveLength(2);
+      expect(store.value.get()).toBe(42);
+      expect(predictionEvaluations).toBeGreaterThan(0);
+      const evaluationsBeforeObservation = predictionEvaluations;
+
+      stopCommits = observeQueryCommits(store, (snapshot) => observed.push(snapshot));
+      expect(observed).toEqual([{ hasValue: true, value: 0 }]);
+      expect(predictionEvaluations).toBe(evaluationsBeforeObservation);
+      expect(backend.calls).toHaveLength(2);
+
+      const secondMutation = graph.api.mutation(2);
+
+      expect(observed).toEqual([{ hasValue: true, value: 0 }]);
+      expect(backend.calls).toHaveLength(3);
+      backend.resolve(backend.calls[2]!, undefined);
+      await secondMutation;
+      expect(observed).toEqual([{ hasValue: true, value: 0 }]);
+
+      stopDisplay = subscribe(store, (value) => displayed.push(value));
+      expect(displayed).toEqual([42]);
+      expect(backend.calls).toHaveLength(4);
+
+      store.set(1);
+      expect(observed).toEqual([
+        { hasValue: true, value: 0 },
+        { hasValue: true, value: 1 },
+      ]);
+      expect(store.value.get()).toBe(42);
+      expect(displayed).toEqual([42]);
+      expect(backend.calls).toHaveLength(4);
+    } finally {
+      stopDisplay?.();
+      stopCommits?.();
+      graph.dispose();
+    }
+  });
+
+  it("distinguishes a committed undefined and stops after reset retirement", async () => {
+    const backend = testBackend();
+    const graph = graphFor(backend);
+    const store = graph.api.query("committed-undefined");
+    const ready = store.ready;
+    const observed: QueryCommitSnapshot<number | undefined>[] = [];
+    const stop = observeQueryCommits(store, (snapshot) => observed.push(snapshot));
+
+    try {
+      expect(observed).toEqual([{ hasValue: false }]);
+      expect(backend.calls).toHaveLength(1);
+
+      backend.resolve(backend.calls[0]!, undefined);
+      await expect(ready).resolves.toBeUndefined();
+      expect(observed).toEqual([{ hasValue: false }, { hasValue: true, value: undefined }]);
+
+      await graph.reset();
+      store.set(9);
+      expect(observed).toEqual([{ hasValue: false }, { hasValue: true, value: undefined }]);
+    } finally {
+      stop();
+      graph.dispose();
+    }
   });
 
   it("does not fetch after reset just because ready is waiting", async () => {

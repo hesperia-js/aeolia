@@ -145,6 +145,7 @@ export interface StoreRuntime<T> {
   readonly key: StoreKey;
   readonly store: Store<T>;
   readonly committed: WritableSignal<T | undefined>;
+  readonly hasCommittedSignal: WritableSignal<boolean>;
   readonly predictionStack: WritableSignal<readonly Prediction<T>[]>;
   readonly presence: WritableSignal<boolean>;
   readonly value: Computed<T | undefined>;

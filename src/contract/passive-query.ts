@@ -888,6 +888,7 @@ export function preparePassiveTransferPublication(
         nativeWrites.push(
           asWrite(runtime.committed, landing.value),
           asWrite(runtime.presence, true),
+          asWrite(runtime.hasCommittedSignal, true),
         );
       } else if (
         !planned.hasCommitted &&
@@ -900,6 +901,7 @@ export function preparePassiveTransferPublication(
         nativeWrites.push(
           asWrite(runtime.committed, planned.initial),
           asWrite(runtime.presence, true),
+          asWrite(runtime.hasCommittedSignal, true),
         );
       }
 

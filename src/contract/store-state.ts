@@ -76,6 +76,8 @@ export function publishCommittedValue<T>(
     errors.push(error);
   }
 
+  runtime.hasCommittedSignal.set(true);
+
   if (errors.length === 1) throw errors[0];
   if (errors.length > 1) throw new AggregateError(errors, "Store landing propagation failed");
 }
@@ -110,6 +112,7 @@ export function configureDeclaredStore<T>(
     runtime.lastLandingAt = Date.now();
     runtime.committed.set(definition.initial);
     runtime.presence.set(true);
+    runtime.hasCommittedSignal.set(true);
   }
 
   touch(runtime);
@@ -160,6 +163,7 @@ export function configureKeyedValue<T>(
       runtime.committed.set(initial);
       runtime.hasCommitted = true;
       runtime.presence.set(true);
+      runtime.hasCommittedSignal.set(true);
     }
 
     if (retain) touch(runtime);
@@ -192,6 +196,7 @@ export function configureKeyedValue<T>(
       runtime.committed.set(initial);
       runtime.hasCommitted = true;
       runtime.presence.set(true);
+      runtime.hasCommittedSignal.set(true);
       runtime.refreshOnActivation = false;
     }
   }
