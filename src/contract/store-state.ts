@@ -60,6 +60,14 @@ export function publishCommittedValue<T>(
     errors.push(error);
   }
 
+  finishCommittedPublication(runtime, errors, landingGeneration);
+}
+
+export function finishCommittedPublication<T>(
+  runtime: StoreRuntime<T>,
+  errors: unknown[] = [],
+  landingGeneration?: number,
+): void {
   runtime.hasCommitted = true;
 
   try {

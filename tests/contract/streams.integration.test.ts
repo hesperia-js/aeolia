@@ -3,6 +3,7 @@ import {
   createGraph,
   defineContract,
   createStream,
+  project,
   snapshot,
   subscribe,
   watch,
@@ -13,6 +14,11 @@ import {
 } from "../../src/index.ts";
 import { testBackend, type TestBackend } from "../../src/testing.ts";
 import { __internal as graphInternal } from "../../src/contract/engine.ts";
+import { acquireTerminalStream } from "../../src/contract/passive-query.ts";
+import {
+  readOrdinaryStreamOpening,
+  type OrdinaryStreamOpening,
+} from "../../src/contract/stream.ts";
 
 beforeEach(() => {
   jest.useFakeTimers();
@@ -55,6 +61,420 @@ function streamMember<T>(graph: Graph): StreamStore<T> {
 }
 
 describe("stream stores", () => {
+  it("retires an admitted opening when its observer refuses before activation", async () => {
+    const reason = new Error("opening observer refused");
+    let issued: OrdinaryStreamOpening | undefined;
+    let opens = 0;
+    const stream = createStream({
+      name: "observer-refusal",
+      key: () => "observer-refusal/one",
+      open(_input: void): AsyncIterable<string> {
+        opens += 1;
+        throw new Error("the rejected opening reached its source");
+      },
+    });
+    const graph = createGraph({
+      contract: defineContract({ namespace: "observer-refusal", operations: { stream } }),
+    });
+
+    try {
+      let thrown: unknown;
+
+      try {
+        acquireTerminalStream(graph, stream, graph.api.stream, undefined, undefined, (receipt) => {
+          issued = receipt;
+          throw reason;
+        });
+      } catch (cause) {
+        thrown = cause;
+      }
+
+      expect(thrown).toBe(reason);
+      expect(opens).toBe(0);
+
+      if (issued === undefined) throw new Error("The admitted opening was not issued");
+
+      const detachment = await issued.detached;
+
+      expect(detachment.status).toBe("failed");
+      expect(detachment.reason).toBe(reason);
+      await issued.retired;
+    } finally {
+      await graph.retire();
+    }
+  });
+
+  it("issues the original retirement before reentrant disposal in iterator acquisition", async () => {
+    const returned = Promise.withResolvers<void>();
+    let issued: OrdinaryStreamOpening | undefined;
+    let callingOpen = false;
+    let returnedCount = 0;
+    const stream = createStream({
+      name: "reentrant-original",
+      key: () => "reentrant-original/one",
+      open(_input: void): AsyncIterable<string> {
+        callingOpen = true;
+
+        return {
+          [Symbol.asyncIterator]() {
+            graph.dispose();
+
+            return {
+              next: () => Promise.resolve({ done: true as const, value: undefined }),
+              async return() {
+                returnedCount += 1;
+                await returned.promise;
+
+                return { done: true as const, value: undefined };
+              },
+            };
+          },
+        };
+      },
+    });
+    const graph = createGraph({
+      contract: defineContract({ namespace: "reentrant-original", operations: { stream } }),
+    });
+    const opening = (): OrdinaryStreamOpening => {
+      if (issued === undefined)
+        throw new Error("The original opening was not issued before disposal");
+
+      return issued;
+    };
+
+    try {
+      expect(() =>
+        acquireTerminalStream(graph, stream, graph.api.stream, undefined, undefined, (receipt) => {
+          expect(callingOpen).toBe(false);
+          issued = receipt;
+        }),
+      ).toThrow();
+      expect(callingOpen).toBe(true);
+      expect(opening().admission).toBe("opened");
+      expect(opening().isCurrent()).toBe(false);
+      expect((await opening().detached).session).toBe(opening().identity);
+      expect(returnedCount).toBe(1);
+
+      let settled = false;
+      const observed = opening().retired.then(() => {
+        settled = true;
+      });
+
+      await Promise.resolve();
+
+      expect(settled).toBe(false);
+      returned.resolve();
+      await observed;
+    } finally {
+      returned.resolve();
+      await graph.retire();
+    }
+  });
+
+  it("refuses a terminal sample when authored equality resets its graph", async () => {
+    const backend = testBackend();
+    const controller = new AbortController();
+    let startReset = false;
+    let reset: Promise<void> | undefined;
+    const stream = createStream({
+      name: "terminal-reset",
+      key: () => "terminal-reset/one",
+      open: backend.stream<void, string>("terminal-reset"),
+      equals(before: string, after: string): boolean {
+        if (startReset) {
+          startReset = false;
+          reset = graph.reset();
+          void reset.catch(() => undefined);
+        }
+
+        return Object.is(before, after);
+      },
+    });
+    const graph = createGraph({
+      contract: defineContract({ namespace: "terminal-reset", operations: { stream } }),
+    });
+    const store = acquireTerminalStream(graph, stream, graph.api.stream, undefined, {
+      abortSignal: controller.signal,
+    });
+    const opening = readOrdinaryStreamOpening(store);
+
+    try {
+      if (opening?.readTerminal === undefined) throw new Error("Missing registered terminal read");
+
+      store.set("warm");
+      expect(store.value.get()).toBe("warm");
+      store.set("retiring");
+      startReset = true;
+      controller.abort();
+      expect(reset).toBeDefined();
+      expect(opening.readTerminal()).toEqual({ kind: "changed" });
+      expect(opening.readDetachment?.()?.status).toBe("closed");
+      expect(opening.readDetachment?.()).toBe(await opening.detached);
+      await reset;
+    } finally {
+      controller.abort();
+      await graph.retire();
+    }
+  });
+
+  it("closes the selected projection on reset without following the replacement", async () => {
+    const backend = testBackend();
+    const stream = numberStream(backend, "projection-reset");
+    const graph = createGraph({
+      contract: defineContract({ namespace: "projection-test", operations: { stream } }),
+    });
+    const original = acquireTerminalStream(graph, stream, graph.api.stream, undefined);
+    const projection = project(original, { kind: "accumulate", max: 4 });
+    const stop = watch(original.status, () => undefined);
+
+    try {
+      backend.emit("projection-reset", 1);
+      await flush();
+      expect(projection.value.get()).toEqual([1]);
+      await graph.reset();
+      expect(backend.calls).toHaveLength(2);
+      expect(projection.status.get()).toBe("closed");
+      expect(projection.value.get()).toEqual([]);
+      backend.emit("projection-reset", 2);
+      await flush();
+      expect(original.value.get()).toBe(2);
+      expect(projection.value.get()).toEqual([]);
+      expect(projection.status.get()).toBe("closed");
+    } finally {
+      stop();
+      projection.close();
+      await graph.retire();
+    }
+  });
+
+  it("uses the failed original opening for a late projection after a successor opens", async () => {
+    const backend = testBackend();
+    const stream = numberStream(backend, "projection-failed");
+    const graph = createGraph({
+      contract: defineContract({ namespace: "projection-test", operations: { stream } }),
+    });
+    const original = acquireTerminalStream(graph, stream, graph.api.stream, undefined);
+    const opening = readOrdinaryStreamOpening(original);
+    const failure = new Error("original stream failed");
+
+    try {
+      backend.end("projection-failed", failure);
+      await flush();
+      expect(opening?.readDetachment?.()?.status).toBe("failed");
+      expect(opening?.readDetachment?.()?.reason).toBe(failure);
+      const successor = acquireTerminalStream(graph, stream, graph.api.stream, undefined);
+      const late = project(original, { kind: "accumulate", max: 4 });
+
+      expect(backend.calls).toHaveLength(2);
+      expect(successor.status.get()).toBe("opening");
+      expect(late.status.get()).toBe("failed");
+      expect(late.error.get()).toBe(failure);
+      expect(late.value.get()).toEqual([]);
+      backend.emit("projection-failed", 2);
+      await flush();
+      expect(successor.value.get()).toBe(2);
+      expect(late.status.get()).toBe("failed");
+      expect(late.error.get()).toBe(failure);
+      expect(late.value.get()).toEqual([]);
+      late.close();
+    } finally {
+      await graph.retire();
+    }
+  });
+
+  it("retains a cold terminal sample while a same-key successor publishes", async () => {
+    const controller = new AbortController();
+    const next = Promise.withResolvers<IteratorResult<string | undefined>>();
+    const release = Promise.withResolvers<void>();
+    let opens = 0;
+    const stream = createStream({
+      name: "terminal-sample",
+      key: () => "terminal-sample/one",
+      open: (_input: void, { abortSignal }): AsyncIterable<string | undefined> => {
+        opens += 1;
+        const first = abortSignal !== undefined && opens === 1;
+
+        return {
+          [Symbol.asyncIterator]: () => ({
+            next: () => (first ? next.promise : Promise.resolve({ done: true, value: undefined })),
+            async return() {
+              if (first) {
+                await release.promise;
+                next.resolve({ done: true, value: undefined });
+              }
+
+              return { done: true, value: undefined };
+            },
+          }),
+        };
+      },
+    });
+    const contract = defineContract({ namespace: "terminal", operations: { stream } });
+    const graph = createGraph({ contract });
+    const foreign = createGraph({ contract });
+    const member = graph.api.stream;
+
+    try {
+      expect(() => acquireTerminalStream(graph, stream, foreign.api.stream, undefined)).toThrow(
+        "Terminal capture requires the genuine registered stream member",
+      );
+      expect(opens).toBe(0);
+    } finally {
+      await foreign.retire();
+    }
+
+    let issued: OrdinaryStreamOpening | undefined;
+    const original = acquireTerminalStream(
+      graph,
+      stream,
+      member,
+      undefined,
+      { abortSignal: controller.signal },
+      (receipt) => {
+        issued = receipt;
+      },
+    );
+    const opening = readOrdinaryStreamOpening(original);
+
+    try {
+      if (opening?.readTerminal === undefined) throw new Error("Missing registered terminal read");
+
+      expect(issued).toBe(opening);
+      let joinedReceipt: OrdinaryStreamOpening | undefined;
+      const joined = acquireTerminalStream(
+        graph,
+        stream,
+        member,
+        undefined,
+        undefined,
+        (receipt) => {
+          joinedReceipt = receipt;
+        },
+      );
+      const joinedRead = readOrdinaryStreamOpening(joined);
+
+      if (joinedRead === undefined) throw new Error("Missing joined opening");
+
+      expect(joinedReceipt).toBe(joinedRead);
+      expect(joinedRead.admission).toBe("joined");
+      expect(joinedRead.identity).toBe(opening.identity);
+      expect(joinedRead.abortSignal).toBe(opening.abortSignal);
+      expect(joinedRead.detached).toBe(opening.detached);
+      expect(joinedRead.retired).toBe(opening.retired);
+      expect(() =>
+        acquireTerminalStream(graph, stream, member, undefined, undefined, () => {
+          throw new Error("join observer refused");
+        }),
+      ).toThrow("join observer refused");
+      expect(opening.isCurrent()).toBe(true);
+      expect(opens).toBe(1);
+
+      original.set(undefined);
+      expect(opening.readTerminal()).toBeUndefined();
+      controller.abort(new Error("original channel closed"));
+      const sample = opening.readTerminal();
+      const report = opening.readDetachment?.();
+
+      expect(report?.session).toBe(opening.identity);
+      expect(report?.status).toBe("closed");
+
+      expect(sample).toEqual({
+        kind: "sample",
+        available: true,
+        value: undefined,
+      });
+      const successor = acquireTerminalStream(graph, stream, member, undefined);
+      const late = project(original, { kind: "accumulate", max: 4 });
+      const successorProjection = project(successor, { kind: "accumulate", max: 4 });
+
+      successor.set("successor");
+      expect(late.value.get()).toEqual([]);
+      expect(late.status.get()).toBe("closed");
+      expect(late.error.get()).toBeUndefined();
+      expect(successorProjection.status.get()).toBe("open");
+      late.close();
+      successorProjection.close();
+      expect(opens).toBe(2);
+      expect(successor.value.get()).toBe("successor");
+      expect(original.value.get()).toBe("successor");
+      expect(opening.readTerminal()).toBe(sample);
+    } finally {
+      controller.abort();
+      release.resolve();
+      await opening?.retired;
+      await graph.retire();
+    }
+  });
+
+  it("detaches the selected ordinary opening before its original iterator retires", async () => {
+    const nextStarted = Promise.withResolvers<void>();
+    const next = Promise.withResolvers<IteratorResult<number>>();
+    const returnStarted = Promise.withResolvers<void>();
+    const releaseReturn = Promise.withResolvers<void>();
+    const controller = new AbortController();
+    const reason = new Error("close original opening");
+    const stream = createStream({
+      name: "held-return",
+      key: () => "held-return/one",
+      open: (_input: void): AsyncIterable<number> => ({
+        [Symbol.asyncIterator]: () => ({
+          next() {
+            nextStarted.resolve();
+            return next.promise;
+          },
+          async return() {
+            returnStarted.resolve();
+            await releaseReturn.promise;
+            next.resolve({ done: true, value: undefined });
+            return { done: true, value: undefined };
+          },
+        }),
+      }),
+    });
+    const graph = createGraph({
+      contract: defineContract({ namespace: "retirement", operations: { stream } }),
+    });
+    const store = graph.api.stream(undefined, { abortSignal: controller.signal });
+    const opening = readOrdinaryStreamOpening(store);
+    const joined = readOrdinaryStreamOpening(graph.api.stream(undefined));
+    let retired = false;
+
+    try {
+      if (opening === undefined || joined === undefined)
+        throw new Error("Missing registered opening");
+
+      expect(opening.admission).toBe("opened");
+      expect(joined.admission).toBe("joined");
+      expect(joined.detached).toBe(opening.detached);
+      expect(joined.retired).toBe(opening.retired);
+      expect(opening.isCurrent()).toBe(true);
+      void opening.retired.then(
+        () => {
+          retired = true;
+        },
+        () => undefined,
+      );
+      await nextStarted.promise;
+
+      controller.abort(reason);
+      await returnStarted.promise;
+      const detached = await opening.detached;
+
+      expect(detached.session).toBe(opening.identity);
+      expect(detached.status).toBe("closed");
+      expect(detached.reason).toBe(reason);
+      expect(opening.isCurrent()).toBe(false);
+      expect(retired).toBe(false);
+    } finally {
+      controller.abort(reason);
+      releaseReturn.resolve();
+      await opening?.retired;
+      await graph.retire();
+    }
+
+    expect(retired).toBe(true);
+  });
+
   for (const phase of ["open", "iterator"] as const) {
     it(`retires a stream cancelled during ${phase} and admits a later session`, async () => {
       const backend = testBackend();

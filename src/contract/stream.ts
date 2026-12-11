@@ -3,7 +3,14 @@ import type { NativeStreamDefinition, PositionedStreamEvent } from "./positioned
 import { isValueOptions } from "./types.ts";
 import { __internal as reactiveInternal, computed } from "../reactive.ts";
 import { addSignalAbort } from "../utils.ts";
-import type { StreamSession, StoreRuntime, GraphRuntimeState, StreamSource } from "./runtime.ts";
+import type {
+  GraphRuntimeState,
+  OrdinaryStreamDetachment,
+  OrdinaryStreamTerminal,
+  StoreRuntime,
+  StreamSession,
+  StreamSource,
+} from "./runtime.ts";
 import { nativeTransferReadables } from "./registry.ts";
 import { storeSubscribe } from "../subscribe.ts";
 import { assertGraphOpen, graphFault, reportContinuationError } from "./faults.ts";
@@ -17,11 +24,37 @@ import { streamViews, unpackInitialBoundary, unpackPositionedEvent } from "./pos
 import type { PositionedReader } from "./positioned-stream.ts";
 import {
   beginPhysicalWork,
+  createPhysicalCompletion,
   finishPhysicalWork,
   observePhysicalWork,
   physicalCleanup,
+  prepareResourceRetirement,
   returnPhysicalIterator,
 } from "./retirement.ts";
+
+export interface OrdinaryStreamOpening {
+  readonly identity: object;
+  readonly admission: "opened" | "joined";
+  readonly abortSignal: AbortSignal;
+  readonly detached: Promise<OrdinaryStreamDetachment>;
+  readonly retired: Promise<void>;
+  readonly readTerminal?: () => OrdinaryStreamTerminal | undefined;
+  readonly readDetachment?: () => OrdinaryStreamDetachment | undefined;
+  isCurrent(): boolean;
+}
+
+const ordinaryOpenings = new WeakMap<object, OrdinaryStreamOpening>();
+const selectedProjectionSessions = new WeakMap<object, StreamSession<unknown>>();
+
+/** Internal identity of an explicitly selected ordinary opening. */
+export function selectedProjectionSession<T>(store: StreamStore<T>): StreamSession<T> | undefined {
+  return selectedProjectionSessions.get(store) as StreamSession<T> | undefined;
+}
+
+/** Internal readback for the opening selected by the original registered member call. */
+export function readOrdinaryStreamOpening(store: object): OrdinaryStreamOpening | undefined {
+  return ordinaryOpenings.get(store);
+}
 
 function sameSessionEpoch<T>(runtime: StoreRuntime<T>, session: StreamSession<T>): boolean {
   return (
@@ -126,9 +159,14 @@ export function prepareStreamSession<T>(
   reader?: PositionedReader,
   assertUnclaimed?: () => void,
   deferIndex = false,
+  retainTerminal = false,
 ): StreamSession<T> | undefined {
   const state = runtime.graph.__runtime;
-  const retirement = reader?.retirement ?? state.retirement;
+  const source = runtime.streamSource;
+  const registeredMember = source?.stream === stream ? source.member : undefined;
+  const ordinaryRetirement =
+    stream.kind === "stream" ? prepareResourceRetirement(state.retirement) : undefined;
+  const retirement = reader?.retirement ?? ordinaryRetirement?.owner ?? state.retirement;
   const physical = beginPhysicalWork(retirement, "stream");
   let admitted = false;
 
@@ -136,6 +174,7 @@ export function prepareStreamSession<T>(
     const resetEpoch = state.resetEpoch;
     const previous = runtime.stream;
     const controller = new AbortController();
+    let callerAbortReason: unknown;
     const removeSignalAbort = addSignalAbort(
       abortSignal,
       controller,
@@ -143,7 +182,9 @@ export function prepareStreamSession<T>(
       () => !state.disposed && state.resetEpoch === resetEpoch,
       (signal) => {
         try {
-          return signal.reason;
+          callerAbortReason = signal.reason;
+
+          return callerAbortReason;
         } catch (cause) {
           reportContinuationError(state, cause);
 
@@ -172,6 +213,17 @@ export function prepareStreamSession<T>(
 
     const session: StreamSession<T> = {
       physical,
+      ...(ordinaryRetirement === undefined ? {} : { retirement: ordinaryRetirement }),
+      ...(ordinaryRetirement !== undefined && registeredMember !== undefined
+        ? {
+            detachment: {
+              ...createPhysicalCompletion<OrdinaryStreamDetachment>(),
+              readCallerAbortReason: () => callerAbortReason,
+            },
+          }
+        : {}),
+      ...(registeredMember === undefined ? {} : { registeredMember }),
+      ...(retainTerminal ? { terminal: {} } : {}),
       controller,
       token: {},
       resetEpoch: state.resetEpoch,
@@ -202,7 +254,10 @@ export function prepareStreamSession<T>(
     admitted = true;
     return session;
   } finally {
-    if (!admitted) finishPhysicalWork(physical);
+    if (!admitted) {
+      finishPhysicalWork(physical);
+      ordinaryRetirement?.close();
+    }
   }
 }
 
@@ -247,10 +302,12 @@ export function activateStreamSession<T>(
   const removeAbort = session.removeCallerAbort ?? (() => undefined);
 
   if (!isCurrentSession(runtime, session) || session.consuming) return;
-  const readerOpening =
-    session.positioned?.reader === undefined
-      ? undefined
-      : beginPhysicalWork(session.physical.owner, "acquisition");
+  const hasPositionedReader = session.positioned?.reader !== undefined;
+  // Opening can end the session before the iterator and its return work are known.
+  const opening =
+    hasPositionedReader || session.retirement !== undefined
+      ? beginPhysicalWork(session.physical.owner, "acquisition")
+      : undefined;
 
   try {
     try {
@@ -350,7 +407,7 @@ export function activateStreamSession<T>(
       return;
     }
 
-    if (!isCurrentSession(runtime, session) && readerOpening === undefined) {
+    if (!isCurrentSession(runtime, session) && !hasPositionedReader) {
       removeAbort();
       return;
     }
@@ -403,8 +460,45 @@ export function activateStreamSession<T>(
     observePhysicalWork(session.physical, consuming);
   } finally {
     if (!session.consuming) finishPhysicalWork(session.physical);
-    if (readerOpening !== undefined) finishPhysicalWork(readerOpening);
+    if (opening !== undefined) finishPhysicalWork(opening);
   }
+}
+
+function describeOrdinaryOpening<T>(
+  runtime: StoreRuntime<T>,
+  member: object | undefined,
+  opening: StreamSession<T> | undefined,
+  admission: OrdinaryStreamOpening["admission"],
+  retainTerminal: boolean,
+): OrdinaryStreamOpening | undefined {
+  const retirement = opening?.retirement;
+  const detachment = opening?.detachment;
+  const terminal = opening?.terminal;
+
+  if (
+    opening === undefined ||
+    retirement === undefined ||
+    detachment === undefined ||
+    member === undefined ||
+    opening.registeredMember !== member
+  )
+    return;
+
+  return Object.freeze({
+    identity: opening.token,
+    admission,
+    abortSignal: opening.controller.signal,
+    detached: detachment.promise,
+    retired: retirement.retired,
+    ...(retainTerminal && terminal !== undefined
+      ? {
+          readDetachment: () => terminal.detachment,
+          readTerminal: (): OrdinaryStreamTerminal | undefined =>
+            opening.ended ? (terminal.sample ?? Object.freeze({ kind: "changed" })) : undefined,
+        }
+      : {}),
+    isCurrent: () => !runtime.graph.__runtime.disposed && isCurrentSession(runtime, opening),
+  });
 }
 
 export function openStream<T>(
@@ -413,10 +507,31 @@ export function openStream<T>(
   input: unknown,
   key: ReturnType<typeof storeKey>,
   abortSignal: AbortSignal | undefined,
-): void {
-  const session = prepareStreamSession(runtime, stream, abortSignal);
+  retainTerminal = false,
+  observeSession?: (session: StreamSession<T>) => void,
+): StreamSession<T> | undefined {
+  const session = prepareStreamSession(
+    runtime,
+    stream,
+    abortSignal,
+    undefined,
+    undefined,
+    false,
+    retainTerminal,
+  );
 
-  if (session !== undefined) activateStreamSession(runtime, stream, input, key, session);
+  if (session !== undefined) {
+    try {
+      observeSession?.(session);
+    } catch (cause) {
+      failStream(runtime, session, cause);
+      throw cause;
+    }
+
+    activateStreamSession(runtime, stream, input, key, session);
+  }
+
+  return session;
 }
 
 export function streamMember<T>(
@@ -425,6 +540,8 @@ export function streamMember<T>(
   input: unknown,
   options: ValueOptions<T> | undefined,
   member?: object,
+  retainTerminal = false,
+  observeOpening?: (opening: OrdinaryStreamOpening) => void,
 ): StreamStore<T> {
   assertGraphOpen(state);
 
@@ -440,12 +557,41 @@ export function streamMember<T>(
   assertGraphOpen(state);
   const key = storeKey(keyValue);
   const runtime = getOrCreateStore(state, key) as StoreRuntime<T>;
+  const checkTerminalOpening = (): void => {
+    const active = runtime.stream;
 
+    if (
+      retainTerminal &&
+      (member === undefined ||
+        stream.kind !== "stream" ||
+        runtime.restoredReaderStore === true ||
+        (active !== undefined &&
+          (active.ended || active.registeredMember !== member || active.terminal === undefined)))
+    )
+      throw new TypeError("Terminal capture needs a matching ordinary stream opening");
+  };
+
+  checkTerminalOpening();
   configureKeyedValue(runtime, stream, options, runtime.restoredReaderStore !== true);
   assertGraphOpen(state);
+  checkTerminalOpening();
   runtime.keyedKind = "stream";
 
   const active = runtime.stream;
+  let selected = active;
+  let observation: OrdinaryStreamOpening | undefined;
+  const observeSelected = (
+    session: StreamSession<T>,
+    admission: OrdinaryStreamOpening["admission"],
+  ): void => {
+    const opening = describeOrdinaryOpening(runtime, member, session, admission, retainTerminal);
+
+    if (opening === undefined)
+      throw new TypeError("The registered stream did not issue an opening");
+
+    observation = opening;
+    observeOpening?.(opening);
+  };
 
   if (active === undefined && runtime.restoredReaderStore !== true) {
     const abortSignal = options?.abortSignal;
@@ -457,11 +603,42 @@ export function streamMember<T>(
       ...(member === undefined ? {} : { member }),
       ...(abortSignal === undefined ? {} : { abortSignal }),
     };
-    openStream(runtime, stream, input, key, abortSignal);
+    selected = openStream(
+      runtime,
+      stream,
+      input,
+      key,
+      abortSignal,
+      retainTerminal,
+      observeOpening === undefined ? undefined : (session) => observeSelected(session, "opened"),
+    );
+    assertGraphOpen(state);
+  } else if (active !== undefined && observeOpening !== undefined) {
+    observeSelected(active, "joined");
     assertGraphOpen(state);
   }
 
-  return streamView(runtime, stream.name);
+  if (retainTerminal && selected?.terminal === undefined)
+    throw new TypeError("The registered ordinary stream did not admit a terminal capture");
+
+  const store = streamView(runtime, stream.name);
+
+  if (retainTerminal && selected !== undefined)
+    selectedProjectionSessions.set(store, selected as StreamSession<unknown>);
+
+  const opening =
+    observation ??
+    describeOrdinaryOpening(
+      runtime,
+      member,
+      selected,
+      selected === active ? "joined" : "opened",
+      retainTerminal,
+    );
+
+  if (opening !== undefined) ordinaryOpenings.set(store, opening);
+
+  return store;
 }
 
 export function streamView<T>(

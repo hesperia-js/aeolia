@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "bun:test";
+import { preparePassiveQueryProviderCall } from "../../src/contract/passive-query.ts";
+import { queryStoreHasTransferBase } from "../../src/contract/query.ts";
 import {
   captureReactiveConstruction,
   computed,
@@ -14,6 +16,7 @@ import {
   subscribe,
   type Computed,
   type EncodedRequiredTransfer,
+  type PassiveTransferClaim,
   type Readable,
   type RequiredTransferAdoptionOptions,
   type WritableSignal,
@@ -55,6 +58,10 @@ test("adopts required query caches with local precedence and ordered publication
     const actualPrivate = server.api.privateQuery(undefined, { initial: 3 });
     const actualBase = server.api.transferable(undefined, { initial: 8 });
     const serverState = signal(2);
+
+    assert.equal(actualPrivate.available.get(), true);
+    assert.equal(queryStoreHasTransferBase(actualPrivate), false);
+    assert.equal(queryStoreHasTransferBase(actualBase), true);
     const serverView = computed(
       () =>
         committedNumber(actualPrivate.value) * 5 +
@@ -290,6 +297,176 @@ test("adopts required query caches with local precedence and ordered publication
     await receiver(true);
     assert.equal(fetches, 0);
   } finally {
+    server.dispose();
+  }
+});
+
+test("a delivered passive Query scope joins its original provider without closing a sibling", async () => {
+  const held = Promise.withResolvers<number>();
+  const started = Promise.withResolvers<void>();
+  const calls: string[] = [];
+  const query = createQuery<{ key: string }, number, string>({
+    name: "passive-provider-scope",
+    snapshot: true,
+    key: (input) => input.key,
+    fetch(input) {
+      calls.push(input.key);
+
+      if (input.key === "held") {
+        started.resolve();
+        return held.promise;
+      }
+
+      return Promise.resolve(7);
+    },
+  });
+  const contract = defineContract({ namespace: "passive-provider-scope", operations: { query } });
+  const server = createGraph({ contract });
+  const receiver = createGraph({ contract });
+  const codec: RequiredTransferCodec = {
+    encodeValue(value) {
+      if (value === undefined) return { absentRepresentation: true };
+      if (typeof value === "number" || typeof value === "string") return value;
+      throw new TypeError("Unexpected captured value");
+    },
+    decodeValue: (value) =>
+      value !== null && typeof value === "object" && "absentRepresentation" in value
+        ? undefined
+        : value,
+    encodeFailure: (value) => String(value),
+    decodeFailure: (value) => new Error(String(value)),
+  };
+  const input = { key: "held" };
+  const scope = preparePassiveQueryProviderCall(receiver, receiver.api.query, input);
+  let retired = false;
+  const retiredOutcome = scope.retired.then(() => {
+    retired = true;
+  });
+
+  try {
+    const source = server.api.query({ key: "held" }, { initial: 1 });
+    const sourceView = computed(() => source.value.get());
+    const sourceStatus = computed(() => source.status.get());
+
+    assert.equal(sourceView.get(), 1);
+    assert.equal(sourceStatus.get(), "ready");
+    const capture = prepareRequiredTransferCapture({
+      graphs: [server],
+      codec,
+      roots: [sourceView, sourceStatus].map((readable) => ({
+        source: readable,
+        construction: captureReactiveConstruction<unknown>(readable),
+      })),
+    });
+    const captureCut = capture.seal();
+
+    assert.ok(captureCut);
+    captureCut.publish();
+    captureCut.notifications.deliver();
+    const image: EncodedRequiredTransfer = JSON.parse(JSON.stringify(capture.image));
+
+    assert.deepEqual(
+      image.stores.map(({ key }) => key),
+      ["held"],
+    );
+    assert.equal(image.callers.length, 1);
+
+    function stage(claim: PassiveTransferClaim<number>) {
+      const sources: RequiredTransferAdoptionOptions["sources"][number][] = [
+        ...image.stores.map(({ slot }) => ({ slot, claim })),
+        ...image.callers.map(({ slot }) => ({ slot, claim })),
+      ];
+      const view = computed(() => claim.store.value.get());
+      const status = computed(() => claim.store.status.get());
+      const targets = new Map<Readable<unknown>, Computed<unknown>>([
+        [sourceView, view],
+        [sourceStatus, status],
+      ]);
+      const reactive = capture.sources.flatMap(({ slot, readable, store }) => {
+        if (store !== undefined) return [];
+
+        const target = targets.get(readable);
+
+        assert.ok(target);
+        return [{ slot, target, construction: captureReactiveConstruction(target) }];
+      });
+
+      assert.equal(reactive.length, 2);
+      return prepareRequiredTransferAdoption(image, {
+        graphs: [receiver],
+        sources,
+        codec,
+        reactive,
+        mappedStateWrites: [],
+      });
+    }
+
+    const revoked = preparePassiveQueryProviderCall(receiver, receiver.api.query, input);
+    const revokedClaim = revoked.acquire();
+
+    try {
+      const refused = stage(revokedClaim).seal();
+
+      assert.ok(refused);
+      revoked.close();
+      assert.throws(() => refused.publish(), /retired before passive publication/);
+      assert.deepEqual(Object.keys(snapshot(receiver).entries), []);
+      assert.deepEqual(calls, []);
+    } finally {
+      revokedClaim.discard();
+      revoked.close();
+      await revokedClaim.retired;
+      await revoked.retired;
+    }
+
+    const claim = scope.acquire();
+
+    assert.throws(() => scope.prepareRecovery(() => {}), /original delivered passive claim/);
+    const adoption = stage(claim);
+    const cut = adoption.seal();
+
+    assert.ok(cut);
+    cut.publish();
+    cut.notifications.deliver();
+    await adoption.retired;
+    await claim.retired;
+    assert.equal(retired, false);
+    assert.equal(claim.store.value.get(), source.value.get());
+
+    input.key = "redirected";
+    const redirected = scope.prepareRecovery(() => {});
+
+    assert.throws(() => redirected.acquire(), /changed the authenticated passive Store/);
+    await redirected.retired;
+    assert.deepEqual(calls, []);
+    input.key = "held";
+    const recovered = scope.prepareRecovery(() => {});
+    const recoveredStore = recovered.acquire();
+
+    assert.equal(recoveredStore.key, claim.store.key);
+    assert.equal(recoveredStore.value.get(), claim.store.value.get());
+    recovered.close();
+    await recovered.retired;
+
+    const refresh = claim.store.revalidate();
+
+    await started.promise;
+    scope.close();
+    await Promise.resolve();
+    assert.equal(retired, false);
+    assert.equal(await receiver.api.query({ key: "sibling" }).ready, 7);
+    assert.deepEqual(calls, ["held", "sibling"]);
+    assert.equal(retired, false);
+    held.resolve(9);
+    await refresh;
+    await retiredOutcome;
+    assert.equal(retired, true);
+    assert.deepEqual(calls, ["held", "sibling"]);
+  } finally {
+    held.resolve(9);
+    scope.close();
+    await retiredOutcome;
+    receiver.dispose();
     server.dispose();
   }
 });

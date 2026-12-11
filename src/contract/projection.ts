@@ -1,4 +1,5 @@
 import { storeKey } from "./identity.ts";
+import { readOrdinaryStreamOpening, selectedProjectionSession } from "./stream.ts";
 import type { Graph, OpenOptions, StreamDefinition, StreamStore } from "./types.ts";
 import {
   graphRuntimeByGraph,
@@ -171,6 +172,7 @@ interface ProjectionRuntime<T, V> {
   restartSource?: () => void;
   closed: boolean;
   positionedFrame?: PositionedFrame<T>;
+  selectedSession?: StreamSession<T>;
   sharedSession?: StreamSession<T>;
   sharedStore?: StoreRuntime<T>;
 }
@@ -576,7 +578,13 @@ function initializeProjection<T, V>(
         ? undefined
         : (reason) => finish(runtime, false, undefined, source, reason);
     },
-    reset: () => prepareReset(runtime),
+    reset: () => {
+      const cleanup = prepareReset(runtime);
+
+      if (runtime.selectedSession !== undefined) finish(runtime, false);
+
+      return cleanup;
+    },
     restart: () => {
       if (!runtime.closed) runtime.restartSource?.();
     },
@@ -706,11 +714,19 @@ function makeSharedProjection<T, V>(
     throw new TypeError("A shared projection requires an Aeolia StreamStore");
 
   assertStoreOpen(store);
+  const selected = selectedProjectionSession(source);
+  const opening = selected === undefined ? undefined : readOrdinaryStreamOpening(source);
+
+  if (selected?.ended && opening?.readDetachment?.() === undefined)
+    throw new TypeError("The selected stream is completing detachment");
+
   const { runtime, projection } = initializeProjection(store.graph, policy, staged);
+
+  runtime.selectedSession = selected;
 
   sharedProjections.set(projection, runtime as unknown as ProjectionRuntime<unknown, unknown>);
   runtime.restartSource = () => attachSharedProjection(runtime, store, source);
-  attachSharedProjection(runtime, store, source, staged?.retained, staged?.session);
+  attachSharedProjection(runtime, store, source, staged?.retained, selected ?? staged?.session);
 
   if (seed !== undefined) {
     runtime.valueCell.set(seed.value);
@@ -725,15 +741,23 @@ function attachSharedProjection<T, V>(
   store: StoreRuntime<T>,
   source: StreamStore<T>,
   retained: () => boolean = () => true,
-  session = store.stream,
+  session = runtime.selectedSession ?? store.stream,
 ): void {
   if (runtime.closed || runtime.source.retired || runtime.source.detach !== undefined) return;
   const generationSource = runtime.source;
 
   if (session === undefined || session.ended) {
-    const failed = source.status.peek() === "failed";
+    const selected = runtime.selectedSession;
+    const receipt =
+      selected === undefined ? undefined : readOrdinaryStreamOpening(source)?.readDetachment?.();
+    const failed =
+      selected === undefined ? source.status.peek() === "failed" : receipt?.status === "failed";
 
-    finish(runtime, failed, failed ? source.error.peek() : undefined);
+    finish(
+      runtime,
+      failed,
+      failed ? (selected === undefined ? source.error.peek() : receipt?.reason) : undefined,
+    );
     return;
   }
 

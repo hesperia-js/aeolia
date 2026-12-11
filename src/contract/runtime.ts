@@ -15,7 +15,13 @@ import type { Fault, Unsubscribe } from "../fault.ts";
 import type { Computed, WritableSignal } from "../reactive.ts";
 import type { NativeStreamDefinition, PositionedStreamEvent } from "./positioned-types.ts";
 import type { PositionedFrame, PositionedSession } from "./positioned-stream.ts";
-import type { PhysicalWork, ResetCleanupScope, RetirementOwner } from "./retirement.ts";
+import type {
+  PhysicalWork,
+  ResetCleanupScope,
+  RetirementOwner,
+  prepareResourceRetirement,
+  createPhysicalCompletion,
+} from "./retirement.ts";
 
 export type TimerHandle = ReturnType<typeof setTimeout>;
 
@@ -34,12 +40,19 @@ export interface Prediction<T> {
 }
 
 export interface QueryCaller<T> extends QuerySource<T> {
+  providerScope?: QueryProviderScope;
   readonly windowMs: number;
   readonly runtime: StoreRuntime<T>;
   readonly statusCell: WritableSignal<StoreStatus>;
   readonly status: Readable<StoreStatus>;
   readonly pending: Readable<boolean>;
   readonly abortSignal?: AbortSignal;
+}
+
+export interface QueryProviderScope {
+  readonly closed: boolean;
+  connect(removeCaller: () => void): void;
+  retain(request: QueryRequest): void;
 }
 
 export interface QueryRequest {
@@ -53,6 +66,8 @@ export interface QueryRequest {
   /** Successful predictions present when this request was issued. */
   readonly predictionIds: readonly number[];
   promise: Promise<void>;
+  providerFinished?: true;
+  providerRetirement?: Set<() => void>;
   outcome: Promise<QueryOutcome>;
   resolveOutcome: (outcome: QueryOutcome) => void;
   outcomeReported: boolean;
@@ -91,8 +106,32 @@ export interface QueryProgressAuthority {
 
 export type QueryOutcome = { readonly ok: true } | { readonly ok: false; readonly error: unknown };
 
+export interface OrdinaryStreamDetachment {
+  readonly session: object;
+  readonly status: "empty" | "closed" | "failed";
+  readonly reason: unknown;
+}
+
+export type OrdinaryStreamTerminal =
+  | { readonly kind: "changed" }
+  | { readonly kind: "fault"; readonly cause: unknown }
+  | {
+      readonly kind: "sample";
+      readonly available: boolean;
+      readonly value: unknown;
+    };
+
 export interface StreamSession<T> {
   readonly physical: PhysicalWork;
+  readonly detachment?: ReturnType<typeof createPhysicalCompletion<OrdinaryStreamDetachment>> & {
+    readCallerAbortReason(): unknown;
+  };
+  readonly retirement?: ReturnType<typeof prepareResourceRetirement>;
+  readonly registeredMember?: object;
+  readonly terminal?: {
+    sample?: OrdinaryStreamTerminal;
+    detachment?: OrdinaryStreamDetachment;
+  };
   readonly controller: AbortController;
   readonly token: object;
   /** Reset identity under which this session was opened. */
@@ -216,6 +255,7 @@ export interface GraphRuntimeState<C extends Contract> {
   readonly retirement: RetirementOwner;
   readonly resetCleanupScopes: Set<ResetCleanupScope>;
   resetCleanupScope?: ResetCleanupScope;
+  disposalObservers?: Set<() => void>;
   disposal?: {
     readonly steps: Generator<() => void, void, void>;
     active: boolean;

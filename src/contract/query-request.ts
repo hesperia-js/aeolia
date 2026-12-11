@@ -41,6 +41,19 @@ interface QueryAdmission {
   admitted(): void;
 }
 
+export function retainQueryProviderRetirement(request: QueryRequest, complete: () => void): void {
+  if (request.providerFinished) complete();
+  else (request.providerRetirement ??= new Set()).add(complete);
+}
+
+function finishQueryProvider(request: QueryRequest): void {
+  request.providerFinished = true;
+  const pending = request.providerRetirement;
+
+  request.providerRetirement = undefined;
+  if (pending) for (const complete of pending) complete();
+}
+
 export function finishRequest<T>(runtime: StoreRuntime<T>, request: QueryRequest): boolean {
   if (request.settled) return false;
   request.settled = true;
@@ -186,6 +199,10 @@ export function startQueryRequest<T>(
 ): QueryRequest | undefined {
   assertStoreOpen(runtime);
   reactiveInternal.assertWritesAllowed(runtime.committed);
+  const providerScope = caller.providerScope;
+
+  if (providerScope?.closed) return undefined;
+
   const state = runtime.graph.__runtime;
   const expectedGeneration = runtime.generation;
   const joinCurrent = (): QueryRequest | undefined => {
@@ -194,6 +211,7 @@ export function startQueryRequest<T>(
 
     if (existing !== undefined) {
       runtime.refreshOnActivation = false;
+      providerScope?.retain(existing);
       admission?.admitted();
     }
 
@@ -201,6 +219,8 @@ export function startQueryRequest<T>(
   };
   const checkAdmission = (): QueryRequest | undefined => {
     admission?.assertCurrent();
+    if (providerScope?.closed) throw new AbortError("The Query caller has retired.");
+
     const existing = joinCurrent();
 
     if (
@@ -217,6 +237,8 @@ export function startQueryRequest<T>(
     nextGeneration(runtime.generation);
 
   const acquisition = beginPhysicalWork(state.retirement, "acquisition");
+  let issued: QueryRequest | undefined;
+  let providerReserved = false;
 
   try {
     const resetEpoch = state.resetEpoch;
@@ -241,7 +263,7 @@ export function startQueryRequest<T>(
       if (state.resetEpoch !== resetEpoch || state.disposed) return undefined;
     }
 
-    if (admission !== undefined) {
+    if (admission !== undefined || providerScope !== undefined) {
       const existing = checkAdmission();
 
       if (existing !== undefined) return existing;
@@ -266,7 +288,7 @@ export function startQueryRequest<T>(
     let generation: QueryRequest["generation"];
 
     try {
-      if (admission !== undefined) {
+      if (admission !== undefined || providerScope !== undefined) {
         const existing = checkAdmission();
 
         if (existing !== undefined) {
@@ -289,7 +311,8 @@ export function startQueryRequest<T>(
     runtime.generation = generation;
     runtime.refreshOnActivation = false;
     if (force) runtime.recoveryDisarmed = false;
-    const source: QuerySource<T> = { query: caller.query, input: caller.input };
+    const source: QuerySource<T> =
+      providerScope === undefined ? { query: caller.query, input: caller.input } : caller;
     let resolveOutcome!: QueryRequest["resolveOutcome"];
     const outcome = new Promise<QueryOutcome>((resolve) => {
       resolveOutcome = resolve;
@@ -314,6 +337,8 @@ export function startQueryRequest<T>(
       superseded: false,
     };
 
+    issued = request;
+
     runtime.source = source;
     runtime.requests.add(request);
     updateCollectionCandidate(runtime);
@@ -332,6 +357,7 @@ export function startQueryRequest<T>(
 
     runtime.activeRequest = request;
     state.activeControllers.add(controller);
+    providerScope?.retain(request);
     admission?.admitted();
     let setupError: unknown;
     let setupFailed = false;
@@ -375,6 +401,12 @@ export function startQueryRequest<T>(
     if (controller.signal.aborted) onRequestAbort();
     if (request.resetEpoch !== state.resetEpoch || runtime.disposed) return request;
     const original = beginPhysicalWork(state.retirement, "query");
+
+    providerReserved = true;
+    const finishOriginal = (): void => {
+      finishPhysicalWork(original);
+      finishQueryProvider(request);
+    };
     let fetched: unknown;
     let fetchedReturned = false;
     let acknowledged = true;
@@ -403,7 +435,7 @@ export function startQueryRequest<T>(
         request.generation !== runtime.generation ||
         request.resetEpoch !== state.resetEpoch
       ) {
-        finishPhysicalWork(original);
+        finishOriginal();
         return request;
       }
 
@@ -433,14 +465,14 @@ export function startQueryRequest<T>(
         try {
           settleQuerySuccess(runtime, request, value);
         } finally {
-          if (acknowledged) finishPhysicalWork(original);
+          if (acknowledged) finishOriginal();
         }
       },
       (error: unknown) => {
         try {
           settleQueryFailure(runtime, request, error);
         } finally {
-          if (acknowledged) finishPhysicalWork(original);
+          if (acknowledged) finishOriginal();
         }
       },
     ]) as Promise<void>;
@@ -448,6 +480,7 @@ export function startQueryRequest<T>(
     if (setupFailed) throw setupError;
     return request;
   } finally {
+    if (issued !== undefined && !providerReserved) finishQueryProvider(issued);
     finishPhysicalWork(acquisition);
   }
 }
@@ -456,9 +489,7 @@ export function callerForSource<T>(
   runtime: StoreRuntime<T>,
   source: QuerySource<T>,
 ): QueryCaller<T> {
-  const existing = runtime.callers.find(
-    (entry) => entry.query === source.query && Object.is(entry.input, source.input),
-  );
+  const existing = activeCallerForSource(runtime, source);
 
   if (existing != null) return existing;
   const caller = createCaller(
@@ -470,6 +501,18 @@ export function callerForSource<T>(
 
   runtime.callers.push(caller);
   return caller;
+}
+
+export function activeCallerForSource<T>(
+  runtime: StoreRuntime<T>,
+  source: QuerySource<T>,
+): QueryCaller<T> | undefined {
+  return (
+    runtime.callers.find((entry) => entry === source) ??
+    runtime.callers.find(
+      (entry) => entry.query === source.query && Object.is(entry.input, source.input),
+    )
+  );
 }
 
 export function armStoreTimer<T>(runtime: StoreRuntime<T>): void {
@@ -489,7 +532,9 @@ export function armStoreTimer<T>(runtime: StoreRuntime<T>): void {
 
   const at = Date.now();
   let deadline: number | undefined =
-    runtime.invalidated && !runtime.failing && runtime.valueLive ? at : undefined;
+    runtime.source !== undefined && runtime.invalidated && !runtime.failing && runtime.valueLive
+      ? at
+      : undefined;
 
   for (const caller of runtime.callers) {
     if (!Number.isFinite(caller.windowMs)) continue;

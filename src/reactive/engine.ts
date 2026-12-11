@@ -135,6 +135,7 @@ let trackingSuppressed = 0;
 let stateEqualityDepth = 0;
 let predictionReadRefusalDepth = 0;
 let stalenessWalkDepth = 0;
+let terminalReadDepth = 0;
 let activeWalk: Set<Node<unknown>> | undefined;
 let helperNotificationDepth = 0;
 let canonicalNotificationDepth = 0;
@@ -238,7 +239,7 @@ function checkGraph(node: Node<unknown>, frame: ComputationFrame | undefined): v
 }
 
 function notifyRead(node: Node<unknown>, operation: "get" | "peek"): void {
-  if (stalenessWalkDepth > 0) return;
+  if (stalenessWalkDepth > 0 || terminalReadDepth > 0) return;
   if (node.readObservers.size === 0) return;
   for (const observer of node.readObservers) observer(operation);
 }
@@ -946,11 +947,17 @@ function prepareStateWrite<T>(source: WritableSignal<T>, value: T) {
   const epoch = node.writeEpoch;
   const equal = invokeStateEquals(node, node.value, value);
 
+  let publishedEpoch: number | undefined;
+  const publishedCurrent = () => node.writeEpoch === publishedEpoch;
+
   return {
     current: () => node.writeEpoch === epoch,
     publish: () => {
+      publishedEpoch = node.writeEpoch + 1;
       publishNodeValue(node, value, equal);
     },
+    publishedCurrent,
+    publishedValueCurrent: () => publishedCurrent() && Object.is(node.value, value),
   };
 }
 
@@ -2303,6 +2310,25 @@ export const __internal = Object.freeze({
 
   /** Prepare native State writes for receiver-wide publication before notification. */
   prepareReactivePublication,
+
+  /** Read a closing Store's visible value without activating its read observers. */
+  readForTerminalCapture<T>(readable: Readable<T>, current: () => boolean): T {
+    const node = nodeFor(readable);
+
+    terminalReadDepth += 1;
+
+    try {
+      return untrack(() => readNode(node, false));
+    } finally {
+      terminalReadDepth -= 1;
+
+      if (node.kind === "computed" && !current()) {
+        node.hasRun = false;
+        node.marked = true;
+        node.adoptedBaseline = undefined;
+      }
+    }
+  },
 
   /** Capture the current native cached dependency closure without evaluating it. */
   captureReactiveTransfer,
