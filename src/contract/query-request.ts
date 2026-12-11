@@ -277,6 +277,15 @@ export function startQueryRequest<T>(
       controller,
       (remove) => physicalCleanup(state.retirement, remove),
       () => !state.disposed && state.resetEpoch === resetEpoch,
+      (signal) => {
+        try {
+          return signal.reason;
+        } catch (cause) {
+          reportContinuationError(state, cause);
+
+          return undefined;
+        }
+      },
     );
     const removeCallerAbort = (): void => physicalCleanup(state.retirement, unlinkCallerAbort);
 
