@@ -1,5 +1,11 @@
 import { createGraph, observeQueryProgress, type Signal as RootSignal } from "aeolia";
-import { callQueryWithProgress, createQuery, defineContract } from "aeolia/contract";
+import {
+  callQueryWithProgress,
+  createQuery,
+  defineContract,
+  prepareQueryProviderCall,
+  publishObservedQueryValue,
+} from "aeolia/contract";
 import { Signal, computed, signal } from "aeolia/reactive";
 
 function subpathConsumer(): void {
@@ -21,6 +27,22 @@ function subpathConsumer(): void {
     contract: defineContract({ namespace: "subpaths", operations: { item } }),
   });
   const acquired = callQueryWithProgress(graph.api.item, ["one"], []);
+  const prepared = prepareQueryProviderCall(graph.api.item, ["one"], []);
+  const preparedStore = prepared.acquire();
+  const retirement: Promise<void> = prepared.retired;
+  const publication = publishObservedQueryValue(preparedStore, { id: "one" }, () => true);
+
+  if (publication) {
+    const current: boolean = publication.isCurrent();
+
+    void current;
+  }
+
+  // @ts-expect-error The adapter preserves the Query value type.
+  publishObservedQueryValue(preparedStore, { id: 1 }, () => true);
+  prepared.close();
+  void retirement;
+
   const ready: Promise<{ id: string }> = acquired.ready;
   const sent: number | undefined = observeQueryProgress(acquired).capture().value?.sent;
 

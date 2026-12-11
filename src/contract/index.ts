@@ -34,6 +34,8 @@ export {
   callQueryWithProgress,
   observeQueryCommits,
   observeQueryProgress,
+  prepareQueryProviderCall,
+  publishObservedQueryValue,
   queryStoreLifetime,
   type QueryCommitSnapshot,
   type QueryStoreLifetime,
