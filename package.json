@@ -1,6 +1,6 @@
 {
   "name": "aeolia",
-  "version": "1.0.0-alpha.4",
+  "version": "1.0.0-alpha.2",
   "description": "A framework-agnostic reactive state layer built on signals",
   "keywords": [
     "javascript",
