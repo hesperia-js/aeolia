@@ -1,15 +1,24 @@
-import { expect, it } from "bun:test";
+import { expect, it, jest } from "bun:test";
 import {
   adopt,
+  affects,
   AEOLIA_TAGGED_ENCODING,
   callQueryWithProgress,
   createGraph,
+  createMutation,
   createQuery,
   defineContract,
+  observeQueryCommits,
   observeQueryProgress,
   queryOptions,
+  subscribe,
 } from "../../src/index.ts";
 import type { Generation, QueryProgressCohortEntry, QueryProgressEvent } from "../../src/index.ts";
+import {
+  prepareQueryProviderCall,
+  publishObservedQueryValue,
+  queryStoreHasTransferBase,
+} from "../../src/contract/query.ts";
 
 type Progress = number | undefined;
 
@@ -119,6 +128,263 @@ function makeQuery() {
     }),
   };
 }
+
+it("keeps both same-key provider joins pending through abort and replacement", async () => {
+  const { graph, calls } = makeQuery();
+  const initiator = new AbortController();
+  const first = prepareQueryProviderCall(
+    graph.api.query,
+    ["one", { abortSignal: initiator.signal }],
+    [],
+  );
+  const second = prepareQueryProviderCall(graph.api.query, ["one"], []);
+  let completedProviders = 0;
+  const countCompletion = (): void => {
+    completedProviders += 1;
+  };
+
+  void first.retired.then(countCompletion);
+  void second.retired.then(countCompletion);
+
+  try {
+    const started = first.acquire();
+
+    second.acquire();
+    const sibling = graph.api.query("one");
+
+    expect(calls).toHaveLength(1);
+    const cause = new Error("initiator retired");
+
+    first.close();
+    second.close();
+    initiator.abort(cause);
+    expect(calls[0]!.signal.reason).toBe(cause);
+    expect(observeQueryProgress(started).capture()).toMatchObject({
+      status: "interrupted",
+      error: cause,
+    });
+
+    const replacement = sibling.revalidate();
+
+    expect(calls).toHaveLength(2);
+    await Promise.resolve();
+    expect(completedProviders).toBe(0);
+
+    calls[0]!.resolve(1);
+    await Promise.all([first.retired, second.retired]);
+    expect(sibling.value.get()).toBeUndefined();
+
+    calls[1]!.resolve(2);
+    await replacement;
+    expect(sibling.value.get()).toBe(2);
+
+    const cached = prepareQueryProviderCall(graph.api.query, ["one"], []);
+
+    expect(cached.acquire().value.get()).toBe(2);
+    cached.close();
+    await cached.retired;
+    expect(calls).toHaveLength(2);
+  } finally {
+    first.close();
+    second.close();
+    graph.dispose();
+    for (const call of calls) call.resolve(0);
+  }
+});
+
+it("joins a timer-driven provider and stops future work for a retired caller", async () => {
+  jest.useFakeTimers();
+  jest.setSystemTime(0);
+  const { graph, calls } = makeQuery();
+  const first = prepareQueryProviderCall(
+    graph.api.query,
+    ["active", { initial: 1, revalidateAfterMs: 10 }],
+    [],
+  );
+  const second = prepareQueryProviderCall(
+    graph.api.query,
+    ["closing", { initial: 3, revalidateAfterMs: 10 }],
+    [],
+  );
+  const stop: Array<() => void> = [];
+
+  try {
+    const active = first.acquire();
+    const closing = second.acquire();
+
+    stop.push(subscribe(active.value, () => {}));
+    stop.push(subscribe(closing.value, () => {}));
+    expect(calls).toHaveLength(0);
+    second.close();
+    await second.retired;
+
+    jest.advanceTimersByTime(10);
+    expect(calls).toHaveLength(1);
+    expect(active.pending.get()).toBe(true);
+    expect(closing.value.get()).toBe(3);
+    expect(() => closing.ready).toThrow("The Query caller has retired.");
+    expect(() => closing.revalidate()).toThrow("The Query caller has retired.");
+
+    let finished = false;
+
+    void first.retired.then(() => {
+      finished = true;
+    });
+    first.close();
+    await Promise.resolve();
+    expect(finished).toBe(false);
+    expect(calls[0]!.signal.aborted).toBe(false);
+
+    calls[0]!.resolve(2);
+    await first.retired;
+    expect(active.value.get()).toBe(2);
+    jest.advanceTimersByTime(30);
+    expect(calls).toHaveLength(1);
+  } finally {
+    for (const unsubscribe of stop) unsubscribe();
+    first.close();
+    second.close();
+    graph.dispose();
+    for (const call of calls) call.resolve(0);
+    jest.clearAllTimers();
+    jest.useRealTimers();
+  }
+});
+
+it("keeps an invalidated Query idle until a new provider caller acquires it", async () => {
+  jest.useFakeTimers();
+  jest.setSystemTime(0);
+  let fetches = 0;
+  const query = createQuery({
+    name: "scoped-refresh",
+    key: (input: string) => input,
+    fetch: async () => {
+      fetches++;
+      return 2;
+    },
+  });
+  const invalidate = createMutation({
+    name: "invalidate-scoped-refresh",
+    run: async (input: string) => input,
+    affects: [affects(query, { select: (input: string) => input, on: "invalidate" })],
+  });
+  const graph = createGraph({
+    contract: defineContract({ namespace: "retired-refresh", operations: { query, invalidate } }),
+  });
+  const previous = prepareQueryProviderCall(graph.api.query, ["one", { initial: 1 }], []);
+  const successor = prepareQueryProviderCall(graph.api.query, ["one"], []);
+  let stop: (() => void) | undefined;
+
+  try {
+    const store = previous.acquire();
+
+    await graph.api.invalidate("one");
+    expect(store.status.peek()).toBe("stale");
+    previous.close();
+    await previous.retired;
+
+    const pendingTimers = jest.getTimerCount();
+    const values: Array<number | undefined> = [];
+
+    stop = subscribe(store.value, (value) => values.push(value));
+    expect(values).toEqual([1]);
+    expect(jest.getTimerCount()).toBe(pendingTimers);
+    expect(fetches).toBe(0);
+
+    const reopened = successor.acquire();
+
+    expect(await reopened.ready).toBe(2);
+    expect(values).toEqual([1, 2]);
+    expect(fetches).toBe(1);
+  } finally {
+    stop?.();
+    previous.close();
+    successor.close();
+    graph.dispose();
+    jest.clearAllTimers();
+    jest.useRealTimers();
+  }
+});
+
+it("publishes committed undefined only after the observed Query write is accepted", () => {
+  const provider = Promise.withResolvers<number | undefined>();
+  const query = createQuery<string, number | undefined, string>({
+    name: "observed-undefined",
+    key: (input) => input,
+    fetch: () => provider.promise,
+  });
+  const graph = createGraph({
+    contract: defineContract({ namespace: "observed-undefined", operations: { query } }),
+  });
+  const store = graph.api.query("one");
+  const commits: unknown[] = [];
+  const stop = observeQueryCommits(store, (sample) => commits.push(sample));
+
+  try {
+    expect(queryStoreHasTransferBase(store)).toBe(false);
+    expect(publishObservedQueryValue(store, undefined, () => false)).toBe(false);
+    expect(commits).toEqual([{ hasValue: false }]);
+    const publication = publishObservedQueryValue(store, undefined, () => true);
+
+    expect(publication && publication.isCurrent()).toBe(true);
+    expect(queryStoreHasTransferBase(store)).toBe(true);
+    expect(commits).toEqual([{ hasValue: false }, { hasValue: true, value: undefined }]);
+    expect(store.value.get()).toBeUndefined();
+  } finally {
+    stop();
+    graph.dispose();
+    provider.resolve(undefined);
+  }
+});
+
+it("binds an observed Query publication to its exact committed value and write", () => {
+  const initial = { count: 1 };
+  const equal = { count: 1 };
+  const next = { count: 2 };
+  const revoked = { count: 3 };
+  const owner = new AbortController();
+  const query = createQuery<string, { count: number }, string>({
+    name: "observed-write",
+    key: (input) => input,
+    fetch: () => Promise.resolve(initial),
+  });
+  const graph = createGraph({
+    contract: defineContract({ namespace: "observed-write", operations: { query } }),
+  });
+
+  try {
+    const store = graph.api.query("one", {
+      initial,
+      equals: (current, candidate) => {
+        if (candidate === revoked) owner.abort();
+
+        return current.count === candidate.count;
+      },
+    });
+
+    expect(publishObservedQueryValue(store, revoked, () => !owner.signal.aborted)).toBe(false);
+    expect(owner.signal.aborted).toBe(true);
+    expect(store.value.get()).toBe(initial);
+
+    const retained = publishObservedQueryValue(store, equal, () => true);
+
+    expect(retained && retained.isLatestWrite()).toBe(true);
+    expect(retained && retained.isCurrent()).toBe(false);
+    expect(store.value.get()).toBe(initial);
+
+    const published = publishObservedQueryValue(store, next, () => true);
+
+    expect(published && published.isCurrent()).toBe(true);
+    expect(store.value.get()).toBe(next);
+
+    store.set(next);
+    expect(published && published.isLatestWrite()).toBe(false);
+    expect(published && published.isCurrent()).toBe(false);
+    expect(store.value.get()).toBe(next);
+  } finally {
+    graph.dispose();
+  }
+});
 
 function listener(signal = new AbortController().signal) {
   const reports: Progress[] = [];

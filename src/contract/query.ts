@@ -10,7 +10,13 @@ import { isCancellationOptions } from "./types.ts";
 import { Fault, type Unsubscribe } from "../fault.ts";
 import { __internal as reactiveInternal, computed, subscribe } from "../reactive.ts";
 import type { Computed, Readable } from "../reactive.ts";
-import type { GraphRuntimeState, QueryCaller, StoreRuntime } from "./runtime.ts";
+import type {
+  GraphRuntimeState,
+  QueryCaller,
+  QueryProviderScope,
+  QueryRequest,
+  StoreRuntime,
+} from "./runtime.ts";
 import {
   AbortError,
   assertGraphOpen,
@@ -20,8 +26,13 @@ import {
 } from "./faults.ts";
 import { getOrCreateStore } from "./store.ts";
 import { observeStoreReadable } from "./store.ts";
-import { configureKeyedValue, nextGeneration } from "./store-state.ts";
-import { startQuery, armStoreTimer } from "./query-request.ts";
+import { configureKeyedValue, finishCommittedPublication, nextGeneration } from "./store-state.ts";
+import {
+  activeCallerForSource,
+  armStoreTimer,
+  retainQueryProviderRetirement,
+  startQuery,
+} from "./query-request.ts";
 import {
   asWindow,
   createCaller,
@@ -39,10 +50,13 @@ import {
 } from "./query-progress.ts";
 import type { queryOptions } from "./query-options.ts";
 import { nativeTransferReadables } from "./registry.ts";
+import { createPhysicalCompletion } from "./retirement.ts";
 
 export interface ProgressCall {
   readonly entries: readonly QueryProgressCohortEntry<unknown, unknown>[];
   readonly assertCurrent: () => void;
+  readonly providerScope?: QueryProviderScope;
+  readonly admitStore?: (identity: object) => void;
   admitted(): void;
 }
 
@@ -53,14 +67,14 @@ interface QueryMemberRegistration {
 }
 
 const queryMembers = new WeakMap<object, QueryMemberRegistration>();
-const queryRuntimeByStore = new WeakMap<
-  object,
-  {
-    readonly runtime: StoreRuntime<unknown>;
-    readonly epoch: number;
-    readonly lifecycle: number;
-  }
->();
+
+interface QueryAcquisition {
+  readonly runtime: StoreRuntime<unknown>;
+  readonly epoch: number;
+  readonly lifecycle: number;
+}
+
+const queryRuntimeByStore = new WeakMap<object, QueryAcquisition>();
 const nativePromiseThen = Promise.prototype.then;
 
 export function registerQueryMember(member: object, registration: QueryMemberRegistration): void {
@@ -117,6 +131,17 @@ export function callQueryWithProgress<T, P>(
   entries: readonly QueryProgressCohortEntry<T, P>[],
   assertCurrent?: () => void,
 ): QueryStore<T, P> {
+  return acquireQueryWithProgress(member, args, entries, assertCurrent);
+}
+
+function acquireQueryWithProgress<T, P>(
+  member: object,
+  args: readonly unknown[],
+  entries: readonly QueryProgressCohortEntry<T, P>[],
+  assertCurrent?: () => void,
+  providerScope?: QueryProviderScope,
+  admitStore?: (identity: object) => void,
+): QueryStore<T, P> {
   const invoke = queryMemberRegistration(member)?.acquire;
 
   if (invoke === undefined) throw new TypeError("Expected a genuine query member.");
@@ -129,6 +154,8 @@ export function callQueryWithProgress<T, P>(
 
   return invoke(args, {
     entries: entries as readonly QueryProgressCohortEntry<unknown, unknown>[],
+    providerScope,
+    admitStore,
     assertCurrent() {
       const result: unknown = guard?.();
 
@@ -141,6 +168,116 @@ export function callQueryWithProgress<T, P>(
       guard = undefined;
     },
   }) as QueryStore<T, P>;
+}
+
+const queryStoreIdentities = new WeakMap<object, object>();
+
+/** @internal Match acquisitions without exposing the underlying value readable. */
+export function queryStoreIdentity(value: object): object {
+  let identity = queryStoreIdentities.get(value);
+
+  if (identity === undefined) {
+    identity = Object.freeze(Object.create(null) as object);
+    queryStoreIdentities.set(value, identity);
+  }
+
+  return identity;
+}
+
+/**
+ * Own the providers admitted through one acquired Query caller.
+ * @param member Query member of the original Graph.
+ * @param args Input and optional Store settings.
+ * @param entries Progress observers for the acquisition.
+ * @param assertCurrent Check that the acquisition is still allowed.
+ * @param admitStore Receives the same opaque identity as a scoped passive claim on this Store.
+ * Throw synchronously to refuse the acquisition before configuration or provider dispatch.
+ * @returns A one-use acquisition with a close operation and a promise for admitted work.
+ */
+export function prepareQueryProviderCall<I, T, P>(
+  member: (input: I, options?: StoreOptions<T>) => QueryStore<T, P>,
+  args: readonly [input: I, options?: StoreOptions<T>],
+  entries: readonly QueryProgressCohortEntry<T, P>[],
+  assertCurrent?: () => void,
+  admitStore?: (identity: object) => void,
+) {
+  return prepareQueryProviderWork((scope) =>
+    acquireQueryWithProgress(member, args, entries, assertCurrent, scope, admitStore),
+  );
+}
+
+/** Retain the actual providers selected by one live or delivered Query caller. @internal */
+export function prepareQueryProviderWork<Result>(acquire: (scope: QueryProviderScope) => Result) {
+  const completion = createPhysicalCompletion<void>();
+  const providers = new Set<QueryRequest>();
+  let used = false;
+  let acquiring = false;
+  let closed = false;
+  let removeCaller: (() => void) | undefined;
+  const finish = (): void => {
+    if (closed && !acquiring && providers.size === 0) completion.resolve();
+  };
+  const close = (): void => {
+    if (closed) return;
+    closed = true;
+    removeCaller?.();
+    removeCaller = undefined;
+    finish();
+  };
+  const providerScope: QueryProviderScope = {
+    close,
+    retired: completion.promise,
+    get closed() {
+      return closed;
+    },
+    connect(remove) {
+      if (closed) throw new AbortError("The Query caller has retired.");
+      removeCaller = remove;
+    },
+    retain(request) {
+      if (providers.has(request)) return;
+      providers.add(request);
+      retainQueryProviderRetirement(request, () => {
+        providers.delete(request);
+        finish();
+      });
+    },
+  };
+
+  return Object.freeze({
+    retired: completion.promise,
+    close,
+    acquire(): Result {
+      if (used || closed) throw new TypeError("The prepared Query acquisition cannot be reused.");
+      used = true;
+      acquiring = true;
+
+      try {
+        return acquire(providerScope);
+      } catch (cause) {
+        close();
+        throw cause;
+      } finally {
+        acquiring = false;
+        finish();
+      }
+    },
+  });
+}
+
+/** Associate a caller with the provider scope reserved before its acquisition. @internal */
+export function attachQueryProviderScope<T>(
+  caller: QueryCaller<T>,
+  scope: QueryProviderScope,
+): void {
+  scope.connect(() => {
+    const { runtime } = caller;
+    const position = runtime.callers.indexOf(caller);
+
+    if (position !== -1) runtime.callers.splice(position, 1);
+    if (runtime.source === caller) runtime.source = runtime.callers.at(-1);
+  });
+  caller.providerScope = scope;
 }
 
 /** Observe current progress and ordered events for a genuine query store. */
@@ -159,6 +296,115 @@ export interface QueryStoreLifetime {
   isCurrent(): boolean;
 }
 
+/** A snapshot of whether a query Store has committed a value, including `undefined`. */
+export type QueryCommitSnapshot<T> =
+  | { readonly hasValue: false }
+  | { readonly hasValue: true; readonly value: T };
+
+/**
+ * Observe the committed base of a genuine query Store without observing its
+ * displayed value. The observer receives the current snapshot immediately and
+ * then receives committed changes that pass the Store's equality function.
+ *
+ * The snapshot distinguishes no committed value from a committed `undefined`.
+ * Predictions do not produce notifications or run as a result of this
+ * observation. It does not activate the displayed Store or start a fetch.
+ * Observation ends when the Store incarnation is collected, reset, or disposed.
+ * Calling it with an already retired handle returns an unsubscribe without
+ * delivering a snapshot.
+ *
+ * @param store - The original query Store handle.
+ * @param observer - Synchronous callback receiving the current snapshot and
+ *   later committed changes.
+ * @returns An idempotent function that stops observation.
+ * @throws TypeError if the handle is not an Aeolia query Store or the observer
+ *   is not a function.
+ * @throws Lifecycle and callback failures synchronously, following the
+ *   underlying subscription behavior.
+ */
+export function observeQueryCommits<T, P>(
+  store: QueryStore<T, P>,
+  observer: (snapshot: QueryCommitSnapshot<T>) => void,
+): Unsubscribe {
+  const entry = queryRuntimeByStore.get(store);
+
+  if (entry === undefined) throw new TypeError("The value is not an Aeolia query store");
+
+  if (typeof observer !== "function")
+    throw new TypeError("Query commit observer must be a function");
+
+  const { runtime } = entry;
+  const lifetime = queryStoreLifetime(store);
+
+  if (!lifetime.isCurrent()) return () => undefined;
+
+  const state = runtime.graph.__runtime;
+  const snapshot = computed<QueryCommitSnapshot<T>>(
+    () => {
+      runtime.hasCommittedSignal.get();
+      if (!runtime.hasCommitted) return Object.freeze({ hasValue: false as const });
+      return Object.freeze({ hasValue: true as const, value: runtime.committed.get() as T });
+    },
+    {
+      equals: (a, b) => {
+        if (a.hasValue !== b.hasValue) return false;
+        if (!a.hasValue || !b.hasValue) return true;
+        return Object.is(a.value, b.value);
+      },
+      label: `query:${String(runtime.key)}:committed-observation`,
+    },
+  );
+
+  reactiveInternal.bindReadable(snapshot, {
+    graphId: state.graph.id,
+    reportFault: (fault) => graphFault(state, fault),
+  });
+
+  let stopped = false;
+  let stopSnapshot: Unsubscribe | undefined;
+  let stopLifetime: Unsubscribe | undefined;
+  let previousHasValue: boolean | undefined;
+  const stop = (): void => {
+    if (stopped) return;
+    stopped = true;
+    stopSnapshot?.();
+    stopLifetime?.();
+  };
+
+  try {
+    stopLifetime = subscribe(lifetime.active, (active) => {
+      if (!active) stop();
+    });
+
+    if (stopped) {
+      stopLifetime();
+      return stop;
+    }
+
+    stopSnapshot = subscribe(snapshot, (next) => {
+      if (stopped) return;
+
+      if (!lifetime.isCurrent()) {
+        stop();
+        return;
+      }
+
+      if (previousHasValue === true && !next.hasValue) {
+        stop();
+        return;
+      }
+
+      previousHasValue = next.hasValue;
+      observer(next);
+    });
+    if (stopped) stopSnapshot();
+    return stop;
+  } catch (error) {
+    stop();
+    throw error;
+  }
+}
+
 /**
  * Observe the lifetime of an actual query acquisition without retaining its value,
  * requesting a refresh, or acquiring a new Store.
@@ -172,15 +418,10 @@ export function queryStoreLifetime<T, P>(store: QueryStore<T, P>): QueryStoreLif
 
   if (entry === undefined) throw new TypeError("The value is not an Aeolia query store");
 
-  const { runtime, epoch, lifecycle } = entry;
+  const { runtime } = entry;
   const state = runtime.graph.__runtime;
 
-  const isCurrent = (): boolean =>
-    !state.disposed &&
-    !runtime.disposed &&
-    !runtime.dropped &&
-    state.resetEpoch === epoch &&
-    runtime.lifecycle.peek() === lifecycle;
+  const isCurrent = (): boolean => queryAcquisitionCurrent(entry);
 
   const active = computed(() => {
     state.resetVersion.get();
@@ -192,7 +433,81 @@ export function queryStoreLifetime<T, P>(store: QueryStore<T, P>): QueryStoreLif
   return Object.freeze({ active, isCurrent });
 }
 
+function queryAcquisitionCurrent({ runtime, epoch, lifecycle }: QueryAcquisition): boolean {
+  const state = runtime.graph.__runtime;
+
+  return (
+    !state.disposed &&
+    !runtime.disposed &&
+    !runtime.dropped &&
+    state.resetEpoch === epoch &&
+    runtime.lifecycle.peek() === lifecycle
+  );
+}
+
+interface ObservedQueryPublication {
+  /** Checks the accepted write, even if equality kept the previous value. */
+  isLatestWrite(): boolean;
+  /** Also requires that the Store retained the exact input. */
+  isCurrent(): boolean;
+}
+
+/** Whether this current genuine Query Store has a transferable committed base. @internal */
+export function queryStoreHasTransferBase(store: QueryStore<unknown, unknown>): boolean {
+  const entry = queryRuntimeByStore.get(store);
+
+  return (
+    entry !== undefined &&
+    queryAcquisitionCurrent(entry) &&
+    entry.runtime.snapshot &&
+    entry.runtime.hasCommitted
+  );
+}
+
+/** Write a Watch value only while its genuine Query Store and notification remain current. */
+export function publishObservedQueryValue<T, P>(
+  store: QueryStore<T, P>,
+  value: T,
+  eligible: () => boolean,
+): false | ObservedQueryPublication {
+  const entry = queryRuntimeByStore.get(store);
+
+  if (entry === undefined) throw new TypeError("The value is not an Aeolia query store");
+  const { runtime } = entry;
+  const state = runtime.graph.__runtime;
+  const isCurrent = (): boolean =>
+    queryAcquisitionCurrent(entry) &&
+    runtime.keyedKind === "query" &&
+    state.stores.get(String(runtime.key)) === runtime;
+  const mayPublish = (): boolean => isCurrent() && eligible() && isCurrent();
+
+  if (!mayPublish()) return false;
+  reactiveInternal.assertWritesAllowed(runtime.committed);
+  interact(state);
+  if (!mayPublish()) return false;
+
+  const write = reactiveInternal.prepareStateWrite(runtime.committed, value);
+
+  if (!mayPublish() || !write.current()) return false;
+
+  try {
+    reactiveInternal.batch(() => {
+      runtime.dropped = false;
+      write.publish();
+      finishCommittedPublication(runtime);
+    });
+  } finally {
+    armStoreTimer(runtime);
+  }
+
+  return Object.freeze({
+    isLatestWrite: () => isCurrent() && write.publishedCurrent(),
+    isCurrent: () => isCurrent() && write.publishedValueCurrent(),
+  });
+}
+
 export function addCaller<T>(runtime: StoreRuntime<T>, caller: QueryCaller<T>): void {
+  if (caller.providerScope?.closed) throw new AbortError("The Query caller has retired.");
   if (!runtime.callers.includes(caller)) runtime.callers.push(caller);
   runtime.dropped = false;
   touch(runtime);
@@ -216,6 +531,7 @@ export function readinessState<T>(
 
 export function ready<T>(runtime: StoreRuntime<T>, caller: QueryCaller<T>): Promise<T> {
   assertStoreOpen(runtime);
+  if (caller.providerScope?.closed) throw new AbortError("The Query caller has retired.");
 
   if (!runtime.callers.includes(caller)) {
     addCaller(runtime, caller);
@@ -319,6 +635,7 @@ export function revalidateQuery<T>(
   options?: { readonly abortSignal?: AbortSignal },
 ): Promise<void> {
   assertStoreOpen(runtime);
+  if (caller.providerScope?.closed) throw new AbortError("The Query caller has retired.");
 
   if (options !== undefined && !isCancellationOptions(options, () => assertStoreOpen(runtime)))
     throw new TypeError("Invalid query revalidation options.");
@@ -335,11 +652,7 @@ export function revalidateQuery<T>(
 export function queryReadableActivation<T>(runtime: StoreRuntime<T>): () => void {
   return () => {
     if (!runtime.refreshOnActivation || runtime.source === undefined) return;
-    const activeSource = runtime.source;
-    const activeCaller = runtime.callers.find(
-      (candidate) =>
-        candidate.query === activeSource.query && Object.is(candidate.input, activeSource.input),
-    );
+    const activeCaller = activeCallerForSource(runtime, runtime.source);
 
     if (activeCaller === undefined) return;
 
@@ -388,16 +701,25 @@ export function makeQueryStore<T, P = never>(
   const key = storeKey(keyValue);
   const runtime = getOrCreateStore(state, key) as StoreRuntime<T>;
 
+  if (progressCall?.admitStore) {
+    progressCall.admitStore(queryStoreIdentity(runtime.store.value));
+    assertCurrent();
+  }
+
   configureKeyedValue(runtime, query, options);
   assertCurrent();
   const abortSignal = options?.abortSignal;
 
   assertCurrent();
   const caller = createCaller(runtime, query, input, window, abortSignal);
+  const providerScope = progressCall?.providerScope;
+
+  if (providerScope !== undefined) attachQueryProviderScope(caller, providerScope);
 
   addCaller(runtime, caller);
+  if (providerScope?.closed) throw new AbortError("The Query caller has retired.");
   runtime.keyedKind = "query";
-  runtime.source = { query, input };
+  runtime.source = providerScope === undefined ? { query, input } : caller;
   runtime.onReadableActivation = queryReadableActivation(runtime);
   writeCallerStatus(caller);
   const status = caller.status;
@@ -431,6 +753,7 @@ export function makeQueryStore<T, P = never>(
     const callerAborted = caller.abortSignal?.aborted === true;
 
     assertStoreOpen(runtime);
+    if (providerScope?.closed) throw new AbortError("The Query caller has retired.");
 
     if (state.resetEpoch !== epoch)
       throw new AbortError("Query acquisition crossed a graph reset.");

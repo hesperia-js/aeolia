@@ -1,5 +1,9 @@
 import { expect, test } from "bun:test";
-import { releaseVersion, verifyPublishedPackage } from "../../scripts/ci/check-release.ts";
+import {
+  releaseAdvances,
+  releaseVersion,
+  verifyPublishedPackage,
+} from "../../scripts/ci/check-release.ts";
 
 test.each([
   ["1.0.0", "latest"],
@@ -23,6 +27,19 @@ test.each([
 ])("rejects an invalid or unsupported release version (%#)", (version) =>
   expect(() => releaseVersion(version)).toThrow(),
 );
+
+test("only the original build can advance to alpha.2 against SemVer order", () => {
+  const legacy = "1.0.0-alpha.1-build101320260219";
+  const next = "1.0.0-alpha.2";
+
+  expect(Bun.semver.order(next, legacy)).toBeLessThan(0);
+  expect(releaseAdvances(next, legacy)).toBe(true);
+  expect(releaseAdvances(next, "1.0.0-alpha.1-build101320260220")).toBe(false);
+  expect(releaseAdvances("1.0.0-alpha.3", legacy)).toBe(false);
+  expect(releaseAdvances(next, next)).toBe(false);
+  expect(releaseAdvances(next, "1.0.0-alpha.3")).toBe(false);
+  expect(releaseAdvances("1.0.0-alpha.3", next)).toBe(true);
+});
 
 test("a publication retry requires the same package, version, and archive bytes", () => {
   const metadata = { name: "aeolia", version: "1.0.0", dist: { integrity: "sha512-same" } };

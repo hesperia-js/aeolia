@@ -11,6 +11,7 @@ import {
   createQuery,
   createStore,
   createStream,
+  observeQueryCommits,
   queryOptions,
   subscribe,
   type AffectSpec,
@@ -21,9 +22,14 @@ import {
   type DefineContractInput,
   type FetchOptions,
   type Observer,
+  type QueryCommitSnapshot,
   withoutWrites,
 } from "aeolia";
 import { testBackend } from "aeolia/testing";
+import {
+  observeQueryCommits as observeContractQueryCommits,
+  type QueryCommitSnapshot as ContractQueryCommitSnapshot,
+} from "aeolia/contract";
 
 const backend = testBackend();
 const store = createStore({ name: "draft", initial: 0 });
@@ -160,6 +166,35 @@ function typecheckOnly(): void {
   void retirement;
   const declared = graph.api.store();
   const queried = graph.api.query({ id: "1" });
+
+  const absentQueryCommit: QueryCommitSnapshot<{ readonly id: string }> = { hasValue: false };
+  const undefinedQueryCommit: QueryCommitSnapshot<number | undefined> = {
+    hasValue: true,
+    value: undefined,
+  };
+  const stopQueryCommits = observeQueryCommits(queried, (commit) => {
+    if (commit.hasValue) {
+      const committed: { readonly id: string } = commit.value;
+
+      void committed;
+    }
+  });
+  const contractQueryCommit: ContractQueryCommitSnapshot<{ readonly id: string }> = {
+    hasValue: false,
+  };
+  const stopContractQueryCommits = observeContractQueryCommits(queried, (commit) => {
+    if (commit.hasValue) {
+      const committed: { readonly id: string } = commit.value;
+
+      void committed;
+    }
+  });
+
+  stopQueryCommits();
+  stopContractQueryCommits();
+  void absentQueryCommit;
+  void contractQueryCommit;
+  void undefinedQueryCommit;
 
   graph.api.query({ id: "2" }, undefined);
   const changed = graph.api.mutation({ id: "1" });

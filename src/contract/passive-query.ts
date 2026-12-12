@@ -6,8 +6,12 @@ import { touch } from "./collection.ts";
 import { assertGraphOpen, assertStoreOpen, graphFault } from "./faults.ts";
 import { storeKey } from "./identity.ts";
 import {
+  attachQueryProviderScope,
+  prepareQueryProviderCall,
+  prepareQueryProviderWork,
   queryError,
   queryMemberRegistration,
+  queryStoreIdentity,
   queryReadableActivation,
   ready,
   registerNativeQueryStore,
@@ -20,7 +24,11 @@ import { makeStore, observeStoreReadable, subscribeStore } from "./store.ts";
 import { configureKeyedValue } from "./store-state.ts";
 import { nextGeneration } from "./store-state.ts";
 import { asWindow, createCaller, statusFor } from "./status.ts";
-import { passiveStreamActivation, registerNativeStreamView } from "./stream.ts";
+import {
+  passiveStreamActivation,
+  registerNativeStreamView,
+  type OrdinaryStreamOpening,
+} from "./stream.ts";
 import { stagePositionedStoreRestore } from "./positioned-restore.ts";
 import { positionedMembers } from "./positioned-stream.ts";
 import type { ProjectionPolicy } from "./projection.ts";
@@ -35,6 +43,7 @@ import type {
   GraphProjection,
   GraphRuntimeState,
   QueryCaller,
+  QueryProviderScope,
   StoreRuntime,
   StreamSource,
 } from "./runtime.ts";
@@ -66,6 +75,21 @@ export interface PassiveTransferClaim<T, P = never, S extends Store<T> = QuerySt
   readonly [claimBrand]: true;
 }
 
+interface ScopedQueryClaim<T, P> extends PassiveTransferClaim<T, P> {
+  /**
+   * Compare by reference with another scoped claim or the identity supplied to
+   * prepareQueryProviderCall. This identifies the physical Store only.
+   */
+  readonly storeIdentity: object;
+  /** The lifetime of this caller's providers, independent of claim delivery. */
+  readonly provider: {
+    /** Stop this caller admitting new work. Other callers can keep using the Store. */
+    close(): void;
+    /** Resolves after close and settlement of all original providers this caller started or joined. */
+    readonly retired: Promise<void>;
+  };
+}
+
 interface PassiveFacet {
   readonly target: Computed<unknown>;
   readonly source: Readable<unknown>;
@@ -84,6 +108,7 @@ interface StoreClaimRecord<S extends Store<unknown>> {
 interface QueryClaimRecord extends StoreClaimRecord<QueryStore<unknown, unknown>> {
   readonly kind: "query";
   readonly caller: QueryCaller<unknown>;
+  readonly delivered: () => boolean;
   readonly options: StoreOptions<unknown> | undefined;
 }
 
@@ -153,6 +178,11 @@ const streamMembers = new WeakMap<
   {
     readonly state: GraphRuntimeState<any>;
     readonly definition: StreamDefinition<unknown, unknown, string>;
+    readonly acquireTerminal: (
+      input: unknown,
+      options: ValueOptions<unknown> | undefined,
+      observeOpening?: (opening: OrdinaryStreamOpening) => void,
+    ) => StreamStore<unknown>;
   }
 >();
 
@@ -283,8 +313,34 @@ export function registerStreamTransferMember(
   member: object,
   state: GraphRuntimeState<any>,
   definition: StreamDefinition<unknown, unknown, string>,
+  acquireTerminal: (
+    input: unknown,
+    options: ValueOptions<unknown> | undefined,
+    observeOpening?: (opening: OrdinaryStreamOpening) => void,
+  ) => StreamStore<unknown>,
 ): void {
-  streamMembers.set(member, { state, definition });
+  streamMembers.set(member, { state, definition, acquireTerminal });
+}
+
+/** Internal acquisition for the exact ordinary member of the requesting graph. */
+export function acquireTerminalStream<I, T>(
+  graph: Graph,
+  definition: StreamDefinition<I, T>,
+  member: object,
+  input: I,
+  options?: ValueOptions<T>,
+  observeOpening?: (opening: OrdinaryStreamOpening) => void,
+): StreamStore<T> {
+  const registration = streamMembers.get(member);
+
+  if (registration?.state.graph !== graph || registration.definition !== definition)
+    throw new TypeError("Terminal capture requires the genuine registered stream member");
+
+  return registration.acquireTerminal(
+    input,
+    options as ValueOptions<unknown> | undefined,
+    observeOpening,
+  ) as StreamStore<T>;
 }
 
 export function discardPendingStoreClaims(state: GraphRuntimeState<any>): void {
@@ -458,6 +514,24 @@ export function preparePassiveTransferClaim<I, T>(
   input: I,
   options?: ValueOptions<T>,
 ): PassiveTransferClaim<T, never, StreamStore<T>>;
+/**
+ * Prepare one Query caller and retain its scoped provider lifetime.
+ * @param graph The receiving Graph.
+ * @param member The Graph's original Query member.
+ * @param input Input used for this claim's single key evaluation.
+ * @param options Store settings for the caller.
+ * @param transfer Opt in to physical Store comparison and scoped provider retirement.
+ * @returns The original dormant claim. Discard an unpublished claim or close
+ * its provider after use. Closing before publication prevents publication.
+ * @throws If the member does not belong to the Graph or preparation fails.
+ */
+export function preparePassiveTransferClaim<I, T, P>(
+  graph: Graph,
+  member: (input: I, options?: StoreOptions<T>) => QueryStore<T, P>,
+  input: I,
+  options: StoreOptions<T> | undefined,
+  transfer: { readonly scopedProvider: true },
+): ScopedQueryClaim<T, P>;
 export function preparePassiveTransferClaim<I, T, P>(
   graph: Graph,
   member: (input: I, options?: StoreOptions<T>) => QueryStore<T, P>,
@@ -469,12 +543,92 @@ export function preparePassiveTransferClaim(
   member: object,
   input?: unknown,
   options?: unknown,
-  positioned?: PositionedTransferInput<
-    unknown,
-    unknown,
-    unknown,
-    readonly ProjectionPolicy<unknown, any>[]
-  >,
+  transfer?:
+    | PositionedTransferInput<unknown, unknown, unknown, readonly ProjectionPolicy<unknown, any>[]>
+    | { readonly scopedProvider: true },
+): PassiveTransferClaim<unknown, unknown, Store<unknown>> {
+  if (transfer === undefined) return prepareStoreClaim(graph, member, input, options, undefined);
+
+  if (queryMemberRegistration(member)?.state.graph !== graph)
+    return prepareStoreClaim(
+      graph,
+      member,
+      input,
+      options,
+      transfer as Parameters<typeof preparePositionedClaim>[4],
+    );
+
+  if ((transfer as { readonly scopedProvider?: unknown }).scopedProvider !== true)
+    throw new TypeError("Invalid Query transfer options");
+
+  return prepareQueryProviderWork((scope) =>
+    prepareStoreClaim(graph, member, input, options, undefined, scope),
+  ).acquire();
+}
+
+/**
+ * Reserve provider retirement before preparing the genuine receiver Query claim.
+ * The claim's retirement still tracks preparation and delivery or discard.
+ * Close revokes provider admission. The holder discards any unpublished claim separately.
+ * @internal
+ */
+export function preparePassiveQueryProviderCall<I, T, P>(
+  graph: Graph,
+  member: (input: I, options?: StoreOptions<T>) => QueryStore<T, P>,
+  input: I,
+  options?: StoreOptions<T>,
+  admitStore?: (identity: object) => void,
+) {
+  let claim: PassiveTransferClaim<T, P> | undefined;
+  const provider = prepareQueryProviderWork((scope) => {
+    claim = prepareStoreClaim(
+      graph,
+      member,
+      input,
+      options,
+      undefined,
+      scope,
+      admitStore,
+    ) as PassiveTransferClaim<T, P>;
+
+    return claim;
+  });
+
+  return Object.freeze({
+    ...provider,
+    prepareRecovery(assertCurrent: () => void) {
+      const record = claim && claims.get(claim);
+
+      if (record?.kind !== "query" || !record.delivered())
+        throw new TypeError("Query recovery requires the original delivered passive claim");
+
+      const check = (): void => {
+        assertCurrent();
+
+        if (record.caller.providerScope?.closed)
+          throw new TypeError("The original passive Query caller has retired");
+      };
+
+      check();
+
+      return prepareQueryProviderCall(member, [input, options], [], check, (identity) => {
+        if (identity !== queryStoreIdentity(record.runtime.store.value))
+          throw new TypeError("Query recovery changed the authenticated passive Store");
+      });
+    },
+  });
+}
+
+function prepareStoreClaim(
+  graph: Graph,
+  member: object,
+  input: unknown,
+  options: unknown,
+  positioned:
+    | PositionedTransferInput<unknown, unknown, unknown, readonly ProjectionPolicy<unknown, any>[]>
+    | undefined,
+  providerScope?: QueryProviderScope,
+  admitStore?: (identity: object) => void,
 ): PassiveTransferClaim<unknown, unknown, Store<unknown>> {
   if (positioned !== undefined)
     return preparePositionedClaim(
@@ -490,7 +644,11 @@ export function preparePassiveTransferClaim(
   const stream = streamMembers.get(member);
   const state = registration?.state ?? declared?.state ?? stream?.state;
 
-  if (state === undefined || state.graph !== graph)
+  if (
+    state === undefined ||
+    state.graph !== graph ||
+    (providerScope !== undefined && registration === undefined)
+  )
     throw new TypeError("Passive transfer requires a genuine Store member of the target graph");
 
   if (declared !== undefined && (input !== undefined || options !== undefined))
@@ -541,6 +699,14 @@ export function preparePassiveTransferClaim(
     )
       throw new TypeError("Passive claim would replace a different native Store");
 
+    if (admitStore !== undefined) {
+      admitStore(queryStoreIdentity(runtime.store.value));
+      recheck();
+
+      if (!reservation.current() || providerScope?.closed)
+        throw new TypeError("Passive Store admission changed during preparation");
+    }
+
     const caller =
       registration === undefined
         ? undefined
@@ -551,6 +717,10 @@ export function preparePassiveTransferClaim(
             asWindow(supplied?.revalidateAfterMs, registration.query.revalidateAfterMs),
             supplied?.abortSignal,
           );
+
+    if (caller !== undefined && providerScope !== undefined)
+      attachQueryProviderScope(caller, providerScope);
+
     const existingSource = runtime.streamSource;
 
     if (
@@ -603,6 +773,7 @@ export function preparePassiveTransferClaim(
     const discard = (): void => {
       if (phase !== "prepared") return;
       phase = "discarded";
+      providerScope?.close();
       finish();
     };
     const isPublished = (): boolean => phase === "published" || phase === "delivered";
@@ -616,6 +787,7 @@ export function preparePassiveTransferClaim(
     const facets = query?.facets ?? streaming?.facets ?? declaredView!.facets;
     const current = (): boolean =>
       phase === "prepared" &&
+      providerScope?.closed !== true &&
       !state.disposed &&
       state.resetEpoch === epoch &&
       reservation.current() &&
@@ -646,6 +818,12 @@ export function preparePassiveTransferClaim(
       store,
       discard,
       retired: completion.promise,
+      ...(providerScope === undefined
+        ? {}
+        : {
+            storeIdentity: queryStoreIdentity(runtime.store.value),
+            provider: Object.freeze({ close: providerScope.close, retired: providerScope.retired }),
+          }),
     }) as unknown as PassiveTransferClaim<unknown, unknown, Store<unknown>>;
 
     const record = {
@@ -661,9 +839,11 @@ export function preparePassiveTransferClaim(
 
         try {
           if (!runtime.disposed && !state.disposed && caller !== undefined) {
-            registerNativeQueryStore(query!.store, runtime, caller);
-            observeStoreReadable(runtime, caller.status, { armsFreshness: true });
-            observeStoreReadable(runtime, caller.pending, { armsFreshness: true });
+            if (providerScope?.closed !== true) {
+              registerNativeQueryStore(query!.store, runtime, caller);
+              observeStoreReadable(runtime, caller.status, { armsFreshness: true });
+              observeStoreReadable(runtime, caller.pending, { armsFreshness: true });
+            }
           } else if (!runtime.disposed && !state.disposed && streaming !== undefined) {
             registerNativeStreamView(streaming.store, runtime);
             observeStoreReadable(runtime, streaming.store.status);
@@ -681,7 +861,14 @@ export function preparePassiveTransferClaim(
     claims.set(
       claim,
       caller !== undefined
-        ? { ...record, kind: "query", store: query!.store, caller, options: supplied }
+        ? {
+            ...record,
+            kind: "query",
+            store: query!.store,
+            caller,
+            delivered: () => phase === "delivered",
+            options: supplied,
+          }
         : source !== undefined
           ? { ...record, kind: "stream", store: streaming!.store, source, options: streamOptions }
           : { ...record, kind: "store", store },
@@ -888,6 +1075,7 @@ export function preparePassiveTransferPublication(
         nativeWrites.push(
           asWrite(runtime.committed, landing.value),
           asWrite(runtime.presence, true),
+          asWrite(runtime.hasCommittedSignal, true),
         );
       } else if (
         !planned.hasCommitted &&
@@ -900,6 +1088,7 @@ export function preparePassiveTransferPublication(
         nativeWrites.push(
           asWrite(runtime.committed, planned.initial),
           asWrite(runtime.presence, true),
+          asWrite(runtime.hasCommittedSignal, true),
         );
       }
 
@@ -909,7 +1098,8 @@ export function preparePassiveTransferPublication(
       if (last !== undefined) {
         planned.keyedKind = "query";
         planned.callers = [...priorCallers, ...participatingQueries.map((record) => record.caller)];
-        planned.source = { query: last.query, input: last.input };
+        planned.source =
+          last.providerScope === undefined ? { query: last.query, input: last.input } : last;
         planned.onReadableActivation = queryReadableActivation(runtime);
       }
 
@@ -1010,6 +1200,10 @@ export function preparePassiveTransferPublication(
   const commit = Object.freeze({
     publish() {
       if (phase !== "sealed") throw new TypeError("Expected the sealed passive query publication");
+
+      if (records.some((record) => record.kind === "query" && record.caller.providerScope?.closed))
+        throw new TypeError("A scoped Query caller retired before passive publication");
+
       phase = "published";
       prepared.publish();
 

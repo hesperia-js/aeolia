@@ -3,6 +3,7 @@ import {
   createGraph,
   defineContract,
   observeQueryProgress,
+  preparePassiveTransferClaim,
   signal,
   subscribe,
 } from "aeolia";
@@ -11,6 +12,8 @@ import {
   callQueryWithProgress,
   createMutation,
   createQuery,
+  prepareQueryProviderCall,
+  publishObservedQueryValue,
   queryStoreLifetime,
 } from "aeolia/contract";
 import { computed, subscribe as subscribeSignal } from "aeolia/reactive";
@@ -31,6 +34,74 @@ export async function verifyConsumer() {
     check(JSON.stringify(signalValues) === "[4,6]", "Cross-entry signal propagation failed");
   } finally {
     stopSignal();
+  }
+
+  let resolveProvider;
+  const provider = new Promise((resolve) => {
+    resolveProvider = resolve;
+  });
+  const heldQuery = createQuery({
+    name: "packed-adapter-query",
+    key: (id) => `adapter/${id}`,
+    fetch: () => provider,
+  });
+  const adapterGraph = createGraph({
+    contract: defineContract({ namespace: "packed-adapter", operations: { heldQuery } }),
+  });
+  let admitted;
+  const caller = prepareQueryProviderCall(
+    adapterGraph.api.heldQuery,
+    ["one"],
+    [],
+    undefined,
+    (identity) => {
+      admitted = identity;
+    },
+  );
+  let stopAdapter;
+
+  try {
+    const store = caller.acquire();
+    const pending = preparePassiveTransferClaim(
+      adapterGraph,
+      adapterGraph.api.heldQuery,
+      "one",
+      undefined,
+      { scopedProvider: true },
+    );
+
+    check(admitted && pending.storeIdentity === admitted, "Cross-entry Query identity changed");
+    pending.discard();
+    await Promise.all([pending.retired, pending.provider.retired]);
+    const values = [];
+
+    stopAdapter = subscribe(store.value, (value) => values.push(value));
+    check(
+      publishObservedQueryValue(store, "denied", () => false) === false,
+      "An ineligible adapter publication was accepted",
+    );
+    check(!values.includes("denied"), "An ineligible adapter publication notified subscribers");
+
+    const publication = publishObservedQueryValue(store, "observed", () => true);
+
+    check(publication && publication.isCurrent(), "The adapter publication was not current");
+    check(values.at(-1) === "observed", "The adapter publication did not notify subscribers");
+    caller.close();
+    let retired = false;
+
+    void caller.retired.then(() => {
+      retired = true;
+    });
+    await Promise.resolve();
+    check(!retired, "The adapter caller retired before its original provider settled");
+    resolveProvider("provider result");
+    await caller.retired;
+    check(retired, "The adapter caller did not join its original provider");
+  } finally {
+    stopAdapter?.();
+    caller.close();
+    resolveProvider("cleanup");
+    adapterGraph.dispose();
   }
 
   const backend = testBackend();

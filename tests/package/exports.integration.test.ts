@@ -61,6 +61,7 @@ test("the published entry point resolves to the built ESM artifact", async () =>
     "defineContract",
     "isPositionedStoreCheckpointCurrent",
     "normalizeOperationArguments",
+    "observeQueryCommits",
     "observeQueryProgress",
     "onFault",
     "positionedFoldReceipt",
@@ -85,7 +86,7 @@ test("the published entry point resolves to the built ESM artifact", async () =>
 
   expect(doubled.get()).toBe(4);
 
-  for (const [subpath, names] of [
+  for (const [subpath, names, subpathOnlyNames] of [
     [
       "contract",
       [
@@ -103,6 +104,7 @@ test("the published entry point resolves to the built ESM artifact", async () =>
         "isPositionedStoreCheckpointCurrent",
         "project",
         "normalizeOperationArguments",
+        "observeQueryCommits",
         "observeQueryProgress",
         "positionedFoldReceipt",
         "preparePositionedStoreRestore",
@@ -110,12 +112,14 @@ test("the published entry point resolves to the built ESM artifact", async () =>
         "queryStoreLifetime",
         "storeKey",
       ],
+      ["prepareQueryProviderCall", "publishObservedQueryValue"],
     ],
   ] as const) {
     const subsystem = await import(`${packageName}/${subpath}`);
 
-    expect(Object.keys(subsystem).sort()).toEqual([...names].sort());
+    expect(Object.keys(subsystem).sort()).toEqual([...names, ...subpathOnlyNames].sort());
     for (const name of names) expect(subsystem[name]).toBe(publicApi[name]);
+    for (const name of subpathOnlyNames) expect(typeof subsystem[name]).toBe("function");
   }
 
   const reactivePackageName = `${packageName}/reactive`;

@@ -161,6 +161,7 @@ function adoptRealmEntries(graph: Graph, entries: readonly RealmAdoptionEntry[])
       runtime.errorCell.set(undefined);
       write.publish();
       runtime.presence.set(true);
+      runtime.hasCommittedSignal.set(true);
     }
 
     for (const { runtime } of rows) {
@@ -271,7 +272,12 @@ function buildApi<C extends Contract>(state: GraphRuntimeState<C>, tree: Operati
 
         if (value.kind === "positioned-stream")
           positionedMembers.set(member, { state, definition: value });
-        else registerStreamTransferMember(member, state, value);
+        else
+          registerStreamTransferMember(member, state, value, (input, options, observeOpening) =>
+            graphAcquisition(state, () =>
+              streamMember(state, value, input, options, member, true, observeOpening),
+            ),
+          );
 
         api[property] = member;
       }
@@ -364,9 +370,44 @@ function cancelPending<C extends Contract>(state: GraphRuntimeState<C>, reason?:
     throw new AggregateError(failures, "Several graph cancellation operations failed");
 }
 
+/** Register revocation work on the genuine Graph before it starts disposal. */
+export function observeGraphDisposal(graph: Graph, onDisposal: () => void): Unsubscribe {
+  const state = graphRuntimeByGraph.get(graph);
+
+  if (state === undefined) throw new TypeError("Disposal observation requires an Aeolia Graph");
+  assertGraphOpen(state);
+  const observers = (state.disposalObservers ??= new Set());
+  const registration = (): void => onDisposal();
+
+  observers.add(registration);
+
+  return () => {
+    observers.delete(registration);
+  };
+}
+
+function notifyGraphDisposal(state: GraphRuntimeState<any>): void {
+  const observers = state.disposalObservers;
+
+  state.disposalObservers = undefined;
+  if (observers === undefined) return;
+
+  for (const observer of observers) {
+    observers.delete(observer);
+
+    try {
+      physicalCleanup(state.retirement, observer);
+    } catch (cause) {
+      reportContinuationError(state, cause);
+    }
+  }
+}
+
 function* disposalSteps<C extends Contract>(
   state: GraphRuntimeState<C>,
 ): Generator<() => void, void, void> {
+  if (state.disposalObservers !== undefined) yield () => notifyGraphDisposal(state);
+
   yield () => discardPendingStoreClaims(state);
 
   if (state.resetOperation !== undefined) {

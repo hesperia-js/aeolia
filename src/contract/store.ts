@@ -146,6 +146,9 @@ export function makeStore<T>(
     label: `store:${String(key)}:committed`,
     equals: (a, b) => storeEquals(runtime, a, b),
   });
+  const hasCommittedSignal = signal(definition != null, {
+    label: `store:${String(key)}:has-committed`,
+  });
   const predictionStack = signal<readonly Prediction<T>[]>([], {
     label: `store:${String(key)}:predictions`,
   });
@@ -230,6 +233,7 @@ export function makeStore<T>(
     key,
     store,
     committed,
+    hasCommittedSignal,
     predictionStack,
     presence,
     value: folded,
@@ -272,6 +276,7 @@ export function makeStore<T>(
 
   for (const readable of [
     committed,
+    hasCommittedSignal,
     predictionStack,
     presence,
     folded,

@@ -422,6 +422,7 @@ export function stagePositionedStoreRestore<
           runtime.hasCommitted = hasBase;
           runtime.dropped = false;
           runtime.presence.set(hasBase);
+          runtime.hasCommittedSignal.set(hasBase);
           if (!detached) touch(runtime);
         });
       }
