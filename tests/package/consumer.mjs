@@ -3,6 +3,7 @@ import {
   createGraph,
   defineContract,
   observeQueryProgress,
+  preparePassiveTransferClaim,
   signal,
   subscribe,
 } from "aeolia";
@@ -47,11 +48,31 @@ export async function verifyConsumer() {
   const adapterGraph = createGraph({
     contract: defineContract({ namespace: "packed-adapter", operations: { heldQuery } }),
   });
-  const caller = prepareQueryProviderCall(adapterGraph.api.heldQuery, ["one"], []);
+  let admitted;
+  const caller = prepareQueryProviderCall(
+    adapterGraph.api.heldQuery,
+    ["one"],
+    [],
+    undefined,
+    (identity) => {
+      admitted = identity;
+    },
+  );
   let stopAdapter;
 
   try {
     const store = caller.acquire();
+    const pending = preparePassiveTransferClaim(
+      adapterGraph,
+      adapterGraph.api.heldQuery,
+      "one",
+      undefined,
+      { scopedProvider: true },
+    );
+
+    check(admitted && pending.storeIdentity === admitted, "Cross-entry Query identity changed");
+    pending.discard();
+    await Promise.all([pending.retired, pending.provider.retired]);
     const values = [];
 
     stopAdapter = subscribe(store.value, (value) => values.push(value));

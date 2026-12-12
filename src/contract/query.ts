@@ -170,7 +170,30 @@ function acquireQueryWithProgress<T, P>(
   }) as QueryStore<T, P>;
 }
 
-/** Own the providers admitted through one acquired Query caller. */
+const queryStoreIdentities = new WeakMap<object, object>();
+
+/** @internal Match acquisitions without exposing the underlying value readable. */
+export function queryStoreIdentity(value: object): object {
+  let identity = queryStoreIdentities.get(value);
+
+  if (identity === undefined) {
+    identity = Object.freeze(Object.create(null) as object);
+    queryStoreIdentities.set(value, identity);
+  }
+
+  return identity;
+}
+
+/**
+ * Own the providers admitted through one acquired Query caller.
+ * @param member Query member of the original Graph.
+ * @param args Input and optional Store settings.
+ * @param entries Progress observers for the acquisition.
+ * @param assertCurrent Check that the acquisition is still allowed.
+ * @param admitStore Receives the same opaque identity as a scoped passive claim on this Store.
+ * Throw synchronously to refuse the acquisition before configuration or provider dispatch.
+ * @returns A one-use acquisition with a close operation and a promise for admitted work.
+ */
 export function prepareQueryProviderCall<I, T, P>(
   member: (input: I, options?: StoreOptions<T>) => QueryStore<T, P>,
   args: readonly [input: I, options?: StoreOptions<T>],
@@ -202,6 +225,8 @@ export function prepareQueryProviderWork<Result>(acquire: (scope: QueryProviderS
     finish();
   };
   const providerScope: QueryProviderScope = {
+    close,
+    retired: completion.promise,
     get closed() {
       return closed;
     },
@@ -677,7 +702,7 @@ export function makeQueryStore<T, P = never>(
   const runtime = getOrCreateStore(state, key) as StoreRuntime<T>;
 
   if (progressCall?.admitStore) {
-    progressCall.admitStore(runtime.store.value);
+    progressCall.admitStore(queryStoreIdentity(runtime.store.value));
     assertCurrent();
   }
 

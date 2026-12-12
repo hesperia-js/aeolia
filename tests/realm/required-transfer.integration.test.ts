@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "bun:test";
+import { prepareQueryProviderCall } from "../../src/contract/index.ts";
 import { preparePassiveQueryProviderCall } from "../../src/contract/passive-query.ts";
 import { queryStoreHasTransferBase } from "../../src/contract/query.ts";
 import {
@@ -304,15 +305,22 @@ test("adopts required query caches with local precedence and ordered publication
 test("a delivered passive Query scope joins its original provider without closing a sibling", async () => {
   const held = Promise.withResolvers<number>();
   const started = Promise.withResolvers<void>();
+  const scopedInput = { key: "held" };
+  const scopedHeld = Promise.withResolvers<number>();
+  let scopedKeys = 0;
   const calls: string[] = [];
   const query = createQuery<{ key: string }, number, string>({
     name: "passive-provider-scope",
     snapshot: true,
-    key: (input) => input.key,
+    key(input) {
+      if (input === scopedInput) scopedKeys++;
+      return input.key;
+    },
     fetch(input) {
       calls.push(input.key);
 
       if (input.key === "held") {
+        if (input === scopedInput) return scopedHeld.promise;
         started.resolve();
         return held.promise;
       }
@@ -371,7 +379,7 @@ test("a delivered passive Query scope joins its original provider without closin
     );
     assert.equal(image.callers.length, 1);
 
-    function stage(claim: PassiveTransferClaim<number>) {
+    function stage(claim: PassiveTransferClaim<number>, targetGraph = receiver) {
       const sources: RequiredTransferAdoptionOptions["sources"][number][] = [
         ...image.stores.map(({ slot }) => ({ slot, claim })),
         ...image.callers.map(({ slot }) => ({ slot, claim })),
@@ -393,7 +401,7 @@ test("a delivered passive Query scope joins its original provider without closin
 
       assert.equal(reactive.length, 2);
       return prepareRequiredTransferAdoption(image, {
-        graphs: [receiver],
+        graphs: [targetGraph],
         sources,
         codec,
         reactive,
@@ -401,8 +409,16 @@ test("a delivered passive Query scope joins its original provider without closin
       });
     }
 
-    const revoked = preparePassiveQueryProviderCall(receiver, receiver.api.query, input);
-    const revokedClaim = revoked.acquire();
+    const revokedClaim = preparePassiveTransferClaim(
+      receiver,
+      receiver.api.query,
+      input,
+      undefined,
+      {
+        scopedProvider: true,
+      },
+    );
+    const revoked = revokedClaim.provider;
 
     try {
       const refused = stage(revokedClaim).seal();
@@ -417,6 +433,100 @@ test("a delivered passive Query scope joins its original provider without closin
       revoked.close();
       await revokedClaim.retired;
       await revoked.retired;
+    }
+
+    const collision = createGraph({ contract });
+    const cold = preparePassiveTransferClaim(collision, collision.api.query, input, undefined, {
+      scopedProvider: true,
+    });
+    let liveIdentity: object | undefined;
+    const liveCaller = prepareQueryProviderCall(
+      collision.api.query,
+      [input, { initial: 2 }],
+      [],
+      undefined,
+      (identity) => {
+        liveIdentity = identity;
+      },
+    );
+
+    try {
+      const plan = stage(cold, collision);
+      const live = liveCaller.acquire();
+
+      assert.ok(liveIdentity);
+      assert.notEqual(cold.storeIdentity, liveIdentity);
+      assert.equal(plan.seal(), undefined);
+      plan.discard();
+      await Promise.all([plan.retired, cold.provider.retired]);
+      assert.equal(live.value.get(), 2);
+    } finally {
+      cold.discard();
+      liveCaller.close();
+      await Promise.all([cold.retired, cold.provider.retired, liveCaller.retired]);
+      collision.dispose();
+    }
+
+    const other = createGraph({ contract });
+    const transfer = { scopedProvider: true, policies: [] } as const;
+    const local = preparePassiveTransferClaim(
+      other,
+      other.api.query,
+      scopedInput,
+      undefined,
+      transfer,
+    );
+    const peer = preparePassiveTransferClaim(other, other.api.query, input, undefined, {
+      scopedProvider: true,
+    });
+    const sibling = prepareQueryProviderCall(other.api.query, [input], [], undefined, (identity) =>
+      assert.equal(identity, local.storeIdentity),
+    );
+    let providerDone = false;
+
+    try {
+      assert.equal(local.storeIdentity, peer.storeIdentity);
+      assert.notEqual(local.storeIdentity, revokedClaim.storeIdentity);
+      assert.throws(() => local.store.value.get(), /dormant/);
+      peer.discard();
+      await Promise.all([peer.retired, peer.provider.retired]);
+
+      const adoption = stage(local, other);
+      const cut = adoption.seal();
+
+      assert.ok(cut);
+      cut.publish();
+      cut.notifications.deliver();
+      await Promise.all([adoption.retired, local.retired]);
+      const live = sibling.acquire();
+
+      assert.equal(live.value.get(), 1);
+      assert.deepEqual(calls, []);
+      const refresh = local.store.revalidate();
+
+      assert.equal(scopedKeys, 1);
+      assert.deepEqual(calls, ["held"]);
+      local.provider.close();
+      local.provider.close();
+      void local.provider.retired.then(() => {
+        providerDone = true;
+      });
+      await Promise.resolve();
+      assert.equal(providerDone, false);
+      assert.throws(() => local.store.revalidate(), /caller has retired/);
+      assert.equal(live.value.get(), 1);
+      assert.deepEqual(calls, ["held"]);
+      scopedHeld.resolve(9);
+      await Promise.all([refresh, local.provider.retired]);
+      assert.equal(providerDone, true);
+      assert.equal(live.value.get(), 9);
+    } finally {
+      scopedHeld.resolve(9);
+      sibling.close();
+      peer.discard();
+      local.discard();
+      local.provider.close();
+      other.dispose();
     }
 
     const claim = scope.acquire();
@@ -438,7 +548,7 @@ test("a delivered passive Query scope joins its original provider without closin
 
     assert.throws(() => redirected.acquire(), /changed the authenticated passive Store/);
     await redirected.retired;
-    assert.deepEqual(calls, []);
+    assert.deepEqual(calls, ["held"]);
     input.key = "held";
     const recovered = scope.prepareRecovery(() => {});
     const recoveredStore = recovered.acquire();
@@ -455,13 +565,13 @@ test("a delivered passive Query scope joins its original provider without closin
     await Promise.resolve();
     assert.equal(retired, false);
     assert.equal(await receiver.api.query({ key: "sibling" }).ready, 7);
-    assert.deepEqual(calls, ["held", "sibling"]);
+    assert.deepEqual(calls, ["held", "held", "sibling"]);
     assert.equal(retired, false);
     held.resolve(9);
     await refresh;
     await retiredOutcome;
     assert.equal(retired, true);
-    assert.deepEqual(calls, ["held", "sibling"]);
+    assert.deepEqual(calls, ["held", "held", "sibling"]);
   } finally {
     held.resolve(9);
     scope.close();

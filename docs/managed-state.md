@@ -121,6 +121,21 @@ Use `subscribe(item.value, observer)` for ongoing value delivery. Readiness
 and subscription are independent: one waits for the ready state, while the
 other observes the store's visible value, including optimistic predictions.
 
+Adapters resuming a Query can pass `{ scopedProvider: true }` as the fifth
+argument to `preparePassiveTransferClaim(graph, member, input, options, transfer)`.
+Compare the returned `storeIdentity` by reference with another scoped claim or
+with the identity passed to `prepareQueryProviderCall` during live admission.
+This opaque object identifies one physical Store. Matching keys alone do not
+establish that a live call and a dormant claim selected the same Store.
+The identity does not permit reading the Store or prove the claim is current.
+
+Discard an unpublished claim with `claim.discard()`. This closes its scoped
+provider. For a delivered claim, call `claim.provider.close()` when the view
+ends. Close prevents further admissions for that caller, including explicit
+revalidation. It leaves siblings active. Await `claim.provider.retired` to join
+original provider work already admitted for that caller, including work it
+joined. The separate `claim.retired` promise tracks delivery or discard.
+
 To receive values only once a query or stream store has data, pass the store itself:
 
 ```ts

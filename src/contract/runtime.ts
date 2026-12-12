@@ -50,6 +50,8 @@ export interface QueryCaller<T> extends QuerySource<T> {
 }
 
 export interface QueryProviderScope {
+  readonly retired: Promise<void>;
+  close(): void;
   readonly closed: boolean;
   connect(removeCaller: () => void): void;
   retain(request: QueryRequest): void;
