@@ -11,6 +11,7 @@ import {
   createQuery,
   createStore,
   createStream,
+  observeQueryCommits,
   queryOptions,
   subscribe,
   type AffectSpec,
@@ -19,11 +20,19 @@ import {
   type CreateStoreInput,
   type CreateStreamInput,
   type DefineContractInput,
+  type Graph,
   type FetchOptions,
   type Observer,
+  type QueryCommitSnapshot,
+  type RequiredTransferCaptureOptions,
+  type RequiredTransferAdoptionOptions,
   withoutWrites,
 } from "aeolia";
 import { testBackend } from "aeolia/testing";
+import {
+  observeQueryCommits as observeContractQueryCommits,
+  type QueryCommitSnapshot as ContractQueryCommitSnapshot,
+} from "aeolia/contract";
 
 const backend = testBackend();
 const store = createStore({ name: "draft", initial: 0 });
@@ -118,6 +127,12 @@ const collidingContract = defineContract({
   operations: { collidingStore, collidingQuery },
 });
 
+interface AdapterGraph extends Graph<typeof contract> {
+  readonly provider: object;
+}
+
+declare const adapterGraph: AdapterGraph;
+
 function typecheckOnly(): void {
   const signalOptions: Signal.SignalOptions<number> = {
     [Signal.subtle.watched]() {
@@ -155,11 +170,48 @@ function typecheckOnly(): void {
   const erasedAffectSpec: AffectSpec<{ readonly id: string }, unknown, unknown> =
     mutation.affects[0]!;
   const graph = createGraph({ contract });
+  const inputs = [adapterGraph, createGraph({ contract: widenedContract })] as const;
+
+  inputs satisfies RequiredTransferCaptureOptions["graphs"];
+  inputs satisfies RequiredTransferAdoptionOptions["graphs"];
+  // @ts-expect-error A Graph's API alone is not a transfer participant.
+  [graph.api] satisfies RequiredTransferCaptureOptions["graphs"];
+  // @ts-expect-error Transfer does not make the query input optional.
+  adapterGraph.api.query();
   const retirement: Promise<void> = graph.retire();
 
   void retirement;
   const declared = graph.api.store();
   const queried = graph.api.query({ id: "1" });
+
+  const absentQueryCommit: QueryCommitSnapshot<{ readonly id: string }> = { hasValue: false };
+  const undefinedQueryCommit: QueryCommitSnapshot<number | undefined> = {
+    hasValue: true,
+    value: undefined,
+  };
+  const stopQueryCommits = observeQueryCommits(queried, (commit) => {
+    if (commit.hasValue) {
+      const committed: { readonly id: string } = commit.value;
+
+      void committed;
+    }
+  });
+  const contractQueryCommit: ContractQueryCommitSnapshot<{ readonly id: string }> = {
+    hasValue: false,
+  };
+  const stopContractQueryCommits = observeContractQueryCommits(queried, (commit) => {
+    if (commit.hasValue) {
+      const committed: { readonly id: string } = commit.value;
+
+      void committed;
+    }
+  });
+
+  stopQueryCommits();
+  stopContractQueryCommits();
+  void absentQueryCommit;
+  void contractQueryCommit;
+  void undefinedQueryCommit;
 
   graph.api.query({ id: "2" }, undefined);
   const changed = graph.api.mutation({ id: "1" });

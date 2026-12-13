@@ -139,7 +139,8 @@ export function createStream<I, T, K extends string>(
 /**
  * Binds a mutation effect to a query definition.
  *
- * @param query - Query whose keyed store the effect targets.
+ * @param query - Query whose keyed store the effect targets. A progress reporter does not
+ * change the input selected by the effect or the completed value it predicts.
  * @param spec - Input selector, settled behavior, and optional prediction.
  * @returns A shallow-frozen effect declaration.
  * @throws TypeError if the target or effect fields are malformed.
@@ -159,12 +160,12 @@ export function createStream<I, T, K extends string>(
  * });
  * ```
  */
-export function affects<MI, QI, T>(
-  query: QueryDefinition<QI, T>,
+export function affects<MI, QI, T, P = never>(
+  query: QueryDefinition<QI, T, string, P>,
   spec: AffectSpec<MI, NoInfer<QI>, T>,
 ): Affected<MI>;
-export function affects<MI, QI, T>(
-  query: QueryDefinition<QI, T>,
+export function affects<MI, QI, T, P = never>(
+  query: QueryDefinition<QI, T, string, P>,
   spec: AffectSpec<MI, QI, T>,
 ): Affected<MI> {
   if (!isQueryDefinition(query)) throw new TypeError("An effect must target a query declaration.");

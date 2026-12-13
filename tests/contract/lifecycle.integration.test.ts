@@ -14,6 +14,7 @@ import {
   Fault,
 } from "../../src/index.ts";
 import { testBackend } from "../../src/testing.ts";
+import { observeGraphDisposal } from "../../src/contract/engine.ts";
 
 beforeEach(() => {
   jest.useFakeTimers();
@@ -28,6 +29,87 @@ async function flush(): Promise<void> {
   await Promise.resolve();
   await Promise.resolve();
 }
+
+it("revokes the actual graph before iterator cleanup when a disposal observer reenters retirement", async () => {
+  const reads = Promise.withResolvers<void>();
+  const next = Promise.withResolvers<IteratorResult<number>>();
+  const release = Promise.withResolvers<void>();
+  const trace: string[] = [];
+  const failure = new Error("original disposal observer failed");
+  let reentrant: Promise<void> | undefined;
+  const stream = createStream({
+    name: "dispose-observer",
+    key: () => "dispose-observer/one",
+    open(_input: void): AsyncIterable<number> {
+      return {
+        [Symbol.asyncIterator]: () => ({
+          next() {
+            reads.resolve();
+            return next.promise;
+          },
+          async return() {
+            trace.push("iterator cleanup");
+            await release.promise;
+            next.resolve({ done: true, value: undefined });
+
+            return { done: true, value: undefined };
+          },
+        }),
+      };
+    },
+  });
+  const contract = defineContract({ namespace: "dispose-observer", operations: { stream } });
+  const graph = createGraph({ contract });
+  const sibling = createGraph({ contract });
+
+  try {
+    observeGraphDisposal(graph, () => {
+      trace.push("observer failure");
+      throw failure;
+    });
+    const stop = observeGraphDisposal(graph, () => {
+      trace.push("removed observer");
+    });
+
+    stop();
+    observeGraphDisposal(graph, () => {
+      trace.push(graph.active ? "graph still active" : "graph revoked");
+      reentrant = graph.retire();
+      void reentrant.catch(() => undefined);
+    });
+    observeGraphDisposal(sibling, () => {
+      trace.push("sibling revoked");
+    });
+
+    await graph.reset();
+    graph.cancelPending();
+    expect(trace).toEqual([]);
+
+    graph.api.stream();
+    await reads.promise;
+    graph.dispose();
+
+    expect(graph.active).toBe(false);
+    expect(sibling.active).toBe(true);
+    expect(trace).toEqual(["observer failure", "graph revoked", "iterator cleanup"]);
+    expect(reentrant).toBe(graph.retire());
+
+    let settled = false;
+    const original = graph.retire().catch((cause: unknown) => {
+      settled = true;
+      return cause;
+    });
+
+    await Promise.resolve();
+
+    expect(settled).toBe(false);
+    release.resolve();
+    expect(await original).toBe(failure);
+  } finally {
+    release.resolve();
+    await Promise.allSettled([graph.retire(), sibling.retire()]);
+  }
+});
 
 it("disposes immediately when the graph lifetime signal is already aborted", () => {
   const backend = testBackend();

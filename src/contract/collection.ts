@@ -4,8 +4,9 @@ import { __internal as reactiveInternal } from "../reactive.ts";
 import { clearQueryProgress } from "./query-progress.ts";
 import { assertGraphOpen, reportContinuationError } from "./faults.ts";
 import { writeAllStatuses } from "./status.ts";
-import type { StoreRuntime, StreamSession } from "./runtime.ts";
+import type { OrdinaryStreamTerminal, StoreRuntime, StreamSession } from "./runtime.ts";
 import { publishStreamEvent } from "./stream-events.ts";
+import { notePositionedCaptureChange, positionedCaptureEnd } from "./positioned-stream.ts";
 import {
   beginPhysicalWork,
   finishPhysicalWork,
@@ -187,6 +188,48 @@ export function setStreamStatus<T>(runtime: StoreRuntime<T>, status: StreamStatu
   runtime.streamStatusCell.set(status);
 }
 
+function captureOrdinaryTerminal<T>(
+  runtime: StoreRuntime<T>,
+  session: StreamSession<T>,
+): OrdinaryStreamTerminal {
+  const state = runtime.graph.__runtime;
+  const epoch = state.resetEpoch;
+
+  try {
+    const revisionsCurrent = reactiveInternal.captureStateRevisions([
+      runtime.committed,
+      runtime.predictionStack,
+      runtime.presence,
+    ]);
+    const current = (): boolean =>
+      !state.disposed &&
+      !runtime.disposed &&
+      state.resetEpoch === epoch &&
+      (state.stores.get(String(runtime.key)) === runtime ||
+        state.scopedStores.has(runtime as StoreRuntime<unknown>)) &&
+      runtime.stream === session &&
+      runtime.streamToken === session.token &&
+      revisionsCurrent();
+
+    if (!current()) return Object.freeze({ kind: "changed" });
+
+    const value = reactiveInternal.readForTerminalCapture(runtime.value, current);
+
+    if (!current()) return Object.freeze({ kind: "changed" });
+    const available =
+      reactiveInternal.signalValue(runtime.presence) ||
+      reactiveInternal.signalValue(runtime.predictionStack).some((prediction) => !prediction.dead);
+
+    return Object.freeze({
+      kind: "sample",
+      available,
+      value: available ? value : undefined,
+    });
+  } catch (cause) {
+    return Object.freeze({ kind: "fault", cause });
+  }
+}
+
 export function endStream<T>(
   runtime: StoreRuntime<T>,
   session: StreamSession<T>,
@@ -203,6 +246,21 @@ export function endStream<T>(
     session.resetEpoch === state.resetEpoch;
 
   session.ended = true;
+  const positioned = session.positioned;
+
+  if (positioned !== undefined) {
+    positioned.captureTerminal = positionedCaptureEnd(
+      positioned,
+      status === "failed"
+        ? { kind: "failed", cause: reason }
+        : status === "closed" && current() && runtime.stream === session
+          ? { kind: "closed" }
+          : { kind: "invalidated" },
+    );
+    notePositionedCaptureChange(positioned);
+    positioned.captureListeners = undefined;
+  }
+
   const iterator = session.iterator;
   const removeCallerAbort = session.removeCallerAbort;
   const removeControllerAbort = session.removeControllerAbort;
@@ -211,6 +269,26 @@ export function endStream<T>(
   session.removeCallerAbort = undefined;
   session.removeControllerAbort = undefined;
   state.activeControllers.delete(session.controller);
+
+  if (session.terminal !== undefined)
+    session.terminal.sample = captureOrdinaryTerminal(runtime, session);
+
+  const detachment = session.detachment;
+
+  if (detachment !== undefined) {
+    let detachedReason = reason;
+
+    if (status === "closed" && reason === undefined)
+      detachedReason =
+        options !== undefined && "abortReason" in options
+          ? options.abortReason
+          : detachment.readCallerAbortReason();
+
+    const report = Object.freeze({ session: session.token, status, reason: detachedReason });
+
+    if (session.terminal !== undefined) session.terminal.detachment = report;
+    detachment.resolve(report);
+  }
 
   let cleaned = false;
   const cleanup = (): void => {
@@ -239,6 +317,8 @@ export function endStream<T>(
 
       session.listeners.clear();
       if (runtime.stream === session) runtime.stream = undefined;
+
+      if (session.onDetached !== undefined) attempt(session.onDetached);
       if (removeCallerAbort !== undefined) attempt(removeCallerAbort, true);
       if (removeControllerAbort !== undefined) attempt(removeControllerAbort, true);
       attempt(() => session.controller.abort(options?.abortReason));
@@ -292,6 +372,7 @@ export function endStream<T>(
       if (!session.consuming) finishPhysicalWork(session.physical);
       finishPhysicalWork(cleanupWork);
       session.positioned?.reader?.closeRetirement();
+      session.retirement?.close();
     }
   };
 
@@ -356,10 +437,14 @@ export function dropStore<T>(runtime: StoreRuntime<T>): void {
   if (!current()) return;
   runtime.callers.length = 0;
   runtime.dropped = true;
+  runtime.hasCommittedSignal.set(false);
   clearQueryProgress(runtime);
   runtime.lastInteraction = Date.now();
   updateCollectionCandidate(runtime);
-  runtime.lifecycle.update((version) => version + 1);
+
+  if (runtime.onScopedInvalidation !== undefined && current() && runtime.dropped)
+    runtime.onScopedInvalidation("collected");
+  else runtime.lifecycle.update((version) => version + 1);
 }
 
 export function collectExpired<C extends Contract>(state: GraphRuntimeState<C>): void {

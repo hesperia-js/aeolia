@@ -129,12 +129,14 @@ try {
         module: "NodeNext",
         moduleResolution: "NodeNext",
         strict: true,
+        allowJs: true,
+        checkJs: true,
         noEmit: true,
         skipLibCheck: false,
         types: [],
         lib: ["ESNext", "DOM"],
       },
-      include: typeFixtures,
+      include: [...typeFixtures, "consumer.mjs"],
     }),
   );
   await run(

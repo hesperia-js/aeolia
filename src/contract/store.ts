@@ -13,7 +13,14 @@ import {
   publishCommittedValue,
   recordLanding,
 } from "./store-state.ts";
-import { interact, isLive, scheduleSweep, touch, updateCollectionCandidate } from "./collection.ts";
+import {
+  endStream,
+  interact,
+  isLive,
+  scheduleSweep,
+  touch,
+  updateCollectionCandidate,
+} from "./collection.ts";
 import { armStoreTimer } from "./query-request.ts";
 import { nativeTransferReadables, runtimeByStore } from "./registry.ts";
 
@@ -146,6 +153,9 @@ export function makeStore<T>(
     label: `store:${String(key)}:committed`,
     equals: (a, b) => storeEquals(runtime, a, b),
   });
+  const hasCommittedSignal = signal(definition != null, {
+    label: `store:${String(key)}:has-committed`,
+  });
   const predictionStack = signal<readonly Prediction<T>[]>([], {
     label: `store:${String(key)}:predictions`,
   });
@@ -230,6 +240,7 @@ export function makeStore<T>(
     key,
     store,
     committed,
+    hasCommittedSignal,
     predictionStack,
     presence,
     value: folded,
@@ -272,6 +283,7 @@ export function makeStore<T>(
 
   for (const readable of [
     committed,
+    hasCommittedSignal,
     predictionStack,
     presence,
     folded,
@@ -307,6 +319,39 @@ export function makeStore<T>(
 
   if (definition != null && retain) touch(runtime);
   return runtime;
+}
+
+/** End one scope-owned Store without retiring other addresses on the Graph. @internal */
+export function disposeScopedStore(runtime: StoreRuntime<unknown>, reason?: unknown): void {
+  const state = runtime.graph.__runtime;
+
+  if (!state.scopedStores.has(runtime)) return;
+  const failures: unknown[] = [];
+  const attempt = (action: () => void): void => {
+    try {
+      action();
+    } catch (error) {
+      failures.push(error);
+    }
+  };
+  const session = runtime.stream;
+
+  if (session !== undefined && !session.ended)
+    attempt(() => endStream(runtime, session, "closed", undefined, { abortReason: reason }));
+
+  state.scopedStores.delete(runtime);
+  runtime.onScopedInvalidation = undefined;
+  runtime.disposed = true;
+  runtime.streamSource = undefined;
+  updateCollectionCandidate(runtime);
+  for (const stop of runtime.livenessStops.splice(0)) attempt(stop);
+  for (const stop of runtime.readStops.splice(0)) attempt(stop);
+  attempt(() => runtime.lifecycle.update((value) => value + 1));
+
+  if (failures.length === 1) throw failures[0];
+
+  if (failures.length > 1)
+    throw new AggregateError(failures, "Several scoped Stream cleanup operations failed");
 }
 
 export function getOrCreateStore<T>(

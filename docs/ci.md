@@ -91,7 +91,8 @@ first publication within two days; configure the publisher when a release is rea
 
 1. Create `release/<VERSION>` from `main` and open its release PR back to `main`.
 2. Set `package.json` to the same version as the branch name. Do not add a `v` prefix.
-   The version must be newer than the version on the PR base and unpublished on npm.
+   The version must be unpublished on npm. It must advance beyond the PR base
+   and the current npm channel, with the single exception described below.
 3. During stabilization, pause unrelated merges into `main`. Submit release fixes
    as PRs into the release branch. Those fix PRs use affected-test selection.
 4. Review the final release PR. It requires the full Windows/Linux suite and
@@ -106,6 +107,12 @@ versions use npm's `latest` channel; `alpha`, `beta`, and `rc` prereleases use t
 respective channels. Other prerelease channels and build metadata are rejected.
 Ordinary main-branch merges never publish. JSR publication is not configured.
 
+The PR and npm channel checks allow one transition against SemVer order, from
+`1.0.0-alpha.1-build101320260219` to `1.0.0-alpha.2`. SemVer ranks the old
+text identifier `1-build101320260219` above the number `2`. Once the base
+and the `alpha` channel both point to `1.0.0-alpha.2`, the usual ordering
+applies to the next release.
+
 ## Recover a failed release
 
 Open the failed `Release` run and rerun its failed jobs. The workflow retains the
@@ -114,8 +121,9 @@ candidate archive for 14 days. Reusing that archive avoids changes from rebuildi
 A tag created before a failed npm upload remains at the verified commit. A retry
 accepts an existing tag only if it points to that commit. If the npm version
 already exists, its archive integrity must match the verified candidate exactly.
-The workflow never overwrites a tag, accepts different bytes for an existing
-version, or moves a channel back to an older version.
+The workflow never overwrites a tag or accepts different bytes for an existing
+version. If the version is still unpublished, the retry checks the current
+channel again.
 
 If the archive has expired, rerun the full release workflow. An already-published
 version whose rebuilt bytes differ requires maintainer investigation. Do not move

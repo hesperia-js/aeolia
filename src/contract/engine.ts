@@ -40,7 +40,7 @@ import type { ProgressCall } from "./query.ts";
 import { interruptQueryProgress, retireQueryProgress } from "./query-progress.ts";
 import { runMutation } from "./mutation.ts";
 import { streamMember } from "./stream.ts";
-import { positionedMembers } from "./positioned-stream.ts";
+import { notePositionedCaptureChange, positionedMembers } from "./positioned-stream.ts";
 import { armStoreTimer } from "./query-request.ts";
 import { normalizeOperationArguments, normalizeQueryCall } from "./query-options.ts";
 import {
@@ -153,6 +153,7 @@ function adoptRealmEntries(graph: Graph, entries: readonly RealmAdoptionEntry[])
     for (const { entry, generation, runtime, write } of prepared) {
       state.stores.set(entry.key, runtime);
       runtime.generation = generation;
+      notePositionedCaptureChange(runtime.stream?.positioned);
       runtime.lastLandingAt = entry.landingAt;
       runtime.failing = false;
       runtime.invalidated = false;
@@ -161,6 +162,7 @@ function adoptRealmEntries(graph: Graph, entries: readonly RealmAdoptionEntry[])
       runtime.errorCell.set(undefined);
       write.publish();
       runtime.presence.set(true);
+      runtime.hasCommittedSignal.set(true);
     }
 
     for (const { runtime } of rows) {
@@ -271,7 +273,12 @@ function buildApi<C extends Contract>(state: GraphRuntimeState<C>, tree: Operati
 
         if (value.kind === "positioned-stream")
           positionedMembers.set(member, { state, definition: value });
-        else registerStreamTransferMember(member, state, value);
+        else
+          registerStreamTransferMember(member, state, value, (input, options, observeOpening) =>
+            graphAcquisition(state, () =>
+              streamMember(state, value, input, options, member, true, observeOpening),
+            ),
+          );
 
         api[property] = member;
       }
@@ -322,10 +329,16 @@ function cancelPending<C extends Contract>(state: GraphRuntimeState<C>, reason?:
               controllerSet.has(request.controller),
           ),
         );
-  const streams = [...state.stores.values()].flatMap((runtime) => {
+  const streams = [...state.stores.values(), ...state.scopedStores].flatMap((runtime) => {
     const session = runtime.stream;
 
-    return session !== undefined && !session.ended ? [{ runtime, session }] : [];
+    if (session === undefined || session.ended) return [];
+
+    // Admission must precede cancellation of any sibling in this batch.
+    if (state.scopedStores.has(runtime))
+      reactiveInternal.assertWritesAllowed(runtime.streamStatusCell);
+
+    return [{ runtime, session }];
   });
   const projections = [...state.projections].flatMap((projection) => {
     const cancel = projection.captureCancellation();
@@ -364,9 +377,44 @@ function cancelPending<C extends Contract>(state: GraphRuntimeState<C>, reason?:
     throw new AggregateError(failures, "Several graph cancellation operations failed");
 }
 
+/** Register revocation work on the genuine Graph before it starts disposal. */
+export function observeGraphDisposal(graph: Graph, onDisposal: () => void): Unsubscribe {
+  const state = graphRuntimeByGraph.get(graph);
+
+  if (state === undefined) throw new TypeError("Disposal observation requires an Aeolia Graph");
+  assertGraphOpen(state);
+  const observers = (state.disposalObservers ??= new Set());
+  const registration = (): void => onDisposal();
+
+  observers.add(registration);
+
+  return () => {
+    observers.delete(registration);
+  };
+}
+
+function notifyGraphDisposal(state: GraphRuntimeState<any>): void {
+  const observers = state.disposalObservers;
+
+  state.disposalObservers = undefined;
+  if (observers === undefined) return;
+
+  for (const observer of observers) {
+    observers.delete(observer);
+
+    try {
+      physicalCleanup(state.retirement, observer);
+    } catch (cause) {
+      reportContinuationError(state, cause);
+    }
+  }
+}
+
 function* disposalSteps<C extends Contract>(
   state: GraphRuntimeState<C>,
 ): Generator<() => void, void, void> {
+  if (state.disposalObservers !== undefined) yield () => notifyGraphDisposal(state);
+
   yield () => discardPendingStoreClaims(state);
 
   if (state.resetOperation !== undefined) {
@@ -553,6 +601,7 @@ export function createGraph<C extends Contract>(options: GraphOptions<C>): Graph
       ? {}
       : { onUnobservedFault: options.onUnobservedFault }),
     stores: new Map(),
+    scopedStores: new Set(),
     declaredStores: new Map(),
     faultObservers: new Set(),
     activeControllers: new Set(),
@@ -598,7 +647,13 @@ export function createGraph<C extends Contract>(options: GraphOptions<C>): Graph
     cancelPending: (reason?: unknown) => cancelPending(state, reason),
     store: graphStore,
     at: graphAt,
-    dispose: () => disposeGraph(state),
+    dispose: () => {
+      // A live scope must publish its inactive state even before its first binding.
+      if (!state.disposed && state.disposalObservers?.size)
+        reactiveInternal.assertWritesAllowed(state.resetVersion);
+
+      disposeGraph(state);
+    },
     retire: () => {
       if (state.retirement.promise !== undefined) return state.retirement.promise;
       if (!state.disposed) reactiveInternal.assertWritesAllowed(state.resetVersion);

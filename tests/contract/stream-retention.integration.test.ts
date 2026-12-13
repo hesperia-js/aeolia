@@ -1,4 +1,7 @@
 import { afterEach, beforeEach, expect, it, jest } from "bun:test";
+import { createStreamScope } from "../../src/contract/index.ts";
+import { pendingScopedStreamClaim } from "../../src/contract/passive-query.ts";
+import { testBackend } from "../../src/testing.ts";
 import { createGraph, createStream, defineContract, subscribe } from "../../src/index.ts";
 
 beforeEach(() => {
@@ -128,5 +131,72 @@ it("expires a never-observed stream despite continuous source activity", async (
     expect(source.returns()).toBe(1);
   } finally {
     source.graph.dispose();
+  }
+});
+
+it("an old scoped listener cannot keep a successor or another scope alive", async () => {
+  const backend = testBackend();
+  const stream = createStream({
+    name: "isolated-idle",
+    key: () => "shared-key",
+    open: backend.stream<void, number>("isolated-idle"),
+  });
+  const graph = createGraph({
+    contract: defineContract({ namespace: "scope-idle", operations: { stream } }),
+    idleMs: 10,
+  });
+  const a = createStreamScope(graph);
+  const b = createStreamScope(graph);
+  const binding = a.bind(stream, graph.api.stream);
+  const original = binding.prepare(undefined);
+
+  original.activate();
+  const stop = subscribe(original.store.status, () => undefined);
+
+  try {
+    await Promise.resolve();
+    jest.advanceTimersByTime(11);
+    expect(original.isCurrent()).toBe(true);
+    original.close();
+    await original.retired;
+    const successor = binding.prepare(undefined);
+    const sibling = b.bind(stream, graph.api.stream).prepare(undefined);
+
+    successor.activate();
+    sibling.activate();
+    const stopSibling = subscribe(sibling.store.value, () => undefined);
+
+    try {
+      successor.store.set(12);
+      const claim = binding.prepareAdoption("shared-key");
+      const occupied = pendingScopedStreamClaim(claim)!;
+
+      expect(occupied.preservesLocalBase).toBe(true);
+      expect(occupied.current()).toBe(true);
+      await Promise.resolve();
+      jest.advanceTimersByTime(11);
+      expect(successor.abortSignal.aborted).toBe(true);
+      expect((await successor.detached).status).toBe("empty");
+      await claim.retired;
+      expect(occupied.current()).toBe(false);
+      expect(occupied.runtime.disposed).toBe(true);
+      const fresh = binding.prepareAdoption("shared-key");
+      const reservation = pendingScopedStreamClaim(fresh)!;
+
+      expect(reservation.runtime).not.toBe(occupied.runtime);
+      expect(reservation.preservesLocalBase).toBe(false);
+      fresh.discard();
+      await fresh.retired;
+      expect(sibling.isCurrent()).toBe(true);
+      await a.retire();
+      expect(sibling.isCurrent()).toBe(true);
+    } finally {
+      stopSibling();
+    }
+  } finally {
+    stop();
+    await a.retire();
+    await b.retire();
+    await graph.retire();
   }
 });

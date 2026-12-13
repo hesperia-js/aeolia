@@ -1317,6 +1317,8 @@ export interface Graph<C extends Contract = Contract> {
    *
    * @param reason - Abort reason shared by the captured work. An undefined
    * value selects a new cancellation `AbortError`.
+   * @throws A {@link Fault} before cancelling any work if the call would
+   * close a scoped Stream session while writes are restricted.
    * @throws AggregateError containing synchronous failures that escape the
    * captured cancellation and cleanup actions.
    */
@@ -1329,6 +1331,9 @@ export interface Graph<C extends Contract = Contract> {
    * projections, clears timers and fault observers, and marks stores disposed.
    * Calling `dispose` again is harmless. Subsequent graph/store operations and
    * reads through held store readables fail with a `disposed` {@link Fault}.
+   *
+   * @throws A {@link Fault} before disposal if the graph has an open Stream
+   * scope and the caller has restricted writes.
    */
   dispose(): void;
 

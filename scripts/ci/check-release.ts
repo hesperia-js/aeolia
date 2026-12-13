@@ -17,6 +17,14 @@ export function releaseVersion(value: unknown) {
   return { version: value, channel: match[1] ?? "latest" };
 }
 
+export function releaseAdvances(version: string, previous: string) {
+  // SemVer ranks the legacy text identifier "1-build101320260219" above the number 2.
+  return (
+    (previous === "1.0.0-alpha.1-build101320260219" && version === "1.0.0-alpha.2") ||
+    Bun.semver.order(version, previous) > 0
+  );
+}
+
 export function verifyPublishedPackage(metadata: unknown, version: string, integrity: string) {
   const value = metadata as {
     name?: string;
@@ -52,7 +60,7 @@ async function checkRelease() {
     const previous = await $`git show ${`${base}:package.json`}`.quiet().json();
 
     assert.ok(
-      Bun.semver.order(release.version, previous.version) > 0,
+      releaseAdvances(release.version, previous.version),
       "Release version must advance beyond the PR base",
     );
   }
@@ -83,7 +91,7 @@ async function checkRelease() {
     const current = (await tagsResponse.json())[release.channel];
 
     assert.ok(
-      !current || Bun.semver.order(release.version, current) > 0,
+      !current || releaseAdvances(release.version, current),
       `Refusing to move ${release.channel} backward from ${current}`,
     );
   }

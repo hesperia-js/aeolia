@@ -1,4 +1,28 @@
-import { project, type Projection, type StreamStore, type Store } from "aeolia";
+import {
+  capturePositionedStore,
+  project,
+  type Projection,
+  type Readable,
+  type StreamStore,
+  type Store,
+} from "aeolia";
+import {
+  observePositionedStoreCaptureState,
+  type PositionedStoreCaptureNotice,
+} from "aeolia/contract";
+
+// @ts-expect-error The checkpoint observer is available only through the contract entry.
+export type RootObserver = typeof import("aeolia").observePositionedStoreCaptureState;
+// @ts-expect-error The notice type belongs to the same entry as its observer.
+export type RootNotice = import("aeolia").PositionedStoreCaptureNotice;
+
+export function packedCaptureTypes(
+  source: StreamStore<number>,
+): Readable<PositionedStoreCaptureNotice> {
+  const checkpoint = capturePositionedStore(source, []);
+
+  return observePositionedStoreCaptureState(checkpoint);
+}
 
 export function sharedProjectionTypes(source: StreamStore<number>, plain: Store<number>): void {
   const history: Projection<readonly number[]> = project(source, { kind: "accumulate", max: 10 });

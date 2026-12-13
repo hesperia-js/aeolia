@@ -114,8 +114,33 @@ function clearRuntime(
   }
 
   if (!owns()) return;
+  runtime.hasCommittedSignal.set(resetInitial);
   touch(runtime);
   updateCollectionCandidate(runtime);
+}
+
+/** Clear the previous scoped incarnation before a new session can attach. @internal */
+export function resetScopedStore(runtime: StoreRuntime<unknown>): void {
+  const state = runtime.graph.__runtime;
+  const epoch = state.resetEpoch;
+  const registered = (): boolean =>
+    !state.disposed &&
+    !runtime.disposed &&
+    state.resetEpoch === epoch &&
+    state.scopedStores.has(runtime) &&
+    runtime.stream === undefined;
+
+  if (!registered()) throw new TypeError("Expected an idle scoped Stream Store");
+  reactiveInternal.assertWritesAllowed(runtime.committed);
+  const generation = nextGeneration(runtime.generation);
+
+  runtime.generation = generation;
+  runtime.streamSource = undefined;
+  runtime.dropped = false;
+  reactiveInternal.batch(() => clearRuntime(runtime, generation, registered));
+
+  if (!registered() || runtime.generation !== generation || runtime.hasCommitted)
+    throw new AbortError("The scoped Store changed during reopening");
 }
 
 function currentOperation<C extends Contract>(
@@ -267,7 +292,7 @@ export function drainResetCleanups<C extends Contract>(state: GraphRuntimeState<
 function resetGenerations<C extends Contract>(state: GraphRuntimeState<C>) {
   const generations = new Map<StoreRuntime<unknown>, number>();
 
-  for (const runtime of state.stores.values()) {
+  for (const runtime of [...state.stores.values(), ...state.scopedStores]) {
     if (runtime.disposed) continue;
     const generation = nextGeneration(runtime.generation);
 
@@ -304,6 +329,7 @@ export function resetGraph<C extends Contract>(state: GraphRuntimeState<C>): Pro
     const queries: ActiveQuery<unknown>[] = [];
     const streams: ActiveStream<unknown>[] = [];
 
+    // Only ordinary sources can restart. Scoped Streams need a fresh explicit opening.
     for (const runtime of state.stores.values()) {
       if (!isLive(runtime)) continue;
 
@@ -359,7 +385,7 @@ export function resetGraph<C extends Contract>(state: GraphRuntimeState<C>): Pro
     }> = [];
     const streamCleanup: Array<() => void> = [];
 
-    for (const runtime of state.stores.values()) {
+    for (const runtime of generations.keys()) {
       for (const request of runtime.requests) {
         const reason = new AbortError("A graph reset canceled this query request.");
         const detached = detachRequest(state, runtime, request, reason);
@@ -372,6 +398,12 @@ export function resetGraph<C extends Contract>(state: GraphRuntimeState<C>): Pro
 
       runtime.requests.clear();
       runtime.activeRequest = undefined;
+
+      if (state.scopedStores.has(runtime)) {
+        runtime.streamSource = undefined;
+        runtime.onScopedInvalidation?.("reset");
+      }
+
       const session = runtime.stream;
 
       if (session !== undefined && !session.ended) {

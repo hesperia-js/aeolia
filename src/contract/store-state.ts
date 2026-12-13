@@ -6,6 +6,7 @@ import type { Prediction, StoreRuntime } from "./runtime.ts";
 import { scheduleSweep, touch, updateCollectionCandidate } from "./collection.ts";
 import { writeAllStatuses } from "./status.ts";
 import { assertStoreOpen, graphFault } from "./faults.ts";
+import { notePositionedCaptureChange } from "./positioned-stream.ts";
 
 export function nextGeneration(current: number, minimum = current): Generation {
   const base = Math.max(current, minimum);
@@ -23,7 +24,11 @@ export function nextGeneration(current: number, minimum = current): Generation {
 }
 
 export function issue<T>(runtime: StoreRuntime<T>): Generation {
-  return (runtime.generation = nextGeneration(runtime.generation));
+  const generation = nextGeneration(runtime.generation);
+
+  runtime.generation = generation;
+  notePositionedCaptureChange(runtime.stream?.positioned);
+  return generation;
 }
 
 export function recordLanding<T>(
@@ -60,6 +65,14 @@ export function publishCommittedValue<T>(
     errors.push(error);
   }
 
+  finishCommittedPublication(runtime, errors, landingGeneration);
+}
+
+export function finishCommittedPublication<T>(
+  runtime: StoreRuntime<T>,
+  errors: unknown[] = [],
+  landingGeneration?: number,
+): void {
   runtime.hasCommitted = true;
 
   try {
@@ -75,6 +88,8 @@ export function publishCommittedValue<T>(
   } catch (error) {
     errors.push(error);
   }
+
+  runtime.hasCommittedSignal.set(true);
 
   if (errors.length === 1) throw errors[0];
   if (errors.length > 1) throw new AggregateError(errors, "Store landing propagation failed");
@@ -110,6 +125,7 @@ export function configureDeclaredStore<T>(
     runtime.lastLandingAt = Date.now();
     runtime.committed.set(definition.initial);
     runtime.presence.set(true);
+    runtime.hasCommittedSignal.set(true);
   }
 
   touch(runtime);
@@ -160,6 +176,7 @@ export function configureKeyedValue<T>(
       runtime.committed.set(initial);
       runtime.hasCommitted = true;
       runtime.presence.set(true);
+      runtime.hasCommittedSignal.set(true);
     }
 
     if (retain) touch(runtime);
@@ -192,6 +209,7 @@ export function configureKeyedValue<T>(
       runtime.committed.set(initial);
       runtime.hasCommitted = true;
       runtime.presence.set(true);
+      runtime.hasCommittedSignal.set(true);
       runtime.refreshOnActivation = false;
     }
   }

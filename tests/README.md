@@ -60,12 +60,18 @@ version must match the checkout manifest. The consumer has no workspace links
 and its only dependency is the archive. Installation disables lifecycle scripts
 and uses offline mode.
 
-The check copies the existing consumer type fixtures into that directory and
-checks them with declaration checking enabled and no ambient package types.
-One JavaScript workflow imports all four public entry points and runs in Bun,
-Node, and Chromium. It verifies cross-entry signal propagation, a query refreshed
-by a mutation, reset through a preserved handle, and disposal of pending work.
-Chromium loads the installed JavaScript through an import map without rebundling it.
+The check runs TypeScript in strict mode on the consumer type fixtures and
+`consumer.mjs` against the installed declarations, with no ambient package
+types. The same JavaScript workflow imports all four public entry points and
+runs in Bun, Node, and Chromium. It checks cross-entry signal propagation,
+a query refreshed by a mutation, reset through a preserved handle, and
+disposal of pending work. Chromium loads the installed JavaScript through an
+import map without rebundling it.
+
+The page handoff restores a Query and two Channels that share a key. One
+Channel keeps a committed local `undefined` and the other receives the server
+value. An unopened address stays empty until the first local message arrives.
+Closing that session must leave the other values intact.
 
 A deliberate invalid query declaration also verifies that Node's source-map support
 reports the original TypeScript line that threw. This checks the packed maps, not
