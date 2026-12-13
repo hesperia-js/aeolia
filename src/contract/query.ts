@@ -276,6 +276,35 @@ export function attachQueryProviderScope<T>(
 
     if (position !== -1) runtime.callers.splice(position, 1);
     if (runtime.source === caller) runtime.source = runtime.callers.at(-1);
+
+    // A removed caller no longer receives status updates from the shared Store.
+    const pending = caller.pendingReadiness;
+
+    if (pending) {
+      caller.pendingReadiness = undefined;
+
+      for (const cancel of pending) {
+        try {
+          cancel();
+        } catch (cause) {
+          reportContinuationError(runtime.graph.__runtime, cause);
+        }
+      }
+    }
+
+    if (
+      position !== -1 &&
+      Number.isFinite(caller.windowMs) &&
+      runtime.timer !== undefined &&
+      !runtime.disposed &&
+      !runtime.graph.__runtime.disposed
+    ) {
+      try {
+        armStoreTimer(runtime);
+      } catch (cause) {
+        reportContinuationError(runtime.graph.__runtime, cause);
+      }
+    }
   });
   caller.providerScope = scope;
 }
@@ -440,6 +469,7 @@ function queryAcquisitionCurrent({ runtime, epoch, lifecycle }: QueryAcquisition
     !state.disposed &&
     !runtime.disposed &&
     !runtime.dropped &&
+    state.stores.get(runtime.key) === runtime &&
     state.resetEpoch === epoch &&
     runtime.lifecycle.peek() === lifecycle
   );
@@ -475,10 +505,7 @@ export function publishObservedQueryValue<T, P>(
   if (entry === undefined) throw new TypeError("The value is not an Aeolia query store");
   const { runtime } = entry;
   const state = runtime.graph.__runtime;
-  const isCurrent = (): boolean =>
-    queryAcquisitionCurrent(entry) &&
-    runtime.keyedKind === "query" &&
-    state.stores.get(String(runtime.key)) === runtime;
+  const isCurrent = (): boolean => queryAcquisitionCurrent(entry) && runtime.keyedKind === "query";
   const mayPublish = (): boolean => isCurrent() && eligible() && isCurrent();
 
   if (!mayPublish()) return false;
@@ -551,10 +578,12 @@ export function ready<T>(runtime: StoreRuntime<T>, caller: QueryCaller<T>): Prom
   };
   let settled = false;
   let stop: Unsubscribe | undefined;
+  let cancel: (() => void) | undefined;
   const promise = new Promise<T>((resolve, reject) => {
     const finish = (complete: () => void): void => {
       if (settled) return;
       settled = true;
+      if (cancel) caller.pendingReadiness?.delete(cancel);
 
       if (stop !== undefined) {
         const cleanup = stop;
@@ -581,6 +610,18 @@ export function ready<T>(runtime: StoreRuntime<T>, caller: QueryCaller<T>): Prom
       else if (current === "disposed")
         finish(() => reject(new Fault("disposed", [runtime.key as string])));
     };
+
+    if (caller.providerScope) {
+      cancel = () => finish(() => reject(new AbortError("The Query caller has retired.")));
+
+      if (caller.providerScope.closed) {
+        cancel();
+        return;
+      }
+
+      caller.pendingReadiness ??= new Set();
+      caller.pendingReadiness.add(cancel);
+    }
 
     try {
       const subscription = subscribe(state, observe);

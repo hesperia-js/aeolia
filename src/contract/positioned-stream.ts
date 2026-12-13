@@ -99,6 +99,36 @@ export interface PositionedSession<T> {
   delivering: boolean;
   gap: boolean;
   foldsCurrent?: (frame: PositionedFrame<T> | undefined) => boolean;
+  captureListeners?: Set<() => void>;
+  captureTerminal?: PositionedCaptureEnd;
+  captureEndOrder?: number;
+}
+
+export type PositionedCaptureTerminal =
+  | { readonly kind: "closed" }
+  | { readonly kind: "invalidated" }
+  | { readonly kind: "failed"; readonly cause: unknown };
+
+export interface PositionedCaptureEnd {
+  readonly order: number;
+  readonly notice: PositionedCaptureTerminal;
+}
+
+/** Remembers terminal order across gaps with no active observers. */
+export function positionedCaptureEnd<T>(
+  positioned: PositionedSession<T>,
+  notice: PositionedCaptureTerminal,
+): PositionedCaptureEnd {
+  const order = (positioned.captureEndOrder ?? 0) + 1;
+
+  positioned.captureEndOrder = order;
+  return { order, notice: Object.freeze(notice) };
+}
+
+/** Schedules capture readers without adding a source listener or retaining the Store. */
+export function notePositionedCaptureChange<T>(positioned: PositionedSession<T> | undefined): void {
+  if (positioned?.captureListeners === undefined) return;
+  for (const schedule of positioned.captureListeners) schedule();
 }
 
 export interface PositionedReader {

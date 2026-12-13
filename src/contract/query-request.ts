@@ -524,14 +524,7 @@ export function activeCallerForSource<T>(
   );
 }
 
-export function armStoreTimer<T>(runtime: StoreRuntime<T>): void {
-  assertStoreOpen(runtime);
-
-  if (runtime.timer != null) {
-    clearTimeout(runtime.timer);
-    runtime.timer = undefined;
-  }
-
+function storeTimerSchedule<T>(runtime: StoreRuntime<T>, at: number) {
   if (runtime.recoveryDisarmed) return;
   if (runtime.dropped || isCurrentRequest(runtime) != null) return;
   const base = Math.max(runtime.lastLandingAt ?? 0, runtime.lastSettledAt ?? 0);
@@ -539,7 +532,6 @@ export function armStoreTimer<T>(runtime: StoreRuntime<T>): void {
   if (base === 0 && runtime.lastLandingAt === undefined && runtime.lastSettledAt === undefined)
     return;
 
-  const at = Date.now();
   let deadline: number | undefined =
     runtime.source !== undefined && runtime.invalidated && !runtime.failing && runtime.valueLive
       ? at
@@ -558,6 +550,22 @@ export function armStoreTimer<T>(runtime: StoreRuntime<T>): void {
   }
 
   if (deadline === undefined) return;
+  return { base, deadline };
+}
+
+export function armStoreTimer<T>(runtime: StoreRuntime<T>): void {
+  assertStoreOpen(runtime);
+
+  if (runtime.timer != null) {
+    clearTimeout(runtime.timer);
+    runtime.timer = undefined;
+  }
+
+  const at = Date.now();
+  const schedule = storeTimerSchedule(runtime, at);
+
+  if (schedule === undefined) return;
+  const { base, deadline } = schedule;
   const delay = Math.min(MAX_TIMER_DELAY_MS, Math.max(0, deadline - at));
 
   runtime.timer = setTimeout(() => {
@@ -576,7 +584,14 @@ export function armStoreTimer<T>(runtime: StoreRuntime<T>): void {
       reportContinuationError(runtime.graph.__runtime, error);
     }
 
-    if (runtime.valueLive && runtime.source != null) {
+    // A stale-status subscriber can retire the caller that supplied this deadline.
+    if (runtime.disposed || runtime.graph.__runtime.disposed || runtime.dropped) return;
+
+    if (
+      runtime.valueLive &&
+      runtime.source != null &&
+      storeTimerSchedule(runtime, firedAt)?.deadline === firedAt
+    ) {
       const source = runtime.source;
       const caller = callerForSource(runtime, source);
       const recovering = runtime.failing;

@@ -26,6 +26,9 @@ export interface NativeTransferReadable {
 /** Native facets are discovered by their actual readable identity. */
 export const nativeTransferReadables = new WeakMap<object, NativeTransferReadable>();
 
+/** Scoped projections depend on local message history that a committed value cannot restore. */
+export const scopedProjectionReadables = new WeakSet<object>();
+
 export function registerProjection(graph: Graph, projection: GraphProjection): Unsubscribe {
   const state = graphRuntimeByGraph.get(graph as object);
 

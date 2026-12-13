@@ -1,17 +1,25 @@
 import {
+  affects,
   createGraph,
   observeQueryProgress,
   preparePassiveTransferClaim,
+  type EncodedRequiredTransfer,
+  type RequiredTransferCaptureOptions,
+  type RequiredTransferAdoptionOptions,
   type Signal as RootSignal,
 } from "aeolia";
 import {
   callQueryWithProgress,
   createQuery,
+  createStream,
+  createStreamScope,
   defineContract,
   prepareQueryProviderCall,
   publishObservedQueryValue,
 } from "aeolia/contract";
 import { Signal, computed, signal } from "aeolia/reactive";
+// @ts-expect-error Stream scopes are available only from the contract entry.
+import { createStreamScope as rootStreamScope } from "aeolia";
 
 function subpathConsumer(): void {
   const state: RootSignal.State<number> = signal(1);
@@ -28,9 +36,57 @@ function subpathConsumer(): void {
       return { id };
     },
   });
+
+  affects(item, { select: (id: string) => id });
+  affects<string, string, { id: string }, { sent: number }>(item, {
+    select: (id) => id,
+    optimistic: (current, id) => ({ id: current?.id ?? id }),
+  });
+  // @ts-expect-error An effect must select the Query's string input.
+  affects(item, { select: (id: number) => id });
+  // @ts-expect-error An optimistic update must retain the Query's completed value.
+  affects(item, { select: (id: string) => id, optimistic: () => ({ id: 1 }) });
   const graph = createGraph({
     contract: defineContract({ namespace: "subpaths", operations: { item } }),
   });
+  const stream = createStream<string, number, `streams/${string}`>({
+    name: "typed-stream",
+    key: (id) => `streams/${id}`,
+    open: async function* () {
+      yield 1;
+    },
+  });
+  const streamGraph = createGraph({
+    contract: defineContract({ namespace: "typed-stream", operations: { stream } }),
+  });
+  const streamScope = createStreamScope(streamGraph);
+  const binding = streamScope.bind(stream, streamGraph.api.stream);
+  const session = binding.prepare("one");
+  const streamValue: number | undefined = session.store.value.get();
+
+  // @ts-expect-error The input retains the Stream declaration's type.
+  binding.prepare(1);
+  const adoption = binding.prepareAdoption("streams/reserved");
+  const streamBindings = [
+    { reference: "inbox", binding },
+  ] satisfies RequiredTransferCaptureOptions["streamBindings"];
+  const receiver: Pick<RequiredTransferAdoptionOptions, "streamBindings" | "sources"> = {
+    streamBindings,
+    sources: [{ slot: "s0", claim: adoption }],
+  };
+  const version: EncodedRequiredTransfer["version"] = 3;
+
+  const wrong: RequiredTransferAdoptionOptions["streamBindings"] = [
+    // @ts-expect-error A session cannot identify the binding for another key.
+    { reference: "inbox", binding: session },
+  ];
+
+  void [receiver, version, wrong];
+
+  adoption.discard();
+  session.activate();
+  session.close();
+  void [streamValue, session.retired, streamScope.retire(), rootStreamScope];
   const acquired = callQueryWithProgress(graph.api.item, ["one"], []);
   const prepared = prepareQueryProviderCall(graph.api.item, ["one"], []);
   const pending = preparePassiveTransferClaim(graph, graph.api.item, "one");

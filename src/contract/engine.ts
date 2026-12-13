@@ -40,7 +40,7 @@ import type { ProgressCall } from "./query.ts";
 import { interruptQueryProgress, retireQueryProgress } from "./query-progress.ts";
 import { runMutation } from "./mutation.ts";
 import { streamMember } from "./stream.ts";
-import { positionedMembers } from "./positioned-stream.ts";
+import { notePositionedCaptureChange, positionedMembers } from "./positioned-stream.ts";
 import { armStoreTimer } from "./query-request.ts";
 import { normalizeOperationArguments, normalizeQueryCall } from "./query-options.ts";
 import {
@@ -153,6 +153,7 @@ function adoptRealmEntries(graph: Graph, entries: readonly RealmAdoptionEntry[])
     for (const { entry, generation, runtime, write } of prepared) {
       state.stores.set(entry.key, runtime);
       runtime.generation = generation;
+      notePositionedCaptureChange(runtime.stream?.positioned);
       runtime.lastLandingAt = entry.landingAt;
       runtime.failing = false;
       runtime.invalidated = false;
@@ -328,10 +329,16 @@ function cancelPending<C extends Contract>(state: GraphRuntimeState<C>, reason?:
               controllerSet.has(request.controller),
           ),
         );
-  const streams = [...state.stores.values()].flatMap((runtime) => {
+  const streams = [...state.stores.values(), ...state.scopedStores].flatMap((runtime) => {
     const session = runtime.stream;
 
-    return session !== undefined && !session.ended ? [{ runtime, session }] : [];
+    if (session === undefined || session.ended) return [];
+
+    // Admission must precede cancellation of any sibling in this batch.
+    if (state.scopedStores.has(runtime))
+      reactiveInternal.assertWritesAllowed(runtime.streamStatusCell);
+
+    return [{ runtime, session }];
   });
   const projections = [...state.projections].flatMap((projection) => {
     const cancel = projection.captureCancellation();
@@ -594,6 +601,7 @@ export function createGraph<C extends Contract>(options: GraphOptions<C>): Graph
       ? {}
       : { onUnobservedFault: options.onUnobservedFault }),
     stores: new Map(),
+    scopedStores: new Set(),
     declaredStores: new Map(),
     faultObservers: new Set(),
     activeControllers: new Set(),
@@ -639,7 +647,13 @@ export function createGraph<C extends Contract>(options: GraphOptions<C>): Graph
     cancelPending: (reason?: unknown) => cancelPending(state, reason),
     store: graphStore,
     at: graphAt,
-    dispose: () => disposeGraph(state),
+    dispose: () => {
+      // A live scope must publish its inactive state even before its first binding.
+      if (!state.disposed && state.disposalObservers?.size)
+        reactiveInternal.assertWritesAllowed(state.resetVersion);
+
+      disposeGraph(state);
+    },
     retire: () => {
       if (state.retirement.promise !== undefined) return state.retirement.promise;
       if (!state.disposed) reactiveInternal.assertWritesAllowed(state.resetVersion);

@@ -6,6 +6,7 @@ import type { Prediction, StoreRuntime } from "./runtime.ts";
 import { scheduleSweep, touch, updateCollectionCandidate } from "./collection.ts";
 import { writeAllStatuses } from "./status.ts";
 import { assertStoreOpen, graphFault } from "./faults.ts";
+import { notePositionedCaptureChange } from "./positioned-stream.ts";
 
 export function nextGeneration(current: number, minimum = current): Generation {
   const base = Math.max(current, minimum);
@@ -23,7 +24,11 @@ export function nextGeneration(current: number, minimum = current): Generation {
 }
 
 export function issue<T>(runtime: StoreRuntime<T>): Generation {
-  return (runtime.generation = nextGeneration(runtime.generation));
+  const generation = nextGeneration(runtime.generation);
+
+  runtime.generation = generation;
+  notePositionedCaptureChange(runtime.stream?.positioned);
+  return generation;
 }
 
 export function recordLanding<T>(

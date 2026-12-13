@@ -129,6 +129,58 @@ function makeQuery() {
   };
 }
 
+it("rejects only the closing Query caller's pending waits while the shared fetch continues", async () => {
+  const { graph, calls } = makeQuery();
+  const first = prepareQueryProviderCall(graph.api.query, ["one"], []);
+  const second = prepareQueryProviderCall(graph.api.query, ["one"], []);
+  let retired = false;
+
+  void first.retired.then(() => {
+    retired = true;
+  });
+
+  try {
+    const closing = first.acquire();
+    const sibling = second.acquire();
+    const ordinary = graph.api.query("one");
+
+    expect(calls).toHaveLength(1);
+    expect(closing.status.get()).toBe("fetching");
+    const cancelled = Promise.allSettled([closing.ready, closing.ready]);
+    const survivors = Promise.allSettled([sibling.ready, ordinary.ready]);
+
+    first.close();
+    first.close();
+    expect(await cancelled).toMatchObject([
+      { status: "rejected", reason: { name: "AbortError" } },
+      { status: "rejected", reason: { name: "AbortError" } },
+    ]);
+    expect(retired).toBe(false);
+    expect(calls[0]!.signal.aborted).toBe(false);
+    expect(sibling.status.get()).toBe("fetching");
+
+    calls[0]!.resolve(42);
+    await first.retired;
+    expect(await survivors).toStrictEqual([
+      { status: "fulfilled", value: 42 },
+      { status: "fulfilled", value: 42 },
+    ]);
+    expect(retired).toBe(true);
+    expect(calls).toHaveLength(1);
+
+    const settled = sibling.ready;
+
+    second.close();
+    expect(await settled).toBe(42);
+    await second.retired;
+  } finally {
+    first.close();
+    second.close();
+    for (const call of calls) call.resolve(0);
+    graph.dispose();
+  }
+});
+
 it("keeps both same-key provider joins pending through abort and replacement", async () => {
   const { graph, calls } = makeQuery();
   const initiator = new AbortController();

@@ -46,7 +46,10 @@ Use `queryStoreLifetime(store)` to stop an adapter's observation when an
 acquired query ends. Subscribe to `active` to hear about collection, reset,
 or disposal without keeping the query live. Call `isCurrent()` before publishing
 an async result if the graph could have reset before delivering notifications.
-The same Store key can be acquired again with a new lifetime.
+The check verifies the original Store still occupies the key without
+acquiring it again. A delivered passive Query and a live caller can share a
+Store even when their value readables are different objects. The same key
+can be acquired again with a new lifetime.
 
 Invalid numeric bounds still throw a `contract` `Fault`: freshness windows
 must be finite and non-negative, and projection limits must be positive
@@ -131,10 +134,14 @@ The identity does not permit reading the Store or prove the claim is current.
 
 Discard an unpublished claim with `claim.discard()`. This closes its scoped
 provider. For a delivered claim, call `claim.provider.close()` when the view
-ends. Close prevents further admissions for that caller, including explicit
-revalidation. It leaves siblings active. Await `claim.provider.retired` to join
-original provider work already admitted for that caller, including work it
-joined. The separate `claim.retired` promise tracks delivery or discard.
+ends. Closing a live or resumed scoped Query rejects that caller's pending
+`.ready` promises with `AbortError` and prevents further revalidation. Promises
+that already settled keep their outcome. Other callers waiting for the same
+Store still receive the result.
+
+Await `claim.provider.retired` to join original provider work already admitted
+for that caller, including work it joined. The separate `claim.retired` promise
+tracks delivery or discard.
 
 To receive values only once a query or stream store has data, pass the store itself:
 
@@ -197,6 +204,163 @@ Effects targeting a query with `void` or `undefined` input may omit `select`;
 the runtime targets that query's key directly. Queries with any other input,
 including `unknown` or a union that includes `undefined`, require `select` so
 the affected key is explicit.
+
+## Controlling a Stream session
+
+Use `createStreamScope(graph)` from `aeolia/contract` when an adapter needs to
+prepare a Stream before attaching its source, or to close a group of Streams
+while another part of the application keeps using the same Graph. The
+application supplies the source and owns its transport.
+
+```ts
+import { createGraph, createStream, defineContract, subscribe } from "aeolia";
+import { createStreamScope } from "aeolia/contract";
+
+const messages = createStream({
+  name: "messages",
+  key: (room: string) => `room/${room}`,
+  async *open(room: string, { abortSignal }) {
+    if (!abortSignal.aborted) yield `Joined ${room}`;
+  },
+});
+const contract = defineContract({ namespace: "chat", operations: { messages } });
+const graph = createGraph({ contract });
+const scope = createStreamScope(graph);
+
+try {
+  const binding = scope.bind(messages, graph.api.messages);
+  const session = binding.prepare("support");
+  const stop = subscribe(session.store, (message) => console.log(message));
+
+  try {
+    session.activate();
+    const terminal = await session.detached;
+
+    if (terminal.status === "failed") throw terminal.reason;
+  } finally {
+    stop();
+    session.close();
+  }
+} finally {
+  try {
+    await scope.retire();
+  } finally {
+    await graph.retire();
+  }
+}
+```
+
+Bind the original definition and the member from this Graph. Aeolia checks
+that pair before calling the key. Each `prepare(input)` evaluates the key.
+Once the source is active, another preparation for that key returns the same
+session and keeps the original input. A second preparation during opening
+fails. Separate scopes and different bindings can use the same key without
+sharing a Store. The Graph's ordinary key lookup stays separate.
+
+If a subscriber throws after the Stream commits a source value, the Graph
+reports the error even if the subscriber closed its session. An open session
+keeps reading, and its projections still receive the event. A direct
+`session.store.set` or `update` reports a subscriber error to its caller.
+The committed value stays in the Store in either case.
+
+Use `session.close(reason)` to end one session. Once `session.detached`
+resolves, an open binding can prepare a successor. Old Store views keep their
+terminal sample while the scope is open. Await `session.retired` when the
+original read and iterator return must both finish. A cleanup failure can
+reject retirement even after normal completion. Retiring the scope closes
+its remaining sessions and waits for its earlier work too. Only the Graph's
+owner should retire the whole Graph.
+
+A Graph reset ends scoped sessions. Prepare and activate the next session
+explicitly. Idle collection can also end a session. A live Store subscription
+or projection keeps it in use. Waiting for detachment alone does not.
+
+For a passive reservation, pass the original nonempty key string to
+`binding.prepareAdoption(key)`. This skips key evaluation and source opening.
+A committed local value takes precedence, including a committed `undefined`
+on a session that has yet to activate. If a prepared or active session has
+received no value, the reservation preserves that absence. The session
+can still receive its first message. Activation, close or a write during
+reservation invalidates the claim, even if the value compares equal.
+
+The claim's Store stays dormant until publication. Release an unused claim
+with `claim.discard()` and await `claim.retired`. Reserving an address alone
+does not restore a snapshot.
+
+A saved value can wait for the binding's first successful preparation.
+Restoring again during that wait keeps the first value. A failed preparation
+leaves it available for another attempt. Closing a prepared session before
+activation still uses that value. Its successor starts without the old value.
+Reset and collection invalidate pending reservations.
+
+Run activation, updates, close and retirement outside `withoutWrites`. A
+refused write leaves the session available for a retry. The same rule applies
+when preparing a replacement session, consuming an imported value or
+discarding a claim that would dispose a new Store. It also applies when
+cancelling a Graph would close a scoped session or disposing the Graph
+would retire an open scope.
+
+## Waiting for a positioned Store checkpoint
+
+`capturePositionedStore(source, projections)` captures one Stream session and
+its shared projections. A current checkpoint can still be non-resumable. Check
+`checkpoint.resumable` before preparing a transfer.
+
+Import `observePositionedStoreCaptureState` and its `PositionedStoreCaptureNotice`
+type from `aeolia/contract`. Subscribe to `observePositionedStoreCaptureState(checkpoint)`
+to learn when to capture again. A `changed` notice carries an opaque revision and can arrive
+even when the Stream publishes an equal value. The old checkpoint grants no
+authority to transfer a new cut. Capture again and check that the source and
+session still match.
+
+A `closed` or `invalidated` notice ends the wait. A `failed` notice carries
+the original cause, including falsy values. Watching does not start or retain a
+Stream. Unsubscribing removes only that observation.
+
+### Restoring a page with scoped Streams
+
+When a server renders a page that reads a scoped Stream, use
+`prepareRequiredTransferCapture` with the page's actual roots. Supply
+`streamBindings` on both capture and adoption. Each item pairs a stable
+`reference` string with a binding from the local Graph. Names are unique
+within that Graph. Choose the same Graph order on the server and browser,
+even when two Graphs have the same contract namespace.
+
+For a Channel that has no running session, supply the original keys on the
+capture entry, for example `{ binding, reference: "support", keys: ["room/7"] }`.
+Capture reads the last committed value or records its absence. It leaves a
+waiting import in place and never calls the key function or opens the source.
+A new reservation for a selected binding and key invalidates the capture,
+even if the reservation is discarded before sealing. Reservations for
+unrelated addresses leave the capture valid. Call `discard()` on any capture
+you abandon, including one that fails to seal. This releases the checks
+for its selected addresses. Use the receiver's own binding and the saved
+key for adoption.
+
+For example, Support and Sales may both use the key `room/7`. Give the
+bindings separate names. On the browser, match the incoming Graph and
+name to the binding for the intended component before calling
+`binding.prepareAdoption(key)`. Pass that claim and the row's slot in
+`sources`. Never derive permission to open a connection from page data.
+
+Capture writes version 3 when the page depends on a scoped Stream. Other
+pages still use versions 1 or 2. Version 3 can include ordinary Stores
+and positioned checkpoints. It carries the last committed value and its
+known age, or records that no value exists. An excluded committed value
+or a dependency on a scoped projection's message history prevents capture.
+A saved value of `undefined` requires a representation that survives the
+chosen codec and transport.
+
+A local value takes precedence. The browser verifies the address and row
+but skips decoding a value it will discard. It recomputes dependent caches
+against the retained state. Publish the sealed result synchronously and
+deliver its notifications after publishing. If preparation throws, discard
+the claims you supplied. If sealing fails, discard the publication. Wait
+for retirement in both cases.
+
+This page transfer does not start a Stream or carry a connection. The
+separate `snapshot(graph)` and `adopt(graph, data)` helpers continue to
+use the ordinary Store index.
 
 ## Cancelling pending work
 

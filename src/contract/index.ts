@@ -12,10 +12,17 @@ export {
   acknowledgePositionedFold,
   capturePositionedStore,
   isPositionedStoreCheckpointCurrent,
+  observePositionedStoreCaptureState,
   positionedFoldReceipt,
   project,
 } from "./projection.ts";
 export { createPositionedStream } from "./positioned-stream.ts";
+export {
+  createStreamScope,
+  type ScopedStreamBinding,
+  type ScopedStreamSession,
+  type StreamScope,
+} from "./stream-scope.ts";
 export { preparePositionedStoreRestore } from "./positioned-restore.ts";
 export type {
   CreatePositionedStreamInput,
@@ -45,6 +52,7 @@ export type {
   Projection,
   ProjectionPolicy,
   ProjectionStatus,
+  PositionedStoreCaptureNotice,
   ReducePolicy,
 } from "./projection.ts";
 export type { Readable } from "./types.ts";

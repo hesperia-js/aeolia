@@ -112,14 +112,23 @@ test("the published entry point resolves to the built ESM artifact", async () =>
         "queryStoreLifetime",
         "storeKey",
       ],
-      ["prepareQueryProviderCall", "publishObservedQueryValue"],
+      [
+        "createStreamScope",
+        "observePositionedStoreCaptureState",
+        "prepareQueryProviderCall",
+        "publishObservedQueryValue",
+      ],
     ],
   ] as const) {
     const subsystem = await import(`${packageName}/${subpath}`);
 
     expect(Object.keys(subsystem).sort()).toEqual([...names, ...subpathOnlyNames].sort());
     for (const name of names) expect(subsystem[name]).toBe(publicApi[name]);
-    for (const name of subpathOnlyNames) expect(typeof subsystem[name]).toBe("function");
+
+    for (const name of subpathOnlyNames) {
+      expect(typeof subsystem[name]).toBe("function");
+      expect(Object.hasOwn(publicApi, name)).toBe(false);
+    }
   }
 
   const reactivePackageName = `${packageName}/reactive`;

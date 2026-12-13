@@ -20,9 +20,12 @@ import {
   type CreateStoreInput,
   type CreateStreamInput,
   type DefineContractInput,
+  type Graph,
   type FetchOptions,
   type Observer,
   type QueryCommitSnapshot,
+  type RequiredTransferCaptureOptions,
+  type RequiredTransferAdoptionOptions,
   withoutWrites,
 } from "aeolia";
 import { testBackend } from "aeolia/testing";
@@ -124,6 +127,12 @@ const collidingContract = defineContract({
   operations: { collidingStore, collidingQuery },
 });
 
+interface AdapterGraph extends Graph<typeof contract> {
+  readonly provider: object;
+}
+
+declare const adapterGraph: AdapterGraph;
+
 function typecheckOnly(): void {
   const signalOptions: Signal.SignalOptions<number> = {
     [Signal.subtle.watched]() {
@@ -161,6 +170,14 @@ function typecheckOnly(): void {
   const erasedAffectSpec: AffectSpec<{ readonly id: string }, unknown, unknown> =
     mutation.affects[0]!;
   const graph = createGraph({ contract });
+  const inputs = [adapterGraph, createGraph({ contract: widenedContract })] as const;
+
+  inputs satisfies RequiredTransferCaptureOptions["graphs"];
+  inputs satisfies RequiredTransferAdoptionOptions["graphs"];
+  // @ts-expect-error A Graph's API alone is not a transfer participant.
+  [graph.api] satisfies RequiredTransferCaptureOptions["graphs"];
+  // @ts-expect-error Transfer does not make the query input optional.
+  adapterGraph.api.query();
   const retirement: Promise<void> = graph.retire();
 
   void retirement;

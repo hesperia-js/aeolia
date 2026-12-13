@@ -41,6 +41,7 @@ export interface Prediction<T> {
 
 export interface QueryCaller<T> extends QuerySource<T> {
   providerScope?: QueryProviderScope;
+  pendingReadiness?: Set<() => void>;
   readonly windowMs: number;
   readonly runtime: StoreRuntime<T>;
   readonly statusCell: WritableSignal<StoreStatus>;
@@ -143,6 +144,8 @@ export interface StreamSession<T> {
   iterator?: AsyncIterator<T | PositionedStreamEvent<unknown, T>>;
   removeCallerAbort?: () => void;
   removeControllerAbort?: () => void;
+  /** Disconnect a scoped view after sealing its final sample and before external cleanup. */
+  readonly onDetached?: () => void;
   /** Start of the current uninterrupted interval without live readables. */
   unobservedSince?: number;
   ended: boolean;
@@ -209,6 +212,10 @@ export interface StoreRuntime<T> {
   activeRequest?: QueryRequest;
   stream?: StreamSession<T>;
   streamToken?: object;
+  /** Only accepted scoped values advance this counter, including equal writes. */
+  scopedValueRevision?: number;
+  /** Invalidate an imported base on reset or release an address on collection. */
+  onScopedInvalidation?: (event: "reset" | "collected") => void;
   timer?: TimerHandle;
   initial?: T;
   equals: (a: T, b: T) => boolean;
@@ -251,6 +258,8 @@ export interface GraphRuntimeState<C extends Contract> {
   readonly maxPredictions: number;
   readonly onUnobservedFault?: (error: unknown) => void;
   stores: Map<string, StoreRuntime<unknown>>;
+  /** Stream addresses are owned by their bindings and stay outside the raw key map. */
+  readonly scopedStores: Set<StoreRuntime<unknown>>;
   readonly declaredStores: Map<string, StoreDefinition<unknown>>;
   readonly faultObservers: Set<(fault: Fault) => void>;
   readonly activeControllers: Set<AbortController>;

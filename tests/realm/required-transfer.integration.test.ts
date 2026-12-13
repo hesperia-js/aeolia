@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { test } from "bun:test";
-import { prepareQueryProviderCall } from "../../src/contract/index.ts";
+import { jest, test } from "bun:test";
+import { createStreamScope, prepareQueryProviderCall } from "../../src/contract/index.ts";
 import { preparePassiveQueryProviderCall } from "../../src/contract/passive-query.ts";
 import { queryStoreHasTransferBase } from "../../src/contract/query.ts";
 import {
@@ -8,10 +8,14 @@ import {
   computed,
   createGraph,
   createQuery,
+  createStream,
+  project,
+  withoutWrites,
   defineContract,
   preparePassiveTransferClaim,
   prepareRequiredTransferAdoption,
   prepareRequiredTransferCapture,
+  queryStoreLifetime,
   signal,
   snapshot,
   subscribe,
@@ -31,6 +35,318 @@ function committedNumber(source: Readable<number | undefined>): number {
 
   return value;
 }
+
+test("the page restores equal Channel keys by binding and keeps a committed local undefined", async () => {
+  let keys = 0;
+  let opens = 0;
+  const messages = createStream({
+    name: "messages",
+    key: () => {
+      keys++;
+      return "room/7";
+    },
+    open(_input: void): AsyncIterable<number | undefined> {
+      opens++;
+      throw new Error("Page adoption opened a connection");
+    },
+  });
+  const contract = defineContract({ namespace: "shop", operations: { messages } });
+  const makePage = () => {
+    const graph = createGraph({ contract });
+    const support = createStreamScope(graph).bind(messages, graph.api.messages);
+    const sales = createStreamScope(graph).bind(messages, graph.api.messages);
+
+    return {
+      graph,
+      support,
+      sales,
+      streamBindings: [
+        { reference: "support", binding: support },
+        { reference: "sales", binding: sales },
+      ],
+    };
+  };
+  const server = makePage();
+  const browser = makePage();
+  const foreign = makePage();
+  const decoded: unknown[] = [];
+  const codec: RequiredTransferCodec = {
+    encodeValue(value) {
+      assert.equal(typeof value, "number");
+      return Number(value);
+    },
+    decodeValue(value) {
+      decoded.push(value);
+      return value;
+    },
+    encodeFailure() {
+      throw new Error("Unexpected failure");
+    },
+    decodeFailure() {
+      throw new Error("Unexpected failure");
+    },
+  };
+
+  try {
+    const support = server.support.prepare(undefined);
+    const sales = server.sales.prepare(undefined);
+
+    support.store.set(3);
+    sales.store.set(8);
+    const total = computed(() => (support.store.value.get() ?? 0) + (sales.store.value.get() ?? 0));
+    const badge = computed(() => total.get() * 2);
+
+    assert.equal(badge.get(), 22);
+    const inputs = {
+      graphs: [server.graph],
+      roots: [{ source: badge, construction: captureReactiveConstruction(badge) }],
+      codec,
+      streamBindings: server.streamBindings,
+    };
+
+    assert.throws(
+      () => prepareRequiredTransferCapture({ ...inputs, streamBindings: [] }),
+      /binding/,
+    );
+    const previous = prepareRequiredTransferCapture(inputs);
+
+    support.store.set(3);
+    assert.equal(previous.seal(), undefined);
+    previous.discard();
+    const capture = prepareRequiredTransferCapture(inputs);
+    const commit = capture.seal()!;
+
+    commit.publish();
+    commit.notifications.deliver();
+    const image: EncodedRequiredTransfer = JSON.parse(JSON.stringify(capture.image));
+
+    assert.equal(image.version, 3);
+    assert.deepEqual(image.stores, []);
+    const rows = image.scopedStreams!;
+
+    assert.equal(rows.length, 2);
+    const a = rows.find((row) => row.address.reference === "support")!;
+    const b = rows.find((row) => row.address.reference === "sales")!;
+
+    assert.equal(a.address.key, "room/7");
+    assert.equal(b.address.key, a.address.key);
+    assert.equal(a.valueRevision, 2);
+    assert.equal(b.valueRevision, 1);
+    const local = browser.support.prepare(undefined);
+
+    local.store.set(undefined);
+    const left = browser.support.prepareAdoption(a.address.key);
+    const right = browser.sales.prepareAdoption(b.address.key);
+    const sibling = foreign.sales.prepareAdoption(b.address.key);
+    const count = computed(() => (left.store.value.get() ?? 0) + (right.store.value.get() ?? 0));
+    let runs = 0;
+    const shown = computed(() => {
+      runs++;
+      return count.get() * 2;
+    });
+    const options: RequiredTransferAdoptionOptions = {
+      graphs: [browser.graph],
+      streamBindings: browser.streamBindings,
+      sources: [
+        { slot: a.slot, claim: left },
+        { slot: b.slot, claim: right },
+      ],
+      reactive: capture.sources
+        .filter((entry) => !entry.store)
+        .map((entry) => {
+          const target = entry.readable === badge ? shown : count;
+
+          return { slot: entry.slot, target, construction: captureReactiveConstruction(target) };
+        }),
+      mappedStateWrites: [],
+      codec,
+    };
+
+    assert.throws(
+      () =>
+        prepareRequiredTransferAdoption(image, {
+          ...options,
+          sources: [
+            { slot: a.slot, claim: right },
+            { slot: b.slot, claim: left },
+          ],
+        }),
+      /binding/,
+    );
+    assert.throws(
+      () =>
+        prepareRequiredTransferAdoption(image, {
+          ...options,
+          sources: [
+            { slot: a.slot, claim: left },
+            { slot: b.slot, claim: sibling },
+          ],
+        }),
+      /binding/,
+    );
+    sibling.discard();
+    await sibling.retired;
+
+    for (const invalid of [
+      { ...image, version: 1 },
+      { ...image, version: 2 },
+      { ...image, typo: true },
+      { ...image, scopedStreams: [] },
+      { ...image, scopedStreams: [{ ...a, age: null }, b] },
+      { ...image, scopedStreams: [{ ...a, valueRevision: -1 }, b] },
+      { ...image, scopedStreams: [{ ...a, address: { ...a.address, key: "room%2F7" } }, b] },
+      { ...image, scopedStreams: [a, { ...b, slot: a.slot }] },
+    ])
+      assert.throws(() => prepareRequiredTransferAdoption(invalid, options), TypeError);
+
+    assert.deepEqual(decoded, []);
+    const publication = prepareRequiredTransferAdoption(image, options);
+
+    assert.deepEqual(decoded, [8]);
+    assert.throws(() => right.store.value.get(), /dormant/);
+    const adoption = publication.seal()!;
+
+    adoption.publish();
+
+    try {
+      assert.equal(left.store.available.get(), true);
+      assert.equal(left.store.value.get(), undefined);
+      assert.equal(shown.get(), 16);
+      assert.equal(runs, 1);
+    } finally {
+      adoption.notifications.deliver();
+    }
+
+    await publication.retired;
+    assert.equal(keys, 3);
+    assert.equal(opens, 0);
+    const first = browser.sales.prepare(undefined);
+
+    assert.equal(first.store.value.get(), 8);
+    first.store.set(9);
+    assert.equal(shown.get(), 18);
+    assert.equal(opens, 0);
+  } finally {
+    await Promise.all([server.graph.retire(), browser.graph.retire(), foreign.graph.retire()]);
+  }
+});
+
+test("a scoped page refuses excluded dependencies before encoding and closes stale restores", async () => {
+  const rooms = createStream({
+    name: "rooms",
+    key: () => "room/7",
+    open(_input: void): AsyncIterable<number> {
+      throw new Error("Unexpected connection");
+    },
+  });
+  const privateRooms = createStream({
+    name: "hidden",
+    key: rooms.key,
+    open: rooms.open,
+    snapshot: false,
+  });
+  const contract = defineContract({
+    namespace: "rooms",
+    operations: { rooms, privateRooms },
+  });
+  const server = createGraph({ contract });
+  const client = createGraph({ contract });
+  const sender = createStreamScope(server);
+  const receiver = createStreamScope(client);
+  const binding = sender.bind(rooms, server.api.rooms);
+  const hidden = sender.bind(privateRooms, server.api.privateRooms);
+  const target = receiver.bind(rooms, client.api.rooms);
+  let encodes = 0;
+  const codec: RequiredTransferCodec = {
+    encodeValue(value) {
+      encodes++;
+      return Number(value);
+    },
+    decodeValue: (value) => value,
+    encodeFailure() {
+      throw new Error("Unexpected failure");
+    },
+    decodeFailure() {
+      throw new Error("Unexpected failure");
+    },
+  };
+  const capture = (source: Readable<unknown>) =>
+    prepareRequiredTransferCapture({
+      graphs: [server],
+      streamBindings: [
+        { reference: "rooms", binding },
+        { reference: "hidden", binding: hidden },
+      ],
+      roots: [{ source, construction: captureReactiveConstruction(source) }],
+      codec,
+    });
+
+  try {
+    const excluded = hidden.prepare(undefined);
+
+    excluded.store.set(4);
+    const derived = computed(() => excluded.store.value.get());
+
+    assert.equal(derived.get(), 4);
+    assert.throws(() => capture(derived), /eligible scoped Stream/);
+    const selected = binding.prepare(undefined);
+    const history = project(selected.store, { kind: "accumulate", max: 2 });
+
+    assert.throws(() => capture(history.value), /projection history/);
+    history.close();
+    assert.equal(encodes, 0);
+    selected.store.set(5);
+    const prepared = capture(selected.store.value);
+    const sent = prepared.seal()!;
+
+    sent.publish();
+    sent.notifications.deliver();
+    const [row] = prepared.image.scopedStreams!;
+    const claim = target.prepareAdoption("room/7");
+    const opts = {
+      graphs: [client],
+      streamBindings: [{ reference: "rooms", binding: target }],
+      sources: [{ slot: row!.slot, claim }],
+      mappedStateWrites: [],
+      reactive: [],
+      codec,
+    };
+
+    try {
+      assert.throws(
+        () =>
+          prepareRequiredTransferAdoption(prepared.image, {
+            ...opts,
+            codec: {
+              ...codec,
+              decodeValue(value) {
+                claim.discard();
+                return value;
+              },
+            },
+          }),
+        /changed|current/,
+      );
+    } finally {
+      claim.discard();
+      await claim.retired;
+    }
+
+    const retry = target.prepareAdoption("room/7");
+    const publication = prepareRequiredTransferAdoption(prepared.image, {
+      ...opts,
+      sources: [{ slot: row!.slot, claim: retry }],
+    });
+
+    assert.throws(() => withoutWrites(() => publication.discard()), /write-forbidden/);
+    publication.discard();
+    await publication.retired;
+    assert.equal(target.prepare(undefined).store.available.get(), false);
+    assert.equal(encodes, 1);
+  } finally {
+    await Promise.all([server.retire(), client.retire()]);
+  }
+});
 
 test("adopts required query caches with local precedence and ordered publication", async () => {
   let fetches = 0;
@@ -498,28 +814,40 @@ test("a delivered passive Query scope joins its original provider without closin
       cut.publish();
       cut.notifications.deliver();
       await Promise.all([adoption.retired, local.retired]);
+      const delivered = queryStoreLifetime(local.store);
       const live = sibling.acquire();
 
+      assert.equal(delivered.isCurrent(), true);
+      assert.equal(queryStoreLifetime(live).isCurrent(), true);
+      assert.notEqual(local.store.value, live.value);
+      assert.equal(local.store.value.get(), 1);
       assert.equal(live.value.get(), 1);
       assert.deepEqual(calls, []);
       const refresh = local.store.revalidate();
 
       assert.equal(scopedKeys, 1);
       assert.deepEqual(calls, ["held"]);
+      assert.equal(local.store.status.get(), "revalidating");
+      const closedWait = assert.rejects(local.store.ready, { name: "AbortError" });
+      const siblingWait = live.ready;
+
       local.provider.close();
       local.provider.close();
       void local.provider.retired.then(() => {
         providerDone = true;
       });
-      await Promise.resolve();
+      await closedWait;
       assert.equal(providerDone, false);
       assert.throws(() => local.store.revalidate(), /caller has retired/);
       assert.equal(live.value.get(), 1);
       assert.deepEqual(calls, ["held"]);
       scopedHeld.resolve(9);
       await Promise.all([refresh, local.provider.retired]);
+      assert.equal(await siblingWait, 9);
       assert.equal(providerDone, true);
       assert.equal(live.value.get(), 9);
+      assert.equal(local.store.value.get(), 9);
+      assert.equal(delivered.isCurrent(), true);
     } finally {
       scopedHeld.resolve(9);
       sibling.close();
@@ -580,3 +908,150 @@ test("a delivered passive Query scope joins its original provider without closin
     server.dispose();
   }
 });
+
+test.each(["before expiry", "during stale notification", "with only a status observer"] as const)(
+  "keeps the surviving Query's deadline when a shorter restored caller closes %s",
+  async (phase) => {
+    jest.useFakeTimers();
+    jest.setSystemTime(0);
+    const calls: string[] = [];
+    const response = Promise.withResolvers<number>();
+    const query = createQuery<string, number, "shared">({
+      name: "shared",
+      key: () => "shared",
+      snapshot: true,
+      fetch(input) {
+        calls.push(input);
+        return response.promise;
+      },
+    });
+    const contract = defineContract({ namespace: "restored-windows", operations: { query } });
+    const server = createGraph({ contract });
+    const client = createGraph({ contract });
+    const codec: RequiredTransferCodec = {
+      encodeValue(value) {
+        if (typeof value !== "number") throw new TypeError("Expected the captured Query value");
+        return value;
+      },
+      decodeValue: (value) => value,
+      encodeFailure: (error) => String(error),
+      decodeFailure: (error) => new Error(String(error)),
+    };
+    const stops: Array<() => void> = [];
+
+    try {
+      const long = server.api.query("long", { initial: 1, revalidateAfterMs: 50 });
+      const short = server.api.query("short", { revalidateAfterMs: 10 });
+
+      assert.equal(long.status.get(), "ready");
+      assert.equal(short.status.get(), "ready");
+      const capture = prepareRequiredTransferCapture({
+        graphs: [server],
+        codec,
+        roots: [long.status, short.status].map((source) => ({
+          source,
+          construction: captureReactiveConstruction(source),
+        })),
+      });
+      const captured = capture.seal();
+
+      assert.ok(captured);
+      captured.publish();
+      captured.notifications.deliver();
+      const image: EncodedRequiredTransfer = JSON.parse(JSON.stringify(capture.image));
+
+      assert.equal(image.stores.length, 1);
+      assert.equal(image.callers.length, 2);
+      server.dispose();
+
+      const claim = (input: string, revalidateAfterMs: number) =>
+        preparePassiveTransferClaim(
+          client,
+          client.api.query,
+          input,
+          { revalidateAfterMs },
+          { scopedProvider: true },
+        );
+      const survivor = claim("long", 50);
+      const closing = claim("short", 10);
+
+      try {
+        assert.equal(survivor.storeIdentity, closing.storeIdentity);
+        const adoption = prepareRequiredTransferAdoption(image, {
+          graphs: [client],
+          sources: image.callers.map(({ slot, window }) => {
+            assert.equal(window.kind, "finite");
+            assert.ok(window.milliseconds === 50 || window.milliseconds === 10);
+            return { slot, claim: window.milliseconds === 50 ? survivor : closing };
+          }),
+          codec,
+          reactive: [],
+          mappedStateWrites: [],
+        });
+        const cut = adoption.seal();
+
+        assert.ok(cut);
+        cut.publish();
+        cut.notifications.deliver();
+        await Promise.all([adoption.retired, survivor.retired, closing.retired]);
+        const values: Array<number | undefined> = [];
+        let closedOnStale = false;
+
+        const statuses: string[] = [];
+        const idle = phase === "with only a status observer";
+
+        if (idle) stops.push(subscribe(survivor.store.status, (status) => statuses.push(status)));
+        else stops.push(subscribe(survivor.store.value, (value) => values.push(value)));
+
+        stops.push(
+          subscribe(closing.store.status, (status) => {
+            if (status === "stale" && phase === "during stale notification") {
+              closedOnStale = true;
+              closing.provider.close();
+            }
+          }),
+        );
+
+        if (idle) assert.deepEqual(statuses, ["ready"]);
+        else assert.deepEqual(values, [1]);
+
+        jest.advanceTimersByTime(5);
+        if (phase !== "during stale notification") closing.provider.close();
+        jest.advanceTimersByTime(5);
+        assert.equal(closedOnStale, phase === "during stale notification");
+        assert.deepEqual(calls, []);
+        assert.equal(survivor.store.status.get(), "ready");
+        await closing.provider.retired;
+        jest.advanceTimersByTime(39);
+        assert.deepEqual(calls, []);
+        jest.advanceTimersByTime(1);
+
+        if (idle) {
+          assert.deepEqual(calls, []);
+          assert.deepEqual(statuses, ["ready", "stale"]);
+          return;
+        }
+
+        assert.deepEqual(calls, ["long"]);
+        assert.equal(survivor.store.status.get(), "revalidating");
+        response.resolve(2);
+        assert.equal(await survivor.store.ready, 2);
+        assert.deepEqual(values, [1, 2]);
+      } finally {
+        for (const stop of stops) stop();
+        closing.discard();
+        survivor.discard();
+        closing.provider.close();
+        survivor.provider.close();
+        response.resolve(2);
+        await Promise.all([closing.provider.retired, survivor.provider.retired]);
+      }
+    } finally {
+      response.resolve(2);
+      client.dispose();
+      server.dispose();
+      jest.clearAllTimers();
+      jest.useRealTimers();
+    }
+  },
+);

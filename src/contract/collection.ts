@@ -6,6 +6,7 @@ import { assertGraphOpen, reportContinuationError } from "./faults.ts";
 import { writeAllStatuses } from "./status.ts";
 import type { OrdinaryStreamTerminal, StoreRuntime, StreamSession } from "./runtime.ts";
 import { publishStreamEvent } from "./stream-events.ts";
+import { notePositionedCaptureChange, positionedCaptureEnd } from "./positioned-stream.ts";
 import {
   beginPhysicalWork,
   finishPhysicalWork,
@@ -204,7 +205,8 @@ function captureOrdinaryTerminal<T>(
       !state.disposed &&
       !runtime.disposed &&
       state.resetEpoch === epoch &&
-      state.stores.get(String(runtime.key)) === runtime &&
+      (state.stores.get(String(runtime.key)) === runtime ||
+        state.scopedStores.has(runtime as StoreRuntime<unknown>)) &&
       runtime.stream === session &&
       runtime.streamToken === session.token &&
       revisionsCurrent();
@@ -244,6 +246,21 @@ export function endStream<T>(
     session.resetEpoch === state.resetEpoch;
 
   session.ended = true;
+  const positioned = session.positioned;
+
+  if (positioned !== undefined) {
+    positioned.captureTerminal = positionedCaptureEnd(
+      positioned,
+      status === "failed"
+        ? { kind: "failed", cause: reason }
+        : status === "closed" && current() && runtime.stream === session
+          ? { kind: "closed" }
+          : { kind: "invalidated" },
+    );
+    notePositionedCaptureChange(positioned);
+    positioned.captureListeners = undefined;
+  }
+
   const iterator = session.iterator;
   const removeCallerAbort = session.removeCallerAbort;
   const removeControllerAbort = session.removeControllerAbort;
@@ -300,6 +317,8 @@ export function endStream<T>(
 
       session.listeners.clear();
       if (runtime.stream === session) runtime.stream = undefined;
+
+      if (session.onDetached !== undefined) attempt(session.onDetached);
       if (removeCallerAbort !== undefined) attempt(removeCallerAbort, true);
       if (removeControllerAbort !== undefined) attempt(removeControllerAbort, true);
       attempt(() => session.controller.abort(options?.abortReason));
@@ -422,7 +441,10 @@ export function dropStore<T>(runtime: StoreRuntime<T>): void {
   clearQueryProgress(runtime);
   runtime.lastInteraction = Date.now();
   updateCollectionCandidate(runtime);
-  runtime.lifecycle.update((version) => version + 1);
+
+  if (runtime.onScopedInvalidation !== undefined && current() && runtime.dropped)
+    runtime.onScopedInvalidation("collected");
+  else runtime.lifecycle.update((version) => version + 1);
 }
 
 export function collectExpired<C extends Contract>(state: GraphRuntimeState<C>): void {

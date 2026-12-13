@@ -15,12 +15,23 @@ import { nativeTransferReadables } from "./registry.ts";
 import { storeSubscribe } from "../subscribe.ts";
 import { assertGraphOpen, graphFault, reportContinuationError } from "./faults.ts";
 import { storeKey } from "./identity.ts";
-import { configureKeyedValue, issue, recordLanding } from "./store-state.ts";
+import {
+  configureKeyedValue,
+  finishCommittedPublication,
+  issue,
+  nextGeneration,
+  recordLanding,
+} from "./store-state.ts";
 import { getOrCreateStore, observeStoreReadable, subscribeStore } from "./store.ts";
 import { endStream, setStreamStatus, touch } from "./collection.ts";
 import { writeAllStatuses } from "./status.ts";
 import { publishStreamEvent } from "./stream-events.ts";
-import { streamViews, unpackInitialBoundary, unpackPositionedEvent } from "./positioned-stream.ts";
+import {
+  notePositionedCaptureChange,
+  streamViews,
+  unpackInitialBoundary,
+  unpackPositionedEvent,
+} from "./positioned-stream.ts";
 import type { PositionedReader } from "./positioned-stream.ts";
 import {
   beginPhysicalWork,
@@ -29,8 +40,10 @@ import {
   observePhysicalWork,
   physicalCleanup,
   prepareResourceRetirement,
+  recordCleanupFailure,
   returnPhysicalIterator,
 } from "./retirement.ts";
+import type { RetirementOwner } from "./retirement.ts";
 
 export interface OrdinaryStreamOpening {
   readonly identity: object;
@@ -64,7 +77,12 @@ function sameSessionEpoch<T>(runtime: StoreRuntime<T>, session: StreamSession<T>
 }
 
 function isCurrentSession<T>(runtime: StoreRuntime<T>, session: StreamSession<T>): boolean {
-  return !session.ended && runtime.stream === session && sameSessionEpoch(runtime, session);
+  return (
+    !session.ended &&
+    runtime.stream === session &&
+    sameSessionEpoch(runtime, session) &&
+    (session.onDetached === undefined || (!runtime.disposed && !runtime.graph.__runtime.disposed))
+  );
 }
 
 export function failStream<T>(
@@ -96,7 +114,11 @@ export async function consumeStream<T>(
 
       if (!isCurrentSession(runtime, session)) return;
 
-      if (result.done) {
+      const done = result.done;
+
+      if (session.onDetached !== undefined && !isCurrentSession(runtime, session)) return;
+
+      if (done) {
         endStream(runtime, session, "closed");
         return;
       }
@@ -108,14 +130,29 @@ export async function consumeStream<T>(
 
       if (!isCurrentSession(runtime, session)) return;
       const value = event === undefined ? (result.value as T) : event.value;
+
+      if (session.onDetached !== undefined && !isCurrentSession(runtime, session)) return;
       const generation = issue(runtime);
       const frame = event === undefined ? undefined : Object.freeze({ ...event, generation });
 
-      session.emitted = true;
+      if (session.onDetached === undefined) session.emitted = true;
       if (positioned !== undefined) positioned.delivering = true;
 
       try {
-        landStreamValue(runtime, session, value);
+        if (session.onDetached === undefined) landStreamValue(runtime, session, value);
+        else if (
+          !publishScopedStreamValue(
+            runtime,
+            () => isCurrentSession(runtime, session),
+            value,
+            generation,
+            "source",
+          )
+        ) {
+          if (!isCurrentSession(runtime, session)) return;
+          continue;
+        } else session.emitted = true;
+
         if (!isCurrentSession(runtime, session)) return;
         publishStreamEvent(runtime, session, {
           kind: "value",
@@ -128,12 +165,52 @@ export async function consumeStream<T>(
         if (positioned !== undefined && frame !== undefined && runtime.generation === generation)
           positioned.frame = frame;
       } finally {
-        if (positioned !== undefined) positioned.delivering = false;
+        if (positioned !== undefined) {
+          positioned.delivering = false;
+          notePositionedCaptureChange(positioned);
+        }
       }
     }
   } catch (error) {
     if (isCurrentSession(runtime, session)) failStream(runtime, session, error);
   }
+}
+
+/** Publish only after equality has returned under the original scoped session. */
+export function publishScopedStreamValue<T>(
+  runtime: StoreRuntime<T>,
+  current: () => boolean,
+  value: T,
+  generation: number,
+  origin: "store" | "source",
+): boolean {
+  const revision = nextGeneration(runtime.scopedValueRevision ?? 0);
+  const write = reactiveInternal.prepareStateWrite(runtime.committed, value);
+
+  if (!current() || runtime.generation !== generation || !write.current()) return false;
+
+  let committed = false;
+
+  try {
+    reactiveInternal.batch(() => {
+      runtime.lastLandingAt = Date.now();
+      runtime.failing = false;
+      runtime.invalidated = false;
+      runtime.refreshOnActivation = false;
+      runtime.dropped = false;
+      runtime.errorCell.set(undefined);
+      write.publish();
+      runtime.scopedValueRevision = revision;
+      finishCommittedPublication(runtime);
+      committed = true;
+    });
+  } catch (error) {
+    // Subscriber delivery runs as the outer batch drains, after the Store has committed.
+    if (!committed || origin === "store") throw error;
+    reportContinuationError(runtime.graph.__runtime, error);
+  }
+
+  return true;
 }
 
 function landStreamValue<T>(runtime: StoreRuntime<T>, session: StreamSession<T>, value: T): void {
@@ -148,7 +225,8 @@ function setLiveStatus<T>(runtime: StoreRuntime<T>, session: StreamSession<T>): 
   try {
     setStreamStatus(runtime, "live");
   } catch (error) {
-    if (isCurrentSession(runtime, session)) reportContinuationError(runtime.graph.__runtime, error);
+    if (session.onDetached !== undefined || isCurrentSession(runtime, session))
+      reportContinuationError(runtime.graph.__runtime, error);
   }
 }
 
@@ -160,12 +238,19 @@ export function prepareStreamSession<T>(
   assertUnclaimed?: () => void,
   deferIndex = false,
   retainTerminal = false,
+  scoped?: {
+    readonly owner: RetirementOwner;
+    readonly onDetached: () => void;
+    readonly onDetachmentSettled: () => void;
+  },
 ): StreamSession<T> | undefined {
   const state = runtime.graph.__runtime;
   const source = runtime.streamSource;
   const registeredMember = source?.stream === stream ? source.member : undefined;
   const ordinaryRetirement =
-    stream.kind === "stream" ? prepareResourceRetirement(state.retirement) : undefined;
+    stream.kind === "stream"
+      ? prepareResourceRetirement(scoped?.owner ?? state.retirement)
+      : undefined;
   const retirement = reader?.retirement ?? ordinaryRetirement?.owner ?? state.retirement;
   const physical = beginPhysicalWork(retirement, "stream");
   let admitted = false;
@@ -217,13 +302,14 @@ export function prepareStreamSession<T>(
       ...(ordinaryRetirement !== undefined && registeredMember !== undefined
         ? {
             detachment: {
-              ...createPhysicalCompletion<OrdinaryStreamDetachment>(),
+              ...createPhysicalCompletion<OrdinaryStreamDetachment>(scoped?.onDetachmentSettled),
               readCallerAbortReason: () => callerAbortReason,
             },
           }
         : {}),
       ...(registeredMember === undefined ? {} : { registeredMember }),
       ...(retainTerminal ? { terminal: {} } : {}),
+      ...(scoped === undefined ? {} : { onDetached: scoped.onDetached }),
       controller,
       token: {},
       resetEpoch: state.resetEpoch,
@@ -350,7 +436,12 @@ export function activateStreamSession<T>(
         key,
         reportGap: () => {
           if (!isCurrentSession(runtime, session)) return;
-          if (session.positioned !== undefined) session.positioned.gap = true;
+
+          if (session.positioned !== undefined) {
+            session.positioned.gap = true;
+            notePositionedCaptureChange(session.positioned);
+          }
+
           publishStreamEvent(runtime, session, { kind: "gap" });
           if (!isCurrentSession(runtime, session)) return;
           if (!session.emitted) return;
@@ -403,11 +494,22 @@ export function activateStreamSession<T>(
       iterable = Reflect.apply(open, source, [input, sourceOptions]);
     } catch (error) {
       removeAbort();
+
+      if (session.onDetached !== undefined && !isCurrentSession(runtime, session)) {
+        if (opening !== undefined) recordCleanupFailure(opening, error);
+        reportContinuationError(state, error);
+        return;
+      }
+
       failStream(runtime, session, error);
       return;
     }
 
-    if (!isCurrentSession(runtime, session) && !hasPositionedReader) {
+    if (
+      !isCurrentSession(runtime, session) &&
+      !hasPositionedReader &&
+      session.onDetached === undefined
+    ) {
       removeAbort();
       return;
     }
@@ -418,6 +520,13 @@ export function activateStreamSession<T>(
       iterator = iterable[Symbol.asyncIterator]();
     } catch (error) {
       removeAbort();
+
+      if (session.onDetached !== undefined && !isCurrentSession(runtime, session)) {
+        if (opening !== undefined) recordCleanupFailure(opening, error);
+        reportContinuationError(state, error);
+        return;
+      }
+
       failStream(runtime, session, error);
       return;
     }
@@ -446,6 +555,7 @@ export function activateStreamSession<T>(
 
     if (!isCurrentSession(runtime, session)) return;
     session.consuming = true;
+    notePositionedCaptureChange(session.positioned);
     const consuming = consumeStream(runtime, session);
 
     void consuming
@@ -499,6 +609,27 @@ function describeOrdinaryOpening<T>(
       : {}),
     isCurrent: () => !runtime.graph.__runtime.disposed && isCurrentSession(runtime, opening),
   });
+}
+
+/** Enroll the fixed projection target and private native facets of an issued scoped view. */
+export function registerScopedStreamView<T>(
+  store: StreamStore<T>,
+  runtime: StoreRuntime<T>,
+  session: StreamSession<T>,
+): void {
+  const opening = describeOrdinaryOpening(
+    runtime,
+    session.registeredMember,
+    session,
+    "opened",
+    true,
+  );
+
+  if (opening === undefined) throw new TypeError("The scoped Stream has no original opening");
+
+  registerNativeStreamView(store, runtime);
+  selectedProjectionSessions.set(store, session as StreamSession<unknown>);
+  ordinaryOpenings.set(store, opening);
 }
 
 export function openStream<T>(
@@ -716,11 +847,15 @@ export function enrollStreamView<T>(store: StreamStore<T>, runtime: StoreRuntime
   observeStoreReadable(runtime, store.pending);
 }
 
-export function registerNativeStreamView<T>(store: StreamStore<T>, runtime: StoreRuntime<T>): void {
+export function registerNativeStreamView<T>(
+  store: StreamStore<T>,
+  runtime: StoreRuntime<T>,
+  attachProjectionSource = true,
+): void {
   const native = runtime as StoreRuntime<unknown>;
   const owner = { runtime: native, store: store as StoreRuntime<unknown>["store"] };
 
-  streamViews.set(store, native);
+  if (attachProjectionSource) streamViews.set(store, native);
   nativeTransferReadables.set(store.value, { ...owner, facet: "value" });
   nativeTransferReadables.set(store.available, { ...owner, facet: "available" });
   nativeTransferReadables.set(store.error, { ...owner, facet: "error" });

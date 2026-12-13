@@ -1,9 +1,19 @@
 import { __internal as reactive } from "./reactive.ts";
 import type { Computed, Readable, WritableSignal } from "./reactive.ts";
 import type { ReactiveConstruction } from "./reactive/engine.ts";
-import type { Graph, Store, StoreStatus } from "./contract/types.ts";
+import type { Contract, Graph, Store, StoreStatus } from "./contract/types.ts";
 import type { QueryCaller, StoreRuntime } from "./contract/runtime.ts";
-import { graphRuntimeByGraph, nativeTransferReadables } from "./contract/registry.ts";
+import {
+  graphRuntimeByGraph,
+  nativeTransferReadables,
+  scopedProjectionReadables,
+} from "./contract/registry.ts";
+import {
+  readScopedPageAddress,
+  readScopedStreamBinding,
+  readScopedStreamStore,
+  type ScopedStreamBinding,
+} from "./contract/stream-scope.ts";
 import { hasPendingStoreSpeculation } from "./contract/retirement.ts";
 import { positionedCaptureRecord } from "./contract/projection.ts";
 import { streamViews } from "./contract/positioned-stream.ts";
@@ -13,6 +23,7 @@ import type {
 } from "./contract/positioned-types.ts";
 import {
   pendingNativeStoreClaim,
+  pendingScopedStreamClaim,
   preparePassiveTransferPublication,
   preservesNativeStoreBase,
   type PassiveTransferClaim,
@@ -83,9 +94,34 @@ export interface RequiredTransferCaller {
   readonly window: TransferCallerWindow;
   readonly status: StoreStatus;
 }
+interface StreamBindingReference {
+  /** Stable nonempty name, unique within this binding's Graph. */
+  readonly reference: string;
+  /** The local binding issued by createStreamScope(graph). */
+  readonly binding: ScopedStreamBinding<never, unknown>;
+}
+
+interface ScopedStreamRow {
+  readonly slot: TransferSlot;
+  readonly graph: number;
+  readonly address: {
+    readonly kind: "stream-binding";
+    readonly reference: string;
+    readonly key: string;
+  };
+  readonly generation: number;
+  readonly hasValue: boolean;
+  readonly value?: ClosedEncodedValue;
+  readonly valueRevision?: number;
+  readonly age?: number;
+}
+
 export interface EncodedRequiredTransfer {
   readonly format: "aeolia-required-transfer";
-  readonly version: 1 | 2;
+  /** Version 3 carries scoped Streams. Versions 1 and 2 keep their existing shape. */
+  readonly version: 1 | 2 | 3;
+  /** A nonempty list for version 3 only. Each address selects a local binding and exact key. */
+  readonly scopedStreams?: readonly ScopedStreamRow[];
   readonly graphs: readonly string[];
   readonly roots: readonly TransferSlot[];
   readonly nodes: readonly RequiredTransferNode[];
@@ -99,17 +135,26 @@ export interface RequiredTransferPositionedGroup {
   readonly seed: ClosedEncodedValue;
   readonly projections: number;
 }
+// Transfer authenticates each Graph by identity. Its member signatures can
+// differ, and the transfer never invokes an operation through this list.
+type TransferGraph = Graph<Contract<Record<never, never>>>;
+
 export interface RequiredTransferCaptureOptions {
-  readonly graphs: readonly Graph[];
+  readonly graphs: readonly TransferGraph[];
   readonly roots: readonly {
     readonly source: Readable<unknown>;
     readonly construction: ReactiveConstruction<unknown>;
   }[];
   readonly codec: RequiredTransferCodec;
+  /** Select existing roots by binding, with optional read-only page addresses. */
+  readonly streamBindings?: readonly (StreamBindingReference & {
+    /** Original distinct logical keys to capture without preparing a session. */
+    readonly keys?: readonly string[];
+  })[];
   readonly positioned?: readonly PositionedStoreCheckpoint<unknown, readonly unknown[]>[];
 }
 export interface RequiredTransferAdoptionOptions {
-  readonly graphs: readonly Graph[];
+  readonly graphs: readonly TransferGraph[];
   readonly sources: readonly {
     readonly slot: TransferSlot;
     readonly claim: PassiveTransferClaim<unknown, unknown, Store<unknown>>;
@@ -120,6 +165,8 @@ export interface RequiredTransferAdoptionOptions {
     readonly construction: ReactiveConstruction<unknown>;
   }[];
   readonly codec: RequiredTransferCodec;
+  /** Associate each selected scoped Stream binding with its name on this Graph. */
+  readonly streamBindings?: readonly StreamBindingReference[];
   readonly mappedStateWrites: Parameters<typeof reactive.prepareReactivePublication>[0];
   readonly positioned?: readonly {
     readonly slot: TransferSlot;
@@ -220,7 +267,7 @@ function closedCopy<T>(input: T): T {
   return result as T;
 }
 
-function graphWitnesses(graphs: readonly Graph[]) {
+function graphWitnesses(graphs: readonly TransferGraph[]) {
   if (new Set(graphs).size !== graphs.length)
     throw new TypeError("Required transfer graphs must be distinct");
 
@@ -236,11 +283,48 @@ function graphWitnesses(graphs: readonly Graph[]) {
   });
 }
 
+function streamReferences(
+  graphs: readonly TransferGraph[],
+  supplied: readonly StreamBindingReference[] = [],
+) {
+  const names = new Map<object, string>();
+  const used = new Map<Graph, Set<string>>();
+
+  for (const { reference, binding } of supplied) {
+    const owner = readScopedStreamBinding(binding);
+
+    if (
+      !owner ||
+      !graphs.includes(owner.state.graph) ||
+      typeof reference !== "string" ||
+      !reference
+    )
+      throw new TypeError("Expected a named scoped Stream binding in a selected Graph");
+
+    const graph = owner.state.graph;
+    const references = used.get(graph) ?? new Set<string>();
+
+    if (names.has(binding) || references.has(reference))
+      throw new TypeError("Ambiguous scoped Stream binding or reference");
+
+    names.set(binding, reference);
+    references.add(reference);
+    used.set(graph, references);
+  }
+
+  return names;
+}
+
 function storeIsCovered(runtime: StoreRuntime<unknown>): boolean {
+  // Ordinary mutations resolve only through the raw Store index. A scoped
+  // Stream may have the same key, but has its own physical Store.
+  if (runtime.scopedValueRevision !== undefined)
+    return reactive.signalValue(runtime.predictionStack).length !== 0;
+
   return hasPendingStoreSpeculation(runtime.graph.__runtime.retirement, runtime.key);
 }
 
-function storeWitness(runtime: StoreRuntime<unknown>): () => boolean {
+function storeWitness(runtime: StoreRuntime<unknown>, scoped?: () => boolean): () => boolean {
   const { generation, hasCommitted, snapshot, lastLandingAt, stream, streamSource } = runtime;
   const cells = reactive.captureStateRevisions([
     runtime.committed,
@@ -262,11 +346,18 @@ function storeWitness(runtime: StoreRuntime<unknown>): () => boolean {
     runtime.streamSource === streamSource &&
     runtime.requests.size === 0 &&
     !storeIsCovered(runtime) &&
-    runtime.graph.__runtime.stores.get(runtime.key) === runtime &&
+    (scoped === undefined
+      ? runtime.graph.__runtime.stores.get(runtime.key) === runtime
+      : scoped()) &&
     cells();
 }
 
-function capturePublication(current: () => boolean): TransferPublication {
+function releasePageReads(releases: (() => void)[]): void {
+  for (let index = 0; index < releases.length; index++) releases[index]!();
+  releases.length = 0;
+}
+
+function capturePublication(current: () => boolean, releases: (() => void)[]): TransferPublication {
   let phase: "prepared" | "sealed" | "published" | "discarded" = "prepared";
   const commit = Object.freeze({
     publish() {
@@ -279,11 +370,14 @@ function capturePublication(current: () => boolean): TransferPublication {
   return {
     seal() {
       if (phase !== "prepared" || !current()) return undefined;
+      releasePageReads(releases);
       phase = "sealed";
       return commit;
     },
     discard() {
-      if (phase === "prepared") phase = "discarded";
+      if (phase !== "prepared") return;
+      releasePageReads(releases);
+      phase = "discarded";
     },
     retired: Promise.resolve(),
   };
@@ -296,6 +390,20 @@ export function prepareRequiredTransferCapture(
   readonly image: EncodedRequiredTransfer;
   readonly sources: readonly TransferSourceWitness[];
 } {
+  const releases: (() => void)[] = [];
+
+  try {
+    return prepareCapture(options, releases);
+  } catch (cause) {
+    releasePageReads(releases);
+    throw cause;
+  }
+}
+
+function prepareCapture(
+  options: RequiredTransferCaptureOptions,
+  releases: (() => void)[],
+): ReturnType<typeof prepareRequiredTransferCapture> {
   const graphs = [...options.graphs];
   const graphRecords = graphWitnesses(graphs);
   const roots = options.roots.map(({ source, construction }) => ({ source, construction }));
@@ -311,6 +419,14 @@ export function prepareRequiredTransferCapture(
   const codec = options.codec;
   const guards: (() => boolean)[] = [];
   const stores: RequiredTransferStore[] = [];
+  const scopedStreams: ScopedStreamRow[] = [];
+  const bindings = (options.streamBindings ?? []).map(({ reference, binding, keys }) => {
+    if (keys !== undefined && !Array.isArray(keys))
+      throw new TypeError("Scoped Stream keys must be an array");
+
+    return { reference, binding, keys: keys === undefined ? [] : [...keys] };
+  });
+  const names = streamReferences(graphs, bindings);
   const callers: RequiredTransferCaller[] = [];
   const witnesses: TransferSourceWitness[] = [];
   const byRuntime = new Map<StoreRuntime<unknown>, TransferSlot>();
@@ -340,6 +456,72 @@ export function prepareRequiredTransferCapture(
     return slot;
   };
   const imageRoots = roots.map(({ source }) => slotFor(source));
+
+  // Check eligibility before a codec can see even a derived value of an excluded Stream.
+  const selected = new Set<Readable<unknown>>(pending);
+  const scopedSources = new Map<Readable<unknown>, { reference: string; current: () => boolean }>();
+
+  for (const source of selected) {
+    if (scopedProjectionReadables.has(source))
+      throw new TypeError("Required capture cannot restore scoped Stream projection history");
+
+    const native = nativeTransferReadables.get(source);
+
+    if (!native) {
+      for (const dependency of table.get(source)!.sources) selected.add(dependency);
+      continue;
+    }
+
+    const { runtime, store } = native;
+
+    if (runtime.scopedValueRevision === undefined) continue;
+    const address = store === undefined ? undefined : readScopedStreamStore(store, releases);
+    const reference = address === undefined ? undefined : names.get(address.binding);
+
+    if (
+      !address ||
+      !reference ||
+      address.runtime !== runtime ||
+      !address.current() ||
+      !graphs.includes(runtime.graph) ||
+      (runtime.hasCommitted && (!runtime.snapshot || !Number.isFinite(runtime.lastLandingAt))) ||
+      storeIsCovered(runtime) ||
+      runtime.requests.size !== 0
+    )
+      throw new TypeError("Required capture needs a current eligible scoped Stream and binding");
+
+    const current = storeWitness(runtime, address.current);
+
+    guards.push(current);
+    scopedSources.set(source, { reference, current });
+  }
+
+  const addresses = bindings.flatMap(({ reference, binding, keys }) => {
+    if (new Set(keys).size !== keys.length)
+      throw new TypeError("A scoped Stream key was selected twice");
+
+    return keys.map((key) => {
+      const address = readScopedPageAddress(binding, key, releases);
+      const { runtime } = address;
+      const graph = graphs.indexOf(address.graph);
+
+      if (
+        graph < 0 ||
+        (runtime &&
+          ((runtime.hasCommitted &&
+            (!runtime.snapshot || !Number.isFinite(runtime.lastLandingAt))) ||
+            storeIsCovered(runtime) ||
+            runtime.requests.size !== 0))
+      )
+        throw new TypeError("The selected scoped Stream cannot be captured");
+
+      const current = runtime ? storeWitness(runtime, address.current) : address.current;
+
+      guards.push(current);
+
+      return { graph, runtime, current, reference, key };
+    });
+  });
 
   for (const checkpoint of options.positioned ?? []) {
     const record = positionedCaptureRecord(checkpoint);
@@ -464,6 +646,54 @@ export function prepareRequiredTransferCapture(
       throw new TypeError("Required capture cannot transfer a Store with pending speculative work");
 
     const graph = graphs.indexOf(runtime.graph);
+    const scoped = scopedSources.get(source);
+
+    if (scoped !== undefined) {
+      if (!scoped.current() || native.store === undefined)
+        throw new TypeError("Scoped Stream changed during capture");
+
+      let slotId = byRuntime.get(runtime);
+
+      if (slotId === undefined) {
+        slotId = "s" + byRuntime.size;
+        byRuntime.set(runtime, slotId);
+        const witness = Object.freeze({
+          slot: slotId,
+          readable: runtime.value,
+          store: native.store,
+        });
+
+        witnesses.push(witness);
+        scopedStreams.push({
+          slot: slotId,
+          graph,
+          address: { kind: "stream-binding", reference: scoped.reference, key: runtime.key },
+          generation: runtime.generation,
+          hasValue: runtime.hasCommitted,
+          ...(runtime.hasCommitted
+            ? {
+                valueRevision: runtime.scopedValueRevision!,
+                age: Math.max(0, now - runtime.lastLandingAt!),
+                value: closedCopy(
+                  codec.encodeValue(reactive.signalValue(runtime.committed), witness),
+                ),
+              }
+            : {}),
+        });
+      }
+
+      nodes.push({
+        slot,
+        kind: "native",
+        sources: [],
+        store: slotId,
+        facet,
+        hasValue: false,
+        hasError: false,
+      });
+      continue;
+    }
+
     const group = groupByStore.get(runtime);
     const kind =
       runtime.keyedKind === "query" && !runtime.declared
@@ -493,7 +723,7 @@ export function prepareRequiredTransferCapture(
     let store = byRuntime.get(runtime);
 
     if (store === undefined) {
-      store = "s" + stores.length;
+      store = "s" + byRuntime.size;
       byRuntime.set(runtime, store);
       guards.push(storeWitness(runtime));
       const witness = Object.freeze({
@@ -563,6 +793,45 @@ export function prepareRequiredTransferCapture(
     });
   }
 
+  // A selected address is a native value root even before the first session.
+  // Reuse a Store already reached through a checked reactive dependency.
+  for (const { graph, runtime, current, reference, key } of addresses) {
+    if (!current()) throw new TypeError("The selected scoped Stream changed during capture");
+
+    if (runtime && byRuntime.has(runtime)) continue;
+
+    const store = "s" + (stores.length + scopedStreams.length);
+    const slot = "n" + nodes.length;
+    const witness = runtime ? Object.freeze({ slot: store, readable: runtime.value }) : undefined;
+
+    if (witness) witnesses.push(witness);
+
+    scopedStreams.push({
+      slot: store,
+      graph,
+      address: { kind: "stream-binding", reference, key },
+      generation: runtime?.generation ?? 0,
+      hasValue: runtime?.hasCommitted ?? false,
+      ...(runtime?.hasCommitted && witness
+        ? {
+            value: closedCopy(codec.encodeValue(reactive.signalValue(runtime.committed), witness)),
+            valueRevision: runtime.scopedValueRevision!,
+            age: Math.max(0, now - runtime.lastLandingAt!),
+          }
+        : {}),
+    });
+    nodes.push({
+      slot,
+      kind: "native",
+      sources: [],
+      store,
+      facet: "value",
+      hasValue: false,
+      hasError: false,
+    });
+    imageRoots.push(slot);
+  }
+
   const current = (): boolean =>
     graphRecords.every((row) => row.current()) &&
     guards.every((guard) => guard()) &&
@@ -571,7 +840,8 @@ export function prepareRequiredTransferCapture(
   if (!current()) throw new TypeError("Required capture changed during codec preparation");
   const image = closedCopy<EncodedRequiredTransfer>({
     format: "aeolia-required-transfer",
-    version: positioned.length === 0 ? 1 : 2,
+    version: scopedStreams.length !== 0 ? 3 : positioned.length === 0 ? 1 : 2,
+    ...(scopedStreams.length === 0 ? {} : { scopedStreams }),
     graphs: graphRecords.map(({ state }) => state.namespace),
     roots: imageRoots,
     nodes,
@@ -581,7 +851,7 @@ export function prepareRequiredTransferCapture(
   });
 
   return Object.freeze({
-    ...capturePublication(current),
+    ...capturePublication(current, releases),
     image,
     sources: Object.freeze(witnesses),
   });
@@ -648,7 +918,51 @@ function orderedNodes(
   return ordered;
 }
 
-type PendingStoreRecord = NonNullable<ReturnType<typeof pendingNativeStoreClaim>>;
+function exactFields(row: object, fields: readonly string[]): boolean {
+  return Object.keys(row).every((field) => fields.includes(field));
+}
+
+function validScopedRow(row: ScopedStreamRow): boolean {
+  const address = row.address;
+
+  return (
+    exactFields(row, [
+      "slot",
+      "graph",
+      "address",
+      "generation",
+      "hasValue",
+      "value",
+      "valueRevision",
+      "age",
+    ]) &&
+    Number.isSafeInteger(row.graph) &&
+    row.graph >= 0 &&
+    Number.isSafeInteger(row.generation) &&
+    row.generation >= 0 &&
+    address !== null &&
+    typeof address === "object" &&
+    exactFields(address, ["kind", "reference", "key"]) &&
+    address.kind === "stream-binding" &&
+    typeof address.reference === "string" &&
+    address.reference.length > 0 &&
+    typeof address.key === "string" &&
+    address.key.length > 0 &&
+    typeof row.hasValue === "boolean" &&
+    Object.hasOwn(row, "value") === row.hasValue &&
+    Object.hasOwn(row, "valueRevision") === row.hasValue &&
+    Object.hasOwn(row, "age") === row.hasValue &&
+    (!row.hasValue ||
+      (Number.isSafeInteger(row.valueRevision) &&
+        row.valueRevision! >= 0 &&
+        Number.isFinite(row.age) &&
+        row.age! >= 0))
+  );
+}
+
+type PendingStoreRecord =
+  | NonNullable<ReturnType<typeof pendingNativeStoreClaim>>
+  | NonNullable<ReturnType<typeof pendingScopedStreamClaim>>;
 type PendingQueryRecord = Extract<PendingStoreRecord, { kind: "query" }>;
 type PendingPositionedRecord = Extract<PendingStoreRecord, { kind: "positioned" }>;
 
@@ -662,7 +976,7 @@ function targetFacet(record: PendingStoreRecord, facet: NativeFacet): Readable<u
     if (facet === "query-pending") return record.store.pending;
   }
 
-  if (record.kind === "stream" || record.kind === "positioned") {
+  if (record.kind === "stream" || record.kind === "positioned" || record.kind === "scoped") {
     if (facet === "error") return record.store.error;
     if (facet === "stream-status") return record.store.status;
     if (facet === "stream-pending") return record.store.pending;
@@ -684,7 +998,22 @@ export function prepareRequiredTransferAdoption(
     image === null ||
     typeof image !== "object" ||
     image.format !== "aeolia-required-transfer" ||
-    (image.version !== 1 && image.version !== 2) ||
+    (image.version !== 1 && image.version !== 2 && image.version !== 3) ||
+    (image.version === 3
+      ? !exactFields(image, [
+          "format",
+          "version",
+          "graphs",
+          "roots",
+          "nodes",
+          "stores",
+          "callers",
+          "positioned",
+          "scopedStreams",
+        ]) ||
+        !Array.isArray(image.scopedStreams) ||
+        image.scopedStreams.length === 0
+      : Object.hasOwn(image, "scopedStreams")) ||
     !Array.isArray(image.graphs) ||
     image.graphs.length !== graphRecords.length ||
     !graphRecords.every(({ state }, index) => state.namespace === image.graphs[index]) ||
@@ -693,17 +1022,34 @@ export function prepareRequiredTransferAdoption(
     new Set(image.roots).size !== image.roots.length ||
     !Array.isArray(image.stores) ||
     !Array.isArray(image.callers) ||
-    (image.version === 1
-      ? Object.hasOwn(image, "positioned")
-      : !Array.isArray(image.positioned) || image.positioned.length === 0)
+    (Object.hasOwn(image, "positioned")
+      ? image.version === 1 || !Array.isArray(image.positioned) || image.positioned.length === 0
+      : image.version === 2)
   )
     throw new TypeError("Invalid raw required-transfer image");
 
+  const names = streamReferences(graphs, options.streamBindings);
+  const scoped = uniqueSlots(image.scopedStreams ?? []);
   const stores = uniqueSlots(image.stores);
   const callers = uniqueSlots(image.callers);
   const positioned = uniqueSlots(image.positioned ?? []);
   const suppliedGroups = uniqueSlots(options.positioned ?? []);
   const nodes = uniqueSlots(image.nodes);
+
+  for (const [slot, row] of scoped) {
+    if (
+      !validScopedRow(row) ||
+      stores.has(slot) ||
+      nodes.has(slot) ||
+      callers.has(slot) ||
+      positioned.has(slot)
+    )
+      throw new TypeError("Invalid scoped Stream row");
+  }
+
+  for (const row of callers.values())
+    if (scoped.has(row.store)) throw new TypeError("A caller cannot target a scoped Stream");
+
   const ordered = orderedNodes(image, nodes);
   const supplied = uniqueSlots(options.sources.map(({ slot, claim }) => ({ slot, claim })));
   const mappings = uniqueSlots(
@@ -722,6 +1068,29 @@ export function prepareRequiredTransferAdoption(
   const claims = new Set<PassiveTransferClaim<unknown, unknown, Store<unknown>>>();
 
   for (const [slot, { claim }] of supplied) {
+    const scopedRow = scoped.get(slot);
+
+    if (scopedRow !== undefined) {
+      const record = pendingScopedStreamClaim(claim);
+
+      if (
+        !record ||
+        !record.current() ||
+        record.state !== graphRecords[scopedRow.graph]?.state ||
+        names.get(record.binding) !== scopedRow.address.reference ||
+        record.runtime.key !== scopedRow.address.key ||
+        targetStores.has(record.runtime) ||
+        storeIsCovered(record.runtime) ||
+        (scopedRow.hasValue && !record.runtime.snapshot)
+      )
+        throw new TypeError("Scoped Stream slot requires its own current binding and key");
+
+      physical.set(slot, { claim, record });
+      targetStores.add(record.runtime);
+      claims.add(claim);
+      continue;
+    }
+
     const caller = callers.get(slot);
     const row = stores.get(caller?.store ?? slot);
     const record = pendingNativeStoreClaim(claim);
@@ -795,7 +1164,7 @@ export function prepareRequiredTransferAdoption(
     claims.add(claim);
   }
 
-  if (physical.size !== stores.size || queryCallers.size !== callers.size)
+  if (physical.size !== stores.size + scoped.size || queryCallers.size !== callers.size)
     throw new TypeError("Required transfer has an incomplete Store mapping");
 
   const readerGroups = new Map<string, PendingPositionedRecord>();
@@ -852,6 +1221,10 @@ export function prepareRequiredTransferAdoption(
         owner === undefined ||
         record === undefined ||
         owner.record.runtime !== record.runtime ||
+        (record.kind === "scoped" &&
+          (Object.hasOwn(row, "positioned") ||
+            Object.hasOwn(row, "projection") ||
+            Object.hasOwn(row, "caller"))) ||
         (row.positioned === undefined ? record.kind === "positioned" : group !== record) ||
         row.sources.length !== 0 ||
         row.hasValue !== false ||
@@ -896,7 +1269,9 @@ export function prepareRequiredTransferAdoption(
       if (row.caller !== undefined) seenSources.add(row.caller);
 
       if (
-        preservesNativeStoreBase(record) ||
+        (record.kind === "scoped"
+          ? record.preservesLocalBase || record.preservesLocalAbsence || facet === "error"
+          : preservesNativeStoreBase(record)) ||
         (record.kind === "positioned" &&
           record.localBase &&
           (facet === "value" || facet === "available")) ||
@@ -940,7 +1315,10 @@ export function prepareRequiredTransferAdoption(
       invalidated.add(row.slot);
   }
 
-  if (mappings.size !== exactTargets.size || seenSources.size !== stores.size + callers.size)
+  if (
+    mappings.size !== exactTargets.size ||
+    seenSources.size !== stores.size + scoped.size + callers.size
+  )
     throw new TypeError("Required transfer has unrelated receiver mappings");
 
   const receiver = reactive.captureReactiveTransfer([...exactTargets, ...mapped]);
@@ -961,8 +1339,27 @@ export function prepareRequiredTransferAdoption(
       throw new TypeError("Required positioned reader needs the same decoded image seed");
   }
 
+  for (const [slot, row] of scoped) {
+    const { claim, record } = physical.get(slot)!;
+
+    if (record.kind !== "scoped" || !record.current())
+      throw new TypeError("Scoped Stream changed during decoding");
+
+    if (!row.hasValue || record.preservesLocalBase || record.preservesLocalAbsence) continue;
+    const target = Object.freeze({ slot, readable: record.store.value, store: record.store });
+
+    landings.push({
+      claim,
+      value: codec.decodeValue(row.value, target),
+      generation: row.generation,
+      landingAt: now - row.age!,
+    });
+  }
+
   for (const [slot, row] of stores) {
     const { claim, record } = physical.get(slot)!;
+
+    if (record.kind === "scoped") throw new TypeError("Unexpected scoped Stream in ordinary data");
 
     if (row.hasValue && !preservesNativeStoreBase(record)) {
       const target = Object.freeze({ slot, readable: record.store.value, store: record.store });
@@ -999,13 +1396,22 @@ export function prepareRequiredTransferAdoption(
   const current = (): boolean => {
     if (!graphRecords.every((row) => row.current()) || !receiver.current()) return false;
     for (const store of targetStores) if (storeIsCovered(store)) return false;
+    for (const slot of scoped.keys()) if (!physical.get(slot)!.record.current()) return false;
     return true;
   };
 
   if (!current()) throw new TypeError("Required receiver changed during codec preparation");
 
   const plan = preparePassiveTransferPublication([...claims], writes, adoptions, [], landings);
-  const retired = Promise.all([...claims].map((claim) => claim.retired)).then(() => undefined);
+  const retired = Promise.allSettled([...claims].map((claim) => claim.retired)).then((results) => {
+    const errors = results.flatMap((result) =>
+      result.status === "rejected" ? [result.reason] : [],
+    );
+
+    if (errors.length === 1) throw errors[0];
+
+    if (errors.length > 1) throw new AggregateError(errors, "Required transfer retirement failed");
+  });
   let pending = true;
   let cut: ReturnType<typeof plan.seal>;
   const commit = Object.freeze({
@@ -1031,8 +1437,28 @@ export function prepareRequiredTransferAdoption(
     },
     discard() {
       if (!pending) return;
-      pending = false;
-      for (const claim of claims) claim.discard();
+
+      for (const slot of scoped.keys()) {
+        const { record } = physical.get(slot)!;
+
+        if (record.kind === "scoped") record.assertDiscardAllowed();
+      }
+
+      const errors: unknown[] = [];
+
+      for (const claim of claims) {
+        try {
+          claim.discard();
+        } catch (cause) {
+          errors.push(cause);
+        }
+      }
+
+      if (errors.length === 0) pending = false;
+      if (errors.length === 1) throw errors[0];
+
+      if (errors.length > 1)
+        throw new AggregateError(errors, "Failed to release required transfer claims");
     },
     retired,
   });

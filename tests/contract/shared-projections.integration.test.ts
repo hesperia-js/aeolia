@@ -11,8 +11,10 @@ import {
   preparePositionedStoreRestore,
   project,
   subscribe,
+  watch,
   type Readable,
 } from "../../src/index.ts";
+import { observePositionedStoreCaptureState } from "../../src/contract/index.ts";
 import { testBackend } from "../../src/testing.ts";
 
 beforeEach(() => {
@@ -66,6 +68,10 @@ it("captures a positioned Store only after its own shared folds finish the provi
 
   try {
     expect(backend.calls).toHaveLength(1);
+    const pending = capturePositionedStore(source, views);
+
+    expect(pending.resumable).toBe(false);
+    expect(isPositionedStoreCheckpointCurrent(pending)).toBe(true);
     const firstDelivery = until(total.value, (value) => value === 14);
 
     backend.emit("positioned-shared", { position: 5, value: 4 });
@@ -113,6 +119,111 @@ it("captures a positioned Store only after its own shared folds finish the provi
     graph.dispose();
   }
 });
+
+it.each(["provider", "fold"] as const)(
+  "wakes a positioned capture on equal events and retains the original %s failure",
+  async (failureOwner) => {
+    const backend = testBackend();
+    const name = "positioned-capture";
+    const stream = createPositionedStream<string, number, string, number, object>({
+      name,
+      key: (id) => `positioned/${id}`,
+      source: {
+        open: backend.stream<string, { position: number; value: number }>(name),
+        validateReader: () => false,
+        isReaderCurrent: () => false,
+        acknowledge: () => undefined,
+        releaseReader: () => undefined,
+      },
+    });
+    const graph = createGraph({
+      contract: defineContract({ namespace: name, operations: { stream } }),
+    });
+    const source = graph.api.stream("one");
+    let failFold = false;
+    const fold = project(source, {
+      kind: "reduce",
+      initial: 0,
+      step: (sum) => {
+        if (failFold) throw false;
+        return sum;
+      },
+    });
+    const capture = () => capturePositionedStore(source, [fold]);
+    const sourceValues: unknown[] = [];
+    const foldValues: unknown[] = [];
+    const sourceChanges: unknown[] = [];
+    const stopSource = subscribe(source.value, (value) => sourceValues.push(value));
+    const stopFold = subscribe(fold.value, (value) => foldValues.push(value));
+    const stopWatch = watch(source.value, () => sourceChanges.push(source.value.get()));
+    let stopOnFailure: (() => void) | undefined;
+
+    try {
+      const first = until(source.value, (value) => value === 4);
+
+      backend.emit(name, { position: 1, value: 4 });
+      await first;
+      expect(capture().position).toBe(1);
+
+      source.set(4);
+      const cut = capture();
+
+      expect(cut.resumable).toBe(false);
+      expect(isPositionedStoreCheckpointCurrent(cut)).toBe(true);
+      const before = [sourceValues.length, foldValues.length, sourceChanges.length];
+      const observed = observePositionedStoreCaptureState(cut);
+      const ignored = observePositionedStoreCaptureState(cut);
+      const ignoredNotices: unknown[] = [];
+      const stopIgnored = subscribe(ignored, (notice) => ignoredNotices.push(notice));
+
+      stopIgnored();
+      const resumed = until(observed, (notice) => notice.kind === "changed" && capture().resumable);
+
+      backend.emit(name, { position: 2, value: 4 });
+      await resumed;
+      expect(capture()).toMatchObject({ position: 2, latest: 4, values: [0], resumable: true });
+      expect(isPositionedStoreCheckpointCurrent(cut)).toBe(false);
+      expect([sourceValues.length, foldValues.length, sourceChanges.length]).toEqual(before);
+      expect(ignoredNotices).toHaveLength(1);
+
+      const failed = until(observed, (notice) => notice.kind !== "changed");
+
+      if (failureOwner === "provider") {
+        backend.end(name, false);
+      } else {
+        failFold = true;
+        stopOnFailure = subscribe(fold.status, (status) => {
+          if (status === "failed") graph.dispose();
+        });
+        backend.emit(name, { position: 3, value: 4 });
+      }
+
+      await failed;
+      const terminal = observed.peek();
+
+      expect(terminal).toEqual({ kind: "failed", cause: false });
+      graph.dispose();
+      const late: unknown[] = [];
+      const stopLate = subscribe(observed, (notice) => late.push(notice));
+
+      stopLate();
+      expect(late).toHaveLength(1);
+      expect(late[0]).toBe(terminal);
+      const stopReopened = subscribe(ignored, (notice) => ignoredNotices.push(notice));
+
+      stopReopened();
+      expect(ignoredNotices).toHaveLength(2);
+      expect(ignoredNotices[1]).toBe(terminal);
+      expect(backend.calls).toHaveLength(1);
+    } finally {
+      stopOnFailure?.();
+      stopWatch();
+      stopFold();
+      stopSource();
+      graph.dispose();
+    }
+  },
+);
 
 it("restores the reserved provider Store and folds only its suffix before acknowledging", async () => {
   const backend = testBackend();

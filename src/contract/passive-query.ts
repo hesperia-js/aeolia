@@ -1,4 +1,4 @@
-import { __internal as reactive, computed } from "../reactive.ts";
+import { __internal as reactive, computed, subscribe as subscribeReadable } from "../reactive.ts";
 import { captureReactiveConstruction } from "../reactive/engine.ts";
 import type { Computed, Readable, WritableSignal } from "../reactive.ts";
 import { storeSubscribe } from "../subscribe.ts";
@@ -20,7 +20,7 @@ import {
 import { normalizeQueryCall } from "./query-options.ts";
 import { queryProgressReadable } from "./query-progress.ts";
 import { armStoreTimer } from "./query-request.ts";
-import { makeStore, observeStoreReadable, subscribeStore } from "./store.ts";
+import { makeStore, observeStoreReadable, STORE_ABSENT, subscribeStore } from "./store.ts";
 import { configureKeyedValue } from "./store-state.ts";
 import { nextGeneration } from "./store-state.ts";
 import { asWindow, createCaller, statusFor } from "./status.ts";
@@ -39,6 +39,7 @@ import type {
   PositionedStreamMember,
 } from "./positioned-types.ts";
 import { nativeTransferReadables } from "./registry.ts";
+import type { reserveScopedStreamStore } from "./stream-scope.ts";
 import type {
   GraphProjection,
   GraphRuntimeState,
@@ -71,6 +72,12 @@ declare const claimBrand: unique symbol;
 export interface PassiveTransferClaim<T, P = never, S extends Store<T> = QueryStore<T, P>> {
   readonly store: S;
   readonly retired: Promise<void>;
+  /**
+   * Release this reservation. Repeated calls have no effect.
+   *
+   * @throws When a scoped Stream reservation would dispose a new Store
+   * while writes are restricted. The claim stays pending for a later retry.
+   */
   discard(): void;
   readonly [claimBrand]: true;
 }
@@ -164,6 +171,16 @@ interface PendingStore {
 }
 
 const claims = new WeakMap<object, NativeClaimRecord>();
+
+interface ScopedStreamClaimRecord extends StoreClaimRecord<StreamStore<unknown>> {
+  readonly kind: "scoped";
+  readonly binding: object;
+  readonly preservesLocalBase: boolean;
+  readonly preservesLocalAbsence: boolean;
+  assertDiscardAllowed(): void;
+}
+
+const scopedClaims = new WeakMap<object, ScopedStreamClaimRecord>();
 const pendingStores = new WeakMap<GraphRuntimeState<any>, Map<string, PendingStore>>();
 const pendingCleanups = new WeakMap<GraphRuntimeState<any>, Set<() => void>>();
 const declaredMembers = new WeakMap<
@@ -322,6 +339,20 @@ export function registerStreamTransferMember(
   streamMembers.set(member, { state, definition, acquireTerminal });
 }
 
+/** Read the original graph registration for an exact ordinary Stream tuple. */
+export function registeredStreamMember(
+  graph: Graph,
+  definition: object,
+  member: object,
+): StreamDefinition<unknown, unknown> {
+  const registration = streamMembers.get(member);
+
+  if (registration?.state.graph !== graph || registration.definition !== definition)
+    throw new TypeError("A scoped Stream requires the genuine registered member of this graph");
+
+  return registration.definition;
+}
+
 /** Internal acquisition for the exact ordinary member of the requesting graph. */
 export function acquireTerminalStream<I, T>(
   graph: Graph,
@@ -395,7 +426,12 @@ function reserveStore(
 
 const restoredFacetReads = new WeakSet<Computed<unknown>>();
 
-function storePresentation(runtime: StoreRuntime<unknown>, isPublished: () => boolean) {
+function storePresentation(
+  runtime: StoreRuntime<unknown>,
+  isPublished: () => boolean,
+  selectStore?: () => StreamStore<unknown> | undefined,
+  idleWriter?: Pick<Store<unknown>, "set" | "update">,
+) {
   const facets: PassiveFacet[] = [];
   const assertPublished = (): void => {
     if (!isPublished()) throw new TypeError("The passive Store is dormant");
@@ -408,50 +444,176 @@ function storePresentation(runtime: StoreRuntime<unknown>, isPublished: () => bo
     });
     reactive.onActualRead(target, () => {
       assertPublished();
+
       // A transferred cache skips the wrapped Store read that records this interaction.
-      if (restoredFacetReads.delete(target as Computed<unknown>)) touch(runtime);
+      if (restoredFacetReads.delete(target as Computed<unknown>) && selectStore === undefined)
+        touch(runtime);
     });
     facets.push({ target: target as Computed<unknown>, source });
     return target;
   };
-  const facet = <T>(source: Readable<T>): Computed<T> =>
+  const facet = <T>(
+    source: Readable<T>,
+    select?: (store: StreamStore<unknown>) => Readable<T>,
+  ): Computed<T> =>
     registerFacet(
-      computed(() => source.get()),
+      computed(() => {
+        const store = select === undefined ? undefined : selectStore?.();
+
+        return (store === undefined ? source : select!(store)).get();
+      }),
       source,
     );
+  const value = facet(runtime.value, (store) => store.value);
+  const available = facet(runtime.store.available, (store) => store.available);
   const base = {
     key: runtime.key,
     graph: runtime.graph.id,
-    value: facet(runtime.value),
-    available: facet(runtime.store.available),
+    value,
+    available,
     set(next: unknown) {
       assertPublished();
-      runtime.store.set(next);
+      (selectStore?.() ?? idleWriter ?? runtime.store).set(next);
     },
     update(next: (value: unknown) => unknown) {
       assertPublished();
-      runtime.store.update(next);
+      (selectStore?.() ?? idleWriter ?? runtime.store).update(next);
     },
     [storeSubscribe](observer: (value: unknown) => void) {
       assertPublished();
-      return subscribeStore(runtime, observer);
+
+      if (selectStore === undefined) return subscribeStore(runtime, observer);
+      const presentValue = computed(() => (available.get() ? value.get() : STORE_ABSENT), {
+        equals: () => false,
+      });
+
+      return subscribeReadable(presentValue, (item) => {
+        if (item !== STORE_ABSENT) observer(item);
+      });
     },
   };
 
   return { base, facet, registerFacet, facets, assertPublished };
 }
 
-function dormantStreamView(runtime: StoreRuntime<unknown>, isPublished: () => boolean) {
-  const { base, facet, registerFacet, facets } = storePresentation(runtime, isPublished);
-  const status = facet(runtime.streamStatus);
-  const error = facet(runtime.error);
+function dormantStreamView(
+  runtime: StoreRuntime<unknown>,
+  isPublished: () => boolean,
+  selectStore?: () => StreamStore<unknown> | undefined,
+  idleWriter?: Pick<Store<unknown>, "set" | "update">,
+) {
+  const { base, facet, registerFacet, facets } = storePresentation(
+    runtime,
+    isPublished,
+    selectStore,
+    idleWriter,
+  );
+  const status = facet(runtime.streamStatus, (store) => store.status);
+  const error = facet(runtime.error, (store) => store.error);
   const pending = registerFacet(
-    computed(() => runtime.streamStatus.get() === "opening"),
+    computed(() => selectStore?.()?.pending.get() ?? runtime.streamStatus.get() === "opening"),
     runtime.streamStatus,
   );
   const store: StreamStore<unknown> = Object.freeze({ ...base, status, pending, error });
 
   return { store, facets };
+}
+
+/** Read a genuine pending scoped claim without routing it to the raw Store publisher. */
+export function pendingScopedStreamClaim(claim: object) {
+  return scopedClaims.get(claim);
+}
+
+/** Issue a passive presentation for the actual address reserved by the binding. */
+export function prepareScopedStreamClaim(
+  reservation: ReturnType<typeof reserveScopedStreamStore>,
+): PassiveTransferClaim<unknown, never, StreamStore<unknown>> {
+  const { state, runtime, binding } = reservation;
+  const completion = createPhysicalCompletion<void>();
+  let cleanups = pendingCleanups.get(state);
+
+  if (cleanups === undefined) {
+    cleanups = new Set();
+    pendingCleanups.set(state, cleanups);
+  }
+
+  const owner = cleanups;
+  let phase: "prepared" | "published" | "delivered" | "discarded" = "prepared";
+  const isPublished = (): boolean =>
+    (phase === "published" || phase === "delivered") && reservation.readable();
+  const finish = (): void => {
+    owner.delete(discard);
+    if (owner.size === 0) pendingCleanups.delete(state);
+    reservation.finish();
+    completion.resolve(undefined);
+  };
+  const discard = (): void => {
+    if (phase !== "prepared") return;
+    phase = "discarded";
+
+    try {
+      reservation.discard();
+    } finally {
+      finish();
+    }
+  };
+
+  try {
+    const { store, facets } = dormantStreamView(
+      runtime,
+      isPublished,
+      reservation.selectStore,
+      reservation.idleWriter,
+    );
+    const claim = Object.freeze({
+      store,
+      discard() {
+        if (phase === "prepared") reservation.assertDiscardAllowed();
+        discard();
+      },
+      retired: completion.promise,
+    }) as PassiveTransferClaim<unknown, never, StreamStore<unknown>>;
+
+    scopedClaims.set(claim, {
+      kind: "scoped",
+      binding,
+      preservesLocalBase: reservation.preservesLocalBase,
+      preservesLocalAbsence: reservation.preservesLocalAbsence,
+      assertDiscardAllowed() {
+        if (phase === "prepared") reservation.assertDiscardAllowed();
+      },
+      state,
+      runtime,
+      store,
+      facets,
+      current: () => phase === "prepared" && reservation.current(),
+      publish() {
+        if (phase !== "prepared" || !reservation.current())
+          throw new TypeError("The scoped Stream reservation is stale");
+
+        reservation.publish();
+        phase = "published";
+      },
+      deliver() {
+        if (phase !== "published")
+          throw new TypeError("Expected a published scoped Stream reservation");
+
+        phase = "delivered";
+
+        try {
+          reservation.deliver(store);
+        } finally {
+          finish();
+        }
+      },
+    });
+    owner.add(discard);
+    reservation.onRevocation(discard);
+    return claim;
+  } catch (cause) {
+    discard();
+    throw cause;
+  }
 }
 
 function queryView(
@@ -902,13 +1064,25 @@ export function preparePassiveTransferPublication(
 ) {
   const seen = new Set<object>();
   const groups = new Map<GraphRuntimeState<any>, Map<StoreRuntime<unknown>, NativeClaimRecord[]>>();
+  const scoped = new Map<StoreRuntime<unknown>, ScopedStreamClaimRecord>();
   const records = inputs.map((claim) => {
-    const record = claims.get(claim);
+    const record = claims.get(claim) ?? scopedClaims.get(claim);
 
     if (record === undefined || seen.has(claim) || !record.current())
       throw new TypeError("Expected a distinct current native Store claim");
 
     seen.add(claim);
+
+    // Scoped addresses may share a key with each other and an ordinary Store.
+    // Never install them into the Graph's raw key index.
+    if (record.kind === "scoped") {
+      if (scoped.has(record.runtime))
+        throw new TypeError("Expected one claim per scoped Stream address");
+
+      scoped.set(record.runtime, record);
+      return record;
+    }
+
     let group = groups.get(record.state);
 
     if (group === undefined) {
@@ -927,12 +1101,45 @@ export function preparePassiveTransferPublication(
   const incoming = new Map<StoreRuntime<unknown>, NativeTransferLanding>();
 
   for (const landing of landings) {
-    const record = claims.get(landing.claim);
+    const record = claims.get(landing.claim) ?? scopedClaims.get(landing.claim);
 
     if (record === undefined || !seen.has(landing.claim) || incoming.has(record.runtime))
       throw new TypeError("Expected one landing per selected native Store");
 
     incoming.set(record.runtime, landing);
+  }
+
+  const scopedLandings: {
+    runtime: StoreRuntime<unknown>;
+    landingAt: number;
+    generation: number;
+    revision: number;
+  }[] = [];
+
+  for (const [runtime, record] of scoped) {
+    const landing = incoming.get(runtime);
+
+    if (landing === undefined) continue;
+    const { landingAt, generation, value } = landing;
+
+    if (landingAt === undefined || !Number.isFinite(landingAt))
+      throw new TypeError("A scoped Stream value requires a known landing time");
+
+    if (record.preservesLocalBase || record.preservesLocalAbsence) continue;
+
+    if (!runtime.snapshot) throw new TypeError("The scoped Stream does not accept a saved value");
+
+    scopedLandings.push({
+      runtime,
+      landingAt,
+      generation: nextGeneration(runtime.generation, generation),
+      revision: nextGeneration(runtime.scopedValueRevision ?? 0),
+    });
+    nativeWrites.push(
+      asWrite(runtime.committed, value),
+      asWrite(runtime.presence, true),
+      asWrite(runtime.hasCommittedSignal, true),
+    );
   }
 
   const cachedAdoptions = [...adoptions];
@@ -1172,6 +1379,7 @@ export function preparePassiveTransferPublication(
         stores.every((store) => store.current()),
     };
   });
+  const scopedRecords = [...scoped.values()];
   const prepared = reactive.prepareReactivePublication(nativeWrites, cachedAdoptions, links);
 
   const positioned = records.some((record) => record.kind === "positioned");
@@ -1204,8 +1412,22 @@ export function preparePassiveTransferPublication(
       if (records.some((record) => record.kind === "query" && record.caller.providerScope?.closed))
         throw new TypeError("A scoped Query caller retired before passive publication");
 
+      for (let index = 0; index < scopedRecords.length; index++)
+        if (!scopedRecords[index]!.current())
+          throw new TypeError("The scoped Stream reservation is stale");
+
       phase = "published";
+      for (let index = 0; index < scopedRecords.length; index++) scopedRecords[index]!.publish();
       prepared.publish();
+
+      for (let index = 0; index < scopedLandings.length; index++) {
+        const { runtime, landingAt, generation, revision } = scopedLandings[index]!;
+
+        runtime.hasCommitted = true;
+        runtime.lastLandingAt = landingAt;
+        runtime.generation = generation;
+        runtime.scopedValueRevision = revision;
+      }
 
       for (let index = 0; index < plans.length; index += 1) {
         const { state, after, stores, nextProjections } = plans[index]!;
@@ -1237,7 +1459,12 @@ export function preparePassiveTransferPublication(
       }
 
       for (const facet of cachedStoreFacets) restoredFacetReads.add(facet);
-      for (let index = 0; index < records.length; index += 1) records[index]!.publish();
+
+      for (let index = 0; index < records.length; index++) {
+        const record = records[index]!;
+
+        if (record.kind !== "scoped") record.publish();
+      }
     },
     notify() {
       if (phase !== "published")

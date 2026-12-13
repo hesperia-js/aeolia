@@ -4,11 +4,12 @@ import type { Graph, OpenOptions, StreamDefinition, StreamStore } from "./types.
 import {
   graphRuntimeByGraph,
   registerProjection,
+  scopedProjectionReadables,
   reportGraphContinuationError,
 } from "./registry.ts";
 import { Fault } from "../fault.ts";
 import { isObject } from "../utils.ts";
-import { signal, __internal as reactiveInternal } from "../reactive.ts";
+import { Signal, signal, __internal as reactiveInternal } from "../reactive.ts";
 import type { Readable } from "../reactive.ts";
 import { assertStoreOpen } from "./faults.ts";
 import { isLive, scheduleSweep, updateCollectionCandidate } from "./collection.ts";
@@ -19,8 +20,17 @@ import type {
   StoreRuntime,
   StreamSession,
 } from "./runtime.ts";
-import { currentPositionedSession, streamViews } from "./positioned-stream.ts";
-import type { PositionedFrame } from "./positioned-stream.ts";
+import {
+  currentPositionedSession,
+  notePositionedCaptureChange,
+  positionedCaptureEnd,
+  streamViews,
+} from "./positioned-stream.ts";
+import type {
+  PositionedCaptureEnd,
+  PositionedCaptureTerminal,
+  PositionedFrame,
+} from "./positioned-stream.ts";
 import type {
   PositionedFoldReceipt,
   PositionedStoreCheckpoint,
@@ -178,12 +188,16 @@ interface ProjectionRuntime<T, V> {
 }
 
 const sharedProjections = new WeakMap<object, ProjectionRuntime<unknown, unknown>>();
+const positionedFoldEnds = new WeakMap<object, WeakMap<object, PositionedCaptureEnd>>();
 const positionedCaptures = new WeakMap<
   object,
   {
     readonly current: () => boolean;
     readonly source: StreamStore<unknown>;
     readonly projections: readonly Projection<unknown>[];
+    readonly store: StoreRuntime<unknown>;
+    readonly session: StreamSession<unknown>;
+    readonly folds: readonly ProjectionRuntime<unknown, unknown>[];
   }
 >();
 
@@ -376,6 +390,23 @@ function finish<T, V>(
   }
 
   runtime.closed = true;
+  const session = runtime.sharedSession;
+  const positioned = session?.positioned;
+
+  if (session !== undefined && positioned !== undefined) {
+    let ends = positionedFoldEnds.get(runtime);
+
+    if (ends === undefined) positionedFoldEnds.set(runtime, (ends = new WeakMap()));
+    ends.set(
+      session,
+      positionedCaptureEnd(
+        positioned,
+        failed ? { kind: "failed", cause: reason } : { kind: "invalidated" },
+      ),
+    );
+    notePositionedCaptureChange(positioned);
+  }
+
   const state = graphRuntimeByGraph.get(runtime.graph as object);
   const resetEpoch = state?.resetEpoch;
   const resetVersion = state?.resetVersion.peek();
@@ -724,6 +755,12 @@ function makeSharedProjection<T, V>(
 
   runtime.selectedSession = selected;
 
+  if (store.scopedValueRevision !== undefined) {
+    scopedProjectionReadables.add(projection.value);
+    scopedProjectionReadables.add(projection.status);
+    scopedProjectionReadables.add(projection.error);
+  }
+
   sharedProjections.set(projection, runtime as unknown as ProjectionRuntime<unknown, unknown>);
   runtime.restartSource = () => attachSharedProjection(runtime, store, source);
   attachSharedProjection(runtime, store, source, staged?.retained, selected ?? staged?.session);
@@ -843,20 +880,31 @@ export function capturePositionedStore<Event, const Views extends readonly Proje
   });
   const frame = positioned.frame;
   const initial = frame === undefined ? positioned.initial : undefined;
-  const generation = frame?.generation ?? initial?.generation;
+  const generation = store.generation;
+  const { consuming } = session;
+  const { delivering, gap } = positioned;
+  const foldFrames = folds.map((fold) => fold.positionedFrame);
   const current = (): boolean =>
-    generation !== undefined &&
     currentPositionedSession(store, session) &&
-    session.consuming &&
-    !positioned.delivering &&
-    !positioned.gap &&
+    session.consuming === consuming &&
+    positioned.delivering === delivering &&
+    positioned.gap === gap &&
     positioned.frame === frame &&
     (frame !== undefined || positioned.initial === initial) &&
     store.generation === generation &&
     folds.every(
-      (fold) => !fold.closed && fold.sharedSession === session && fold.positionedFrame === frame,
+      (fold, index) =>
+        !fold.closed &&
+        fold.sharedSession === session &&
+        fold.positionedFrame === foldFrames[index],
     );
-  const resumable = current();
+  const resumable =
+    consuming &&
+    !delivering &&
+    !gap &&
+    (frame?.generation ?? initial?.generation) === generation &&
+    foldFrames.every((foldFrame) => foldFrame === frame) &&
+    current();
   const present = resumable && store.hasCommitted;
   const capture = Object.freeze({
     sourceIdentity: store.store,
@@ -872,9 +920,12 @@ export function capturePositionedStore<Event, const Views extends readonly Proje
   });
 
   positionedCaptures.set(capture, {
-    current: () => resumable && current(),
+    current,
     source: source as StreamStore<unknown>,
     projections: Object.freeze([...projections]),
+    store,
+    session,
+    folds,
   });
   return capture as unknown as PositionedStoreCheckpoint<
     Event,
@@ -882,11 +933,133 @@ export function capturePositionedStore<Event, const Views extends readonly Proje
   >;
 }
 
-/** Checks that the original capture still belongs to the current native cut. */
+/** Checks the original native cut. A current cut can still be non-resumable. */
 export function isPositionedStoreCheckpointCurrent(
   checkpoint: PositionedStoreCheckpoint<unknown, readonly unknown[]>,
 ): boolean {
   return positionedCaptureRecord(checkpoint)?.current() ?? false;
+}
+
+/** A notice asks the consumer to recapture. Terminal notices preserve the original cause. */
+export type PositionedStoreCaptureNotice =
+  | { readonly kind: "changed"; readonly revision: object }
+  | PositionedCaptureTerminal;
+
+/** Observes the exact native session and folds without opening or retaining a source. */
+export function observePositionedStoreCaptureState<Event, Values extends readonly unknown[]>(
+  checkpoint: PositionedStoreCheckpoint<Event, Values>,
+): Readable<PositionedStoreCaptureNotice> {
+  const record = positionedCaptureRecord(checkpoint);
+
+  if (record === undefined)
+    throw new TypeError("Expected an authentic positioned Store checkpoint.");
+
+  return createPositionedCaptureReadable(
+    new WeakRef(record.store),
+    new WeakRef(record.session),
+    record.folds.map((fold) => new WeakRef(fold)),
+  );
+}
+
+function createPositionedCaptureReadable(
+  storeRef: WeakRef<StoreRuntime<unknown>>,
+  sessionRef: WeakRef<StreamSession<unknown>>,
+  foldRefs: readonly WeakRef<ProjectionRuntime<unknown, unknown>>[],
+): Readable<PositionedStoreCaptureNotice> {
+  let terminal: PositionedCaptureTerminal | undefined;
+  let active = false;
+  let queued = false;
+  let enrollment = 0;
+  const detach = (): void => {
+    const positioned = sessionRef.deref()?.positioned;
+
+    positioned?.captureListeners?.delete(schedule);
+
+    if (positioned?.captureListeners?.size === 0) positioned.captureListeners = undefined;
+  };
+  const readTerminal = (): PositionedCaptureTerminal | undefined => {
+    const store = storeRef.deref();
+    const session = sessionRef.deref();
+    let first = session?.positioned?.captureTerminal;
+    let invalidated = false;
+
+    if (session === undefined) return { kind: "invalidated" };
+
+    for (const ref of foldRefs) {
+      const fold = ref.deref();
+      const end = fold === undefined ? undefined : positionedFoldEnds.get(fold)?.get(session);
+
+      if (end !== undefined && (first === undefined || end.order < first.order)) first = end;
+      if (fold === undefined || fold.closed || fold.sharedSession !== session) invalidated = true;
+    }
+
+    if (first !== undefined) return first.notice;
+
+    if (invalidated || store === undefined || !currentPositionedSession(store, session))
+      return { kind: "invalidated" };
+
+    return undefined;
+  };
+  const deliver = (): void => {
+    terminal ??= readTerminal();
+
+    if (terminal !== undefined) {
+      Object.freeze(terminal);
+      detach();
+    }
+
+    cell.set(terminal ?? { kind: "changed", revision: {} });
+  };
+  const schedule = (): void => {
+    if (!active || terminal !== undefined) return;
+
+    // A fold can fail before the owning Stream closes in the same turn.
+    terminal = readTerminal();
+    if (queued) return;
+
+    queued = true;
+    const scheduledEnrollment = enrollment;
+
+    // Stream and fold publication must finish before a subscriber can capture again.
+    queueMicrotask(() => {
+      if (!active || enrollment !== scheduledEnrollment) return;
+      queued = false;
+
+      try {
+        deliver();
+      } catch (cause) {
+        const graph = storeRef.deref()?.graph;
+
+        if (graph !== undefined) reportGraphContinuationError(graph, cause);
+      }
+    });
+  };
+  const cell = signal<PositionedStoreCaptureNotice>(
+    { kind: "changed", revision: {} },
+    {
+      [Signal.subtle.watched]() {
+        active = true;
+        const positioned = sessionRef.deref()?.positioned;
+
+        if (
+          positioned !== undefined &&
+          terminal === undefined &&
+          positioned.captureTerminal === undefined
+        )
+          (positioned.captureListeners ??= new Set()).add(schedule);
+
+        deliver();
+      },
+      [Signal.subtle.unwatched]() {
+        active = false;
+        queued = false;
+        enrollment += 1;
+        detach();
+      },
+    },
+  );
+
+  return cell;
 }
 
 /** @internal Validates a full target tuple before a provider reservation is admitted. */
