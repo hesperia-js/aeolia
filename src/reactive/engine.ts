@@ -1502,7 +1502,6 @@ export function watcherWatch(watcher: Watcher, signals: Signal<unknown>[]): void
 
     if (signals.length === 0) {
       state.armed = true;
-      for (const node of state.sources) attachCanonicalSource(watcher, node);
       return;
     }
 
