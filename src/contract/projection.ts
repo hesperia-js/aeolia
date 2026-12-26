@@ -1801,10 +1801,7 @@ function attachSharedProjection<T, V>(
   noteTransferChange(session);
   registerTransferWork(runtime, session.physical);
   registerTransferWork(generationSource, session.physical);
-  const nextListeners = new Set(session.listeners);
-
-  nextListeners.add(listener);
-  session.listeners = nextListeners;
+  session.listeners.add(listener);
   session.unobservedSince = undefined;
 
   if (session.positioned?.preparation?.published !== false) {
