@@ -66,13 +66,23 @@ const consumer = join(temporary, "consumer");
 const archive = join(temporary, "aeolia.tgz");
 const sourceManifest = await Bun.file(join(root, "package.json")).json();
 
+function unwrap<T>(result: PromiseSettledResult<T>): T {
+  if (result.status === "rejected") throw result.reason;
+
+  return result.value;
+}
+
 async function run(args: string[], cwd: string, expectedExit = 0): Promise<string> {
   const child = Bun.spawn(args, { cwd, stdout: "pipe", stderr: "pipe", timeout: 120_000 });
-  const [stdout, stderr, exitCode] = await Promise.all([
+  const [output, errors, exited] = await Promise.allSettled([
     new Response(child.stdout).text(),
     new Response(child.stderr).text(),
     child.exited,
   ]);
+
+  const stdout = unwrap(output);
+  const stderr = unwrap(errors);
+  const exitCode = unwrap(exited);
 
   assert.equal(exitCode, expectedExit, `${args.join(" ")}\n${stdout}\n${stderr}`);
   return stdout + stderr;
@@ -443,23 +453,21 @@ try {
       include: typeFixtures,
     }),
   );
-  await run(
-    [process.execPath, "x", "--no-install", "tsc", "--project", join(consumer, "tsconfig.json")],
-    root,
-  );
-  await run(
-    [
-      process.execPath,
-      "x",
-      "--no-install",
-      "tsc",
-      "--project",
-      join(consumer, "tsconfig.json"),
-      "--customConditions",
-      "development",
-    ],
-    root,
-  );
+  const typecheck = [
+    process.execPath,
+    "x",
+    "--no-install",
+    "tsc",
+    "--project",
+    join(consumer, "tsconfig.json"),
+  ];
+  const checks = await Promise.allSettled([
+    run(typecheck, root),
+    run([...typecheck, "--customConditions", "development"], root),
+  ]);
+
+  for (const check of checks) unwrap(check);
+
   console.log("PASS packed consumer declarations under default and development conditions");
 
   await writeFile(
