@@ -1853,6 +1853,7 @@ export function prepareRequiredTransferCapture(
   for (let index = 0; index < cached.nodes.length; index += 1)
     nodeSlots.set(cached.nodes[index]!.source, "n" + index);
 
+  let hasCachedError: boolean | undefined;
   const sourceSlot = (runtime: StoreRuntime<any>): string => {
     let slot = sourceSlots.get(runtime);
 
@@ -1887,12 +1888,8 @@ export function prepareRequiredTransferCapture(
     });
 
     witnesses.push(witness);
-    guards.push(
-      transferStoreCurrent(
-        runtime,
-        cached.nodes.some((node) => node.hasError),
-      ),
-    );
+    hasCachedError ??= cached.nodes.some((node) => node.hasError);
+    guards.push(transferStoreCurrent(runtime, hasCachedError));
 
     if (
       runtime.readerScope !== undefined &&

@@ -564,16 +564,67 @@ it("cannot acquire through fabricated query wrappers, another graph or a dispose
   }
 });
 
+const codec: RequiredTransferCodec = {
+  encodeValue: (value) => value as ClosedEncodedValue,
+  encodeFailure: (cause) => String(cause),
+  decodeValue: (value) => value,
+  decodeFailure: (failure) => new Error(String(failure)),
+};
+
+it("admits an excluded failed store only when the current capture contains a cached error", async () => {
+  const f = fixture();
+
+  try {
+    const lease = observeStore(f.graph, f.store);
+    const ready = f.store.ready;
+    const failure = new Error("request failed");
+
+    f.backend.reject(f.backend.calls[0]!, failure);
+    await expect(ready).rejects.toBe(failure);
+    expect(lease.publish(8, { transfer: "exclude" })).toBe(true);
+
+    const healthy = f.graph.api.query();
+    const healthyReady = healthy.ready;
+
+    f.backend.resolve(f.backend.calls[1]!, 3);
+    await expect(healthyReady).resolves.toBe(3);
+
+    const warm = computed(() => healthy.value.get());
+    const value = computed(() => f.store.value.get());
+    const failed = computed(() => {
+      throw failure;
+    });
+
+    expect(warm.get()).toBe(3);
+    expect(value.get()).toBe(8);
+    expect(() => failed.get()).toThrow(failure);
+
+    const first = { source: warm, construction: captureReactiveConstruction(warm) };
+    const second = { source: value, construction: captureReactiveConstruction(value) };
+    const last = { source: failed, construction: captureReactiveConstruction(failed) };
+    const options = { graphs: [f.graph], roots: [first, second], codec };
+
+    expect(() => prepareRequiredTransferCapture(options)).toThrow(TypeError);
+
+    const capture = prepareRequiredTransferCapture({ ...options, roots: [first, second, last] });
+    const commit = capture.seal();
+
+    if (!commit) throw new Error("Expected a current capture");
+    commit.publish();
+    commit.notifications.deliver();
+    await capture.retired;
+    expect(capture.image.stores.map((row) => row.hasValue)).toStrictEqual([true, false]);
+    expect(capture.image.nodes[2]!.error).toBe(String(failure));
+    expect(() => prepareRequiredTransferCapture(options)).toThrow(TypeError);
+  } finally {
+    f.graph.dispose();
+  }
+});
+
 it("maps cached observation metadata only to an existing receiver publisher", async () => {
   const source = fixture();
   const target = fixture();
   const missing = fixture();
-  const codec: RequiredTransferCodec = {
-    encodeValue: (value) => value as ClosedEncodedValue,
-    encodeFailure: (cause) => String(cause),
-    decodeValue: (value) => value,
-    decodeFailure: (failure) => new Error(String(failure)),
-  };
   let capture: ReturnType<typeof prepareRequiredTransferCapture> | undefined;
   let claim: ReturnType<typeof preparePassiveTransferClaim> | undefined;
   let missingClaim: ReturnType<typeof preparePassiveTransferClaim> | undefined;
