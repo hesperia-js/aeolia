@@ -469,6 +469,83 @@ it.each(["write", "reset"] as const)(
   },
 );
 
+it("preserves tagged scalars and store order in v2 snapshots", async () => {
+  const values = [undefined, null, true, "word", -0, NaN, Infinity, -Infinity, 42];
+  const item = createQuery({
+    name: "item",
+    key: (index: number) => String(index),
+    fetch: async (index: number) => values[index],
+  });
+  const graph = createGraph({
+    contract: defineContract({ namespace: "scalar-transfer", operations: { item } }),
+  });
+
+  try {
+    await Promise.all(values.map((_, index) => graph.api.item(values.length - 1 - index).ready));
+    const { entries } = snapshot(graph, { version: 2 });
+
+    expect(entries.map((entry) => entry.address.key)).toStrictEqual(
+      values.map((_, i) => String(i)),
+    );
+    expect(entries.map((entry) => entry.value)).toStrictEqual([
+      { $undefined: true },
+      null,
+      true,
+      "word",
+      { $num: "-0" },
+      { $num: "NaN" },
+      { $num: "Inf" },
+      { $num: "-Inf" },
+      42,
+    ]);
+  } finally {
+    graph.dispose();
+  }
+});
+
+it("stops v2 encoding when a later getter changes a previously captured scalar", () => {
+  const reads: string[] = [];
+  let change = (): void => {};
+  const first = createStore({ name: "first", initial: 1, snapshot: true });
+  const later = createStore({
+    name: "later",
+    snapshot: true,
+    initial: {
+      get trigger() {
+        reads.push("trigger");
+        change();
+        return 1;
+      },
+      get after() {
+        reads.push("after");
+        return 2;
+      },
+    },
+  });
+  const graph = createGraph({
+    contract: defineContract({ namespace: "mixed-transfer", operations: { first, later } }),
+  });
+
+  try {
+    const scalar = graph.api.first();
+
+    graph.api.later();
+    expect(snapshot(graph, { version: 2 }).entries.map((entry) => entry.value)).toStrictEqual([
+      1,
+      { trigger: 1, after: 2 },
+    ]);
+    expect(reads).toStrictEqual(["trigger", "after"]);
+    reads.length = 0;
+    change = () => scalar.set(2);
+
+    expect(() => snapshot(graph, { version: 2 })).toThrow(new Fault("encoding", ["first"]));
+    expect(reads).toStrictEqual(["trigger"]);
+    expect(scalar.value.get()).toBe(2);
+  } finally {
+    graph.dispose();
+  }
+});
+
 it("fences a raw source value when its getter writes a successor during v2 encoding", () => {
   const definition = createStore({
     name: "payload",
