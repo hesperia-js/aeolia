@@ -84,6 +84,29 @@ test("scoped transfer rejects stale claims and keeps local values", async () => 
     const fixed = byView();
     const named = byKey("room");
     const independent = byKey("other");
+    const absent = byKey("unused");
+    const reserveAndRelease = async () => {
+      const claim = binding.prepareAdoption("unused");
+
+      claim.discard();
+      await claim.retired;
+    };
+
+    await reserveAndRelease();
+    const afterRelease = byKey("unused");
+
+    assert.equal(absent.seal(), undefined);
+    absent.discard();
+    const absentCommit = afterRelease.seal()!;
+
+    absentCommit.publish();
+    absentCommit.notifications.deliver();
+    assert.equal(afterRelease.image.scopedStreams![0]!.hasValue, false);
+    const missing = byKey("unused");
+
+    await reserveAndRelease();
+    assert.equal(missing.seal(), undefined);
+    missing.discard();
     const temporary = binding.prepareAdoption("room");
 
     temporary.discard();
@@ -161,30 +184,34 @@ test("scoped transfer rejects stale claims and keeps local values", async () => 
     beforeReset.discard();
     await beforeReset.retired;
     const local = target.prepare(undefined);
+    const retain = async (present: boolean) => {
+      const retained = target.prepareAdoption("room");
+      const replay = adopt(retained, {
+        ...codec,
+        decodeValue() {
+          throw new Error("A local session must bypass decoding");
+        },
+      });
 
+      try {
+        assert.throws(() => adopt(reserved), TypeError);
+        const commit = replay.seal()!;
+
+        commit.publish();
+        commit.notifications.deliver();
+        await replay.retired;
+        assert.equal(retained.store.available.get(), present);
+        assert.equal(retained.store.value.get(), undefined);
+        assert.equal(opens, 0);
+      } finally {
+        replay.discard();
+        await replay.retired;
+      }
+    };
+
+    await retain(false);
     local.store.set(undefined);
-    const retained = target.prepareAdoption("room");
-    const replay = adopt(retained, {
-      ...codec,
-      decodeValue() {
-        throw new Error("A retained local value must bypass decoding");
-      },
-    });
-
-    try {
-      assert.throws(() => adopt(reserved), TypeError);
-      const commit = replay.seal()!;
-
-      commit.publish();
-      commit.notifications.deliver();
-      await replay.retired;
-      assert.equal(retained.store.available.get(), true);
-      assert.equal(retained.store.value.get(), undefined);
-      assert.equal(opens, 0);
-    } finally {
-      replay.discard();
-      await replay.retired;
-    }
+    await retain(true);
   } finally {
     await Promise.all([sender.retire(), receiver.retire()]);
   }
