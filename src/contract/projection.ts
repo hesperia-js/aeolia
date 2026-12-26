@@ -3615,6 +3615,28 @@ export function positionedFoldReceipt<Value>(
   return runtime?.positioned?.latestReceipt;
 }
 
+const completedFolds = new WeakMap<
+  PositionedStoreSessionState<unknown>,
+  { readonly identity: object; readonly current: () => boolean }
+>();
+
+function allParticipantsFolded(
+  group: PositionedStoreSessionState<unknown>,
+  event: PositionedStoreEvent,
+): boolean {
+  const completed = completedFolds.get(group);
+
+  if (completed?.identity === event.identity && completed.current()) return true;
+
+  for (const participant of group.participants) {
+    if (participant.failed || participant.event !== event) return false;
+  }
+
+  // Joining, closing, failing and folding all change the group epoch.
+  completedFolds.set(group, { identity: event.identity, current: transferEpochCurrent(group) });
+  return true;
+}
+
 function acknowledgePositionedStoreFold(
   receipt: PositionedFoldReceipt<unknown>,
   record: {
@@ -3650,7 +3672,7 @@ function acknowledgePositionedStoreFold(
     !group.participants.has(participant) ||
     participant.event !== event ||
     participant.failed ||
-    [...group.participants].some((required) => required.failed || required.event !== event)
+    !allParticipantsFolded(group, event)
   )
     throw new TypeError("Fold receipt is not at the current completed Store group frontier");
 
@@ -3700,7 +3722,7 @@ function acknowledgePositionedStoreFold(
     !lease.released &&
     (group.preparation?.lifetime === undefined ||
       group.preparation.lifetime.currentAt(readerLifetimeNow())) &&
-    [...group.participants].every((required) => !required.failed && required.event === event);
+    allParticipantsFolded(group, event);
 
   if (!current)
     throw new TypeError("Positioned Store reader changed during provider currentness validation");
