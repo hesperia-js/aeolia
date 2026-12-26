@@ -333,3 +333,60 @@ test("joins the exact raw mutation dispatch through its original physical work",
     graph.dispose();
   }
 });
+
+test("keeps duplicate address scopes separate from another operation's mutation coverage", async () => {
+  const runs: string[] = [];
+  const query = createQuery({
+    name: "coverage.query",
+    key: (id: string) => id,
+    fetch: async (id) => id,
+  });
+  const mutate = createMutation({
+    name: "coverage.mutate",
+    run: async (input: { id: string }) => {
+      runs.push(input.id);
+    },
+    affects: [affects(query, { select: (input: { id: string }) => input.id })],
+  });
+  const graph = createGraph({
+    contract: { namespace: "coverage", operations: { query, mutate } },
+  });
+
+  try {
+    const first = graph.api.query("first");
+    const last = graph.api.query("last");
+
+    await Promise.all([first.ready, last.ready]);
+    const start = (stores: (typeof first)[]) => {
+      const input = { id: "last" };
+      const scopes = stores.map((store) => createTransferScope(graph, graph.api.query, store));
+      const plan = prepareTransferOperation(scopes, [
+        { role: "raw", source: graph.api.mutate, input },
+      ]);
+      const commit = plan.seal()!;
+
+      commit.publish();
+      commit.notifications.deliver();
+      return { input, operation: plan.operation };
+    };
+    const allowed = start([first, first, last]);
+    const denied = start([first]);
+
+    await graph.api.mutate(allowed.input);
+    expect(last.status.get()).toBe("stale");
+    expect(first.status.get()).toBe("ready");
+    expect(() => graph.api.mutate(denied.input)).toThrow(TypeError);
+    expect(runs).toStrictEqual(["last"]);
+
+    for (const { operation } of [allowed, denied]) {
+      const retirement = prepareTransferOperationRetirement(operation);
+      const commit = retirement.seal()!;
+
+      commit.publish();
+      commit.notifications.deliver();
+      await retirement.retired;
+    }
+  } finally {
+    graph.dispose();
+  }
+});
