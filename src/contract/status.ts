@@ -110,6 +110,8 @@ export function createCaller<T>(
   windowMs: number,
   abortSignal?: AbortSignal,
 ): QueryCaller<T> {
+  if (Number.isFinite(windowMs)) runtime.hasSeenFiniteWindow = true;
+
   const label = `query:${query.name}:${runtime.key as string}:status`;
   const statusCell = signal<StoreStatus>("empty", { label: `${label}:cell` });
   const status = computed(
