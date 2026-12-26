@@ -31,6 +31,7 @@ import type { TransferPublication } from "./contract/query-policy.ts";
 import { getObservationTransferFacet } from "./contract/observation-state.ts";
 import {
   transferPositionedCheckpoint,
+  transferProjectionSource,
   type TransferPositionedCheckpoint,
 } from "./contract/projection.ts";
 import type { PositionedStreamAccess, ProjectionPolicy } from "./contract/projection.ts";
@@ -2053,31 +2054,27 @@ export function prepareRequiredTransferCapture(
       continue;
     }
 
-    if (transferProjection(node.source) !== undefined) {
-      let found = false;
+    const projection = transferProjection(node.source);
 
-      for (const record of positionedRecords) {
-        const facet = record.capture.facet(node.source as object);
+    if (projection !== undefined) {
+      const source = transferProjectionSource(projection.owner);
+      const record = source === undefined ? undefined : positionedByRuntime.get(source);
+      const facet = record?.capture.facet(node.source);
 
-        if (facet === undefined) continue;
-        nodes.push({
-          slot,
-          kind: "native",
-          store: sourceSlot(record.capture.runtime),
-          positioned: record.slot,
-          projection: facet.index,
-          facet: facet.role,
-          sources: dependencies,
-          hasValue: false,
-          hasError: false,
-        });
-        found = true;
-        break;
-      }
-
-      if (!found)
+      if (record === undefined || facet === undefined)
         throw new TypeError("Required projection needs its enrolled authentic positioned group");
 
+      nodes.push({
+        slot,
+        kind: "native",
+        store: sourceSlot(record.capture.runtime),
+        positioned: record.slot,
+        projection: facet.index,
+        facet: facet.role,
+        sources: dependencies,
+        hasValue: false,
+        hasError: false,
+      });
       continue;
     }
 

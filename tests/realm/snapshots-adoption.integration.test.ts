@@ -2124,6 +2124,78 @@ it("maps positioned projection ordinals and aliases from one captured cut", asyn
   }
 });
 
+it("matches projection facets to their exact store when checkpoints are reversed", async () => {
+  const backend = testBackend();
+  const events = createPositionedStream<string, number, string, number, object>({
+    name: "realm.channels",
+    key: (channel) => channel,
+    source: {
+      open: backend.stream<string, { position: number; value: number }>("events"),
+      validateReader: () => true,
+      isReaderCurrent: () => true,
+      acknowledge: () => undefined,
+      releaseReader: () => undefined,
+    },
+  });
+  const graph = createGraph({ contract: queryContract({ events }) });
+
+  try {
+    const left = graph.api.events("left");
+    const right = graph.api.events("right");
+    const sum = { kind: "reduce" as const, initial: 0, step: (a: number, b: number) => a + b };
+    const first = project(left, sum);
+    const second = project(right, { ...sum, initial: 1 });
+    const ready = Promise.all([
+      until(first.value, (value) => value === 3),
+      until(second.value, (value) => value === 4),
+    ]);
+
+    backend.emit("events", { position: 1, value: 3 });
+    await ready;
+    const source = computed(() =>
+      first.status.get() === "open" && second.error.get() === undefined
+        ? first.value.get() + second.value.get()
+        : -1,
+    );
+
+    expect(source.get()).toBe(7);
+    const a = capturePositionedStore(left, [first]);
+    const b = capturePositionedStore(right, [second]);
+    const prepare = (...positioned: (typeof a)[]) =>
+      prepareRequiredTransferCapture({
+        graphs: [graph],
+        roots: [{ source, construction: captureReactiveConstruction(source) }],
+        positioned,
+        codec: requiredTransferCodec,
+      });
+    const plan = prepare(b, a);
+
+    try {
+      expect(
+        plan.image.nodes
+          .filter((node) => node.kind === "native")
+          .map((node) => [node.facet, node.positioned, node.store]),
+      ).toStrictEqual([
+        ["projection-status", "p1", plan.image.positioned![1]!.store],
+        ["projection-error", "p0", plan.image.positioned![0]!.store],
+        ["projection-value", "p1", plan.image.positioned![1]!.store],
+        ["projection-value", "p0", plan.image.positioned![0]!.store],
+      ]);
+    } finally {
+      plan.discard();
+      await plan.retired;
+    }
+
+    expect(() => prepare(b)).toThrow(
+      "Required projection needs its enrolled authentic positioned group",
+    );
+    expect(() => prepare(b, a, b)).toThrow("Required positioned session must be enrolled once");
+    expect(backend.calls).toHaveLength(2);
+  } finally {
+    graph.dispose();
+  }
+});
+
 it("joins staged observation metadata only through the exact pending lease", async () => {
   const backend = testBackend();
   const query = createQuery({
