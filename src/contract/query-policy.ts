@@ -53,23 +53,56 @@ interface StoreRecord {
 const storeRecords = new WeakMap<object, StoreRecord>();
 
 interface AddressBook {
+  coverageVersion: object;
   current: Map<string, CoverageRecord>;
   version: object;
 }
-interface CoverageRecord {
+class CoverageRecord {
   readonly owner: object;
+
   readonly key: string;
-  readonly initialVersion: object;
-  operations: Set<OperationRecord>;
-  version: object;
+
+  readonly initialVersion = {};
+
+  readonly #graphBook: AddressBook;
+
+  #operations = new Set<OperationRecord>();
+
+  #version: object = this.initialVersion;
+
+  constructor(info: TransferSourceRegistration, key: string) {
+    this.owner = info.binding ?? info.graph;
+    this.key = key;
+    this.#graphBook = book(info.graph);
+  }
+
+  get operations(): ReadonlySet<OperationRecord> {
+    return this.#operations;
+  }
+
+  get version(): object {
+    return this.#version;
+  }
+
+  publish(change: { readonly next: Set<OperationRecord>; readonly nextVersion: object }): void {
+    this.#operations = change.next;
+    this.#version = change.nextVersion;
+    this.#graphBook.coverageVersion = change.nextVersion;
+  }
 }
+
 const books = new WeakMap<object, AddressBook>();
+
+/** @internal Raw and bound address publications invalidate snapshots of their owning graph. */
+export function snapshotCoverageVersion(graph: Graph): object | undefined {
+  return books.get(graph)?.coverageVersion;
+}
 
 function book(owner: object): AddressBook {
   let record = books.get(owner);
 
   if (record === undefined) {
-    record = { current: new Map(), version: {} };
+    record = { current: new Map(), version: {}, coverageVersion: {} };
     books.set(owner, record);
   }
 
@@ -104,11 +137,6 @@ export function captureSnapshotCoverage(runtime: StoreRuntime<any>): {
   };
 }
 
-function newCoverage(owner: object, key: string): CoverageRecord {
-  const initialVersion = {};
-
-  return { owner, key, operations: new Set(), initialVersion, version: initialVersion };
-}
 function storeRecord(runtime: StoreRuntime<any>): StoreRecord {
   let record = storeRecords.get(runtime);
 
@@ -735,7 +763,7 @@ function scopeAt(
   let coverage = addressBook.current.get(key);
 
   if (coverage === undefined) {
-    coverage = newCoverage(owner, key);
+    coverage = new CoverageRecord(info, key);
     addressBook.current.set(key, coverage);
     addressBook.version = {};
   }
@@ -887,7 +915,7 @@ export function prepareTransferOperation(
   operationRecords.set(handle, record);
   const changes: {
     coverage: CoverageRecord;
-    previous: Set<OperationRecord>;
+    previous: ReadonlySet<OperationRecord>;
     next: Set<OperationRecord>;
     version: object;
     nextVersion: object;
@@ -927,8 +955,7 @@ export function prepareTransferOperation(
       for (let index = 0; index < changes.length; index += 1) {
         const change = changes[index]!;
 
-        change.coverage.operations = change.next;
-        change.coverage.version = change.nextVersion;
+        change.coverage.publish(change);
       }
 
       record.active = true;
@@ -1057,7 +1084,7 @@ export function prepareTransferScopeSuccessors(
     let coverage = bookChange.next.get(key);
 
     if (coverage === undefined) {
-      coverage = newCoverage(info.binding ?? info.graph, key);
+      coverage = new CoverageRecord(info, key);
       bookChange.next.set(key, coverage);
     }
 
@@ -1067,7 +1094,7 @@ export function prepareTransferScopeSuccessors(
   const changes = new Map<
     CoverageRecord,
     {
-      previous: Set<OperationRecord>;
+      previous: ReadonlySet<OperationRecord>;
       version: object;
       next: Set<OperationRecord>;
       nextVersion: object;
@@ -1142,8 +1169,7 @@ export function prepareTransferScopeSuccessors(
         const coverage = row[0];
         const change = row[1];
 
-        coverage.operations = change.next;
-        coverage.version = change.nextVersion;
+        coverage.publish(change);
       }
 
       for (let index = 0; index < scopeRows.length; index += 1) {
@@ -1190,7 +1216,7 @@ export function prepareTransferOperationRetirement(
   if (!finished()) throw new TypeError("Native original retirement is still unknown or incomplete");
   const changes: {
     coverage: CoverageRecord;
-    previous: Set<OperationRecord>;
+    previous: ReadonlySet<OperationRecord>;
     next: Set<OperationRecord>;
     version: object;
     nextVersion: object;
@@ -1237,8 +1263,7 @@ export function prepareTransferOperationRetirement(
       for (let index = 0; index < changes.length; index += 1) {
         const change = changes[index]!;
 
-        change.coverage.operations = change.next;
-        change.coverage.version = change.nextVersion;
+        change.coverage.publish(change);
       }
 
       record.active = false;

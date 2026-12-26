@@ -13,6 +13,7 @@ import {
   prepareTransferOperationRetirement,
   prepareTransferScopeSuccessors,
   snapshot,
+  type TransferPublication,
 } from "../../src/index.ts";
 
 for (const kind of ["raw", "bound"] as const) {
@@ -370,4 +371,115 @@ for (const version of [1, 2] as const) {
       }
     });
   }
+}
+
+for (const change of [
+  "publish",
+  "retire",
+  "bound retirement",
+  "successor",
+  "excluded",
+  "unrelated",
+] as const) {
+  it(`checks other snapshot addresses before the next getter on ${change}`, async () => {
+    let onRead = (): void => {};
+    const reads: string[] = [];
+    const trigger = createStore({
+      name: "trigger",
+      snapshot: true,
+      initial: {
+        get first() {
+          reads.push("first");
+          onRead();
+          return 1;
+        },
+        get second() {
+          reads.push("second");
+          return 2;
+        },
+      },
+    });
+    const query = createQuery({
+      name: "item",
+      key: () => "item",
+      fetch: async () => 42,
+      snapshot: change !== "excluded",
+    });
+    const mutation = createMutation({
+      name: "update",
+      run: async (_input: object) => {},
+      affects: [],
+    });
+    const contract = defineContract({
+      namespace: "snapshot-getters",
+      operations: { trigger, query, mutation },
+    });
+    const graph = createGraph({ contract });
+    const owner =
+      change === "unrelated" || change === "successor" ? createGraph({ contract }) : graph;
+
+    try {
+      graph.api.trigger();
+      const binding =
+        change === "bound retirement"
+          ? bindOperation(owner, query, {
+              context: createBindingContext(owner),
+              profile: {},
+              fetch: query.fetch,
+            })
+          : undefined;
+      const store = binding ? binding.member() : owner.api.query();
+
+      if (owner !== graph) await graph.api.query().ready;
+
+      await store.ready;
+      const scope = createTransferScope(owner, binding ?? owner.api.query, store);
+      const input = {};
+      const plan = prepareTransferOperation(
+        [scope],
+        [{ role: "raw", source: owner.api.mutation, input }],
+      );
+      const publish = (pending: TransferPublication): void => {
+        const commit = pending.seal();
+
+        if (!commit) throw new Error("The operation did not seal");
+        commit.publish();
+        commit.notifications.deliver();
+      };
+
+      if (change === "successor") {
+        publish(plan);
+        const successor = prepareTransferScopeSuccessors([
+          {
+            operation: plan.operation,
+            predecessor: scope,
+            graph,
+            source: graph.api.query,
+            input: undefined,
+          },
+        ]);
+
+        onRead = () => publish(successor);
+      } else if (change === "retire" || change === "bound retirement") {
+        publish(plan);
+        await owner.api.mutation(input);
+        const retirement = prepareTransferOperationRetirement(plan.operation);
+
+        onRead = () => publish(retirement);
+      } else {
+        onRead = () => publish(plan);
+      }
+
+      if (change === "unrelated" || change === "excluded") {
+        expect(snapshot(graph).entries.trigger?.value).toEqual({ first: 1, second: 2 });
+        expect(reads).toEqual(["first", "second"]);
+      } else {
+        expect(() => snapshot(graph)).toThrow("encoding: item");
+        expect(reads).toEqual(["first"]);
+      }
+    } finally {
+      graph.dispose();
+      if (owner !== graph) owner.dispose();
+    }
+  });
 }
