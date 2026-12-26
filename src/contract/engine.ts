@@ -577,6 +577,13 @@ function adoptRealmEntries(
         }
       > = [];
 
+      // Detached, undeclared stores start at undefined. Their only write cannot
+      // invoke authored equality, so validate the batch before and after preparation.
+      const allNew = rows.every(
+        (row) => row.previous === undefined && row.definition === undefined,
+      );
+      const checkEquality = allNew ? () => {} : validateRows;
+
       validateRows();
 
       for (const row of rows) {
@@ -597,9 +604,10 @@ function adoptRealmEntries(
           write: reactiveInternal.prepareAdoptionWrites(
             row.runtime.committed,
             writes,
-            validateRows,
+            checkEquality,
           ),
         });
+        if (allNew && prepared.length < rows.length) continue;
         validateRows();
 
         for (const prior of prepared)
