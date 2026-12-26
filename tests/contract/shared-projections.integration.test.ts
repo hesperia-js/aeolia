@@ -199,6 +199,39 @@ it("projects every shared emission without reopening, replaying, or observing di
   }
 });
 
+it("skips a closed shared fold and defers its replacement until the next emission", async () => {
+  const { backend, graph, source } = setup();
+  const first = project(source, { kind: "accumulate", max: 2 });
+  const retiring = project(source, { kind: "accumulate", max: 2 });
+  const last = project(source, { kind: "accumulate", max: 2 });
+  let replacement: Projection<readonly number[]> | undefined;
+  const stop = subscribe(first.value, (items) => {
+    if (items.length !== 1) return;
+    retiring.close();
+    replacement = project(source, { kind: "accumulate", max: 2 });
+  });
+
+  try {
+    const delivered = until(last.value, (items) => items.length === 1);
+
+    backend.emit("shared-events", 1);
+    await delivered;
+    expect(retiring.status.get()).toBe("closed");
+    expect(retiring.value.get()).toStrictEqual([]);
+    expect(replacement!.value.get()).toStrictEqual([]);
+    const next = until(replacement!.value, (items) => items.length === 1);
+
+    backend.emit("shared-events", 2);
+    await next;
+    expect(replacement!.value.get()).toStrictEqual([2]);
+    expect(last.value.get()).toStrictEqual([1, 2]);
+    expect(backend.calls).toHaveLength(1);
+  } finally {
+    stop();
+    graph.dispose();
+  }
+});
+
 it("starts a positioned shared projection at the next event when it joins during delivery", async () => {
   const backend = testBackend();
   const stream = createPositionedStream<void, number, string, number, object>({
