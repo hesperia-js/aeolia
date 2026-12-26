@@ -207,6 +207,30 @@ describe("canonical Signals graph behavior", () => {
     expect(runs).toBe(3);
   });
 
+  it("pulls changed and failed rows after repeated cold reads of a derived total", () => {
+    const price = new Signal.State(4);
+    const quantity = new Signal.State(2);
+    const tax = new Signal.State(3);
+    const amount = new Signal.Computed(() => {
+      if (quantity.get() < 0) throw new Error("invalid quantity");
+      return price.get() * quantity.get();
+    });
+    const fee = new Signal.Computed(() => tax.get() * 2);
+    const total = new Signal.Computed(() => amount.get() + fee.get());
+
+    expect([total.get(), total.get(), total.get()]).toStrictEqual([14, 14, 14]);
+    tax.set(1);
+    expect([total.get(), total.get(), total.get()]).toStrictEqual([10, 10, 10]);
+    quantity.set(-1);
+    expect(() => total.get()).toThrow("invalid quantity");
+    expect(() => total.get()).toThrow("invalid quantity");
+    quantity.set(3);
+    expect([total.get(), total.get(), total.get()]).toStrictEqual([14, 14, 14]);
+    price.set(8);
+    expect(amount.get()).toBe(24);
+    expect(total.get()).toBe(26);
+  });
+
   it("does not rerun a downstream Computed when every dirty branch settles equal", () => {
     const source = new Signal.State(0);
     const parity = new Signal.Computed(() => source.get() % 2);
@@ -506,8 +530,17 @@ describe("canonical Signals graph behavior", () => {
       if (adoptionCommit === undefined)
         throw new Error("The compatible warm adoption did not seal");
 
+      const slug = new Signal.Computed(() => targetServerState.get().toUpperCase());
+      const heading = new Signal.Computed(() => `Source ${slug.get()}`);
+
+      expect([heading.get(), heading.get(), heading.get()]).toStrictEqual([
+        "Source BROWSER",
+        "Source BROWSER",
+        "Source BROWSER",
+      ]);
       adoptionCommit.publish();
       adoptionPublished = true;
+      expect(heading.get()).toBe("Source SERVER");
       expect(targetState.get()).toBe(5);
       expect(targetDerived.get()).toBe(10);
       expect(targetRuns).toBe(2);

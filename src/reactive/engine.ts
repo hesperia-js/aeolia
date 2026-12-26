@@ -393,6 +393,7 @@ function notifyLiveness(node: Node<unknown>, live: boolean): void {
 
 function activate(node: Node<unknown>): void {
   if (node.live) return;
+  validatedTotals = undefined;
   node.live = true;
   node.captureEpoch += 1;
   invokeLifecycle(node, node.watchedCallback);
@@ -767,6 +768,7 @@ function recompute<T>(node: ComputedNode<T>): void {
   );
 
   replaceDependencies(node as ComputedNode<unknown>, frame);
+  validatedTotals = undefined;
   if (node.explicitGraphId === undefined) node.graphId = frame.graphId;
   node.hasRun = true;
   node.marked = false;
@@ -793,6 +795,46 @@ function recompute<T>(node: ComputedNode<T>): void {
   if (linkedFirstRun) queueLinkedEvaluation(node as ComputedNode<unknown>, previousToken);
 }
 
+// A quiescent pull can reuse a two-level, cold graph until the next publication or activation.
+let validatedTotals: WeakSet<ComputedNode<unknown>> | undefined;
+
+function coldInputsCurrent(node: ComputedNode<unknown>): boolean {
+  if (
+    node.live ||
+    !node.hasRun ||
+    node.hasError ||
+    node.adoptedBaseline !== undefined ||
+    node.linkedBaseline !== undefined ||
+    node.dependencies[0]?.kind !== "computed" ||
+    !transferQuiescent()
+  )
+    return false;
+
+  if (validatedTotals?.has(node)) return true;
+
+  for (const child of node.dependencies) {
+    if (
+      child.kind !== "computed" ||
+      child.live ||
+      !child.hasRun ||
+      child.hasError ||
+      child.computing ||
+      child.adoptedBaseline !== undefined ||
+      child.linkedBaseline !== undefined ||
+      child.token !== node.dependencyTokens.get(child)
+    )
+      return false;
+
+    for (const input of child.dependencies) {
+      if (input.kind !== "signal" || input.token !== child.dependencyTokens.get(input))
+        return false;
+    }
+  }
+
+  (validatedTotals ??= new WeakSet()).add(node);
+  return true;
+}
+
 export function readNode<T>(node: Node<T>, shouldTrack: boolean): T {
   ensureReadableOperationAllowed(node as Node<unknown>);
   const frame = trackingStack[trackingStack.length - 1];
@@ -817,7 +859,7 @@ export function readNode<T>(node: Node<T>, shouldTrack: boolean): T {
   let readFailed = false;
 
   try {
-    ensureFreshComputed(node);
+    if (!coldInputsCurrent(source as ComputedNode<unknown>)) ensureFreshComputed(node);
   } catch (error) {
     readFailed = true;
     readFailure = error;
@@ -1156,6 +1198,7 @@ function writeState<T>(
 }
 
 function publishState<T>(node: SignalNode<T>, value: T, equal: boolean): void {
+  validatedTotals = undefined;
   node.writeEpoch += 1;
   node.captureEpoch += 1;
 
@@ -2592,6 +2635,7 @@ export function transferPrepare(
       return true;
     },
     publish: (): void => {
+      validatedTotals = undefined;
       if (published) throw new TypeError("Reactive transfer was already published");
       published = true;
 
@@ -2746,6 +2790,7 @@ export const __internal = Object.freeze({
       // Reentrant equality can leave an obsolete result beside successor tokens.
       // Cold reads ignore marked when those tokens match, so invalidate the cached run.
       if (node.kind === "computed" && !current()) {
+        validatedTotals = undefined;
         node.hasRun = false;
         node.marked = true;
         node.nativeBatchRead = undefined;
