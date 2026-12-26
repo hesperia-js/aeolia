@@ -338,6 +338,48 @@ describe("QueryStore.ready", () => {
     graph.dispose();
   });
 
+  it("excludes a superseded request from status during its synchronous abort callback", async () => {
+    const backend = testBackend();
+    const respond = backend.respond<string, number>("refresh");
+    const statuses: string[] = [];
+    let readStatus: () => string;
+    const refresh = createQuery({
+      name: "refresh",
+      key: (input: string) => input,
+      fetch: (input, options) => {
+        options.abortSignal.addEventListener("abort", () => statuses.push(readStatus()), {
+          once: true,
+        });
+        return respond(input, options);
+      },
+    });
+    const graph = createGraph({
+      contract: defineContract({ namespace: "refresh", operations: { refresh } }),
+    });
+
+    try {
+      const view = graph.api.refresh("same", { initial: 1 });
+
+      readStatus = () => graph.api.refresh("same").status.get();
+      const first = view.revalidate();
+
+      expect(view.status.get()).toBe("revalidating");
+      const latest = view.revalidate();
+
+      expect(statuses).toStrictEqual(["ready"]);
+      expect(backend.calls).toHaveLength(2);
+      expect(view.status.get()).toBe("revalidating");
+      backend.resolve(backend.calls[1]!, 3);
+      await latest;
+      backend.resolve(backend.calls[0]!, 2);
+      await first;
+      expect(view.value.get()).toBe(3);
+      expect(view.status.get()).toBe("ready");
+    } finally {
+      graph.dispose();
+    }
+  });
+
   it("resolves a waiting value from a local committed write", async () => {
     const backend = testBackend();
     const graph = graphFor(backend);
