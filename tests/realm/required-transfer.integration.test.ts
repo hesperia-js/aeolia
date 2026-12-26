@@ -36,7 +36,161 @@ function committedNumber(source: Readable<number | undefined>): number {
   return value;
 }
 
-test("the page restores equal Channel keys by binding and keeps a committed local undefined", async () => {
+test("scoped transfer rejects stale claims and keeps local values", async () => {
+  let opens = 0;
+  const stream = createStream({
+    name: "samples",
+    key: (_input: void) => "room",
+    open(_input: void): AsyncIterable<number | undefined> {
+      opens++;
+      throw new Error("Passive transfer opened the source");
+    },
+  });
+  const contract = defineContract({ namespace: "samples", operations: { stream } });
+  const sender = createGraph({ contract });
+  const receiver = createGraph({ contract });
+  const binding = createStreamScope(sender).bind(stream, sender.api.stream);
+  const target = createStreamScope(receiver).bind(stream, receiver.api.stream);
+  const codec: RequiredTransferCodec = {
+    encodeValue: (value) => Number(value),
+    decodeValue: (value) => value,
+    encodeFailure() {
+      throw new Error("Unexpected failure");
+    },
+    decodeFailure() {
+      throw new Error("Unexpected failure");
+    },
+  };
+
+  try {
+    const session = binding.prepare(undefined);
+    const source = session.store.value;
+
+    session.store.set(8);
+    const byView = () =>
+      prepareRequiredTransferCapture({
+        graphs: [sender],
+        roots: [{ source, construction: captureReactiveConstruction(source) }],
+        streamBindings: [{ binding, reference: "samples" }],
+        codec,
+      });
+    const byKey = (key: string) =>
+      prepareRequiredTransferCapture({
+        graphs: [sender],
+        roots: [],
+        streamBindings: [{ binding, reference: "samples", keys: [key] }],
+        codec,
+      });
+    const fixed = byView();
+    const named = byKey("room");
+    const independent = byKey("other");
+    const temporary = binding.prepareAdoption("room");
+
+    temporary.discard();
+    await temporary.retired;
+    const fresh = byView();
+
+    try {
+      assert.equal(fixed.seal(), undefined);
+      assert.equal(named.seal(), undefined);
+      fixed.discard();
+      named.discard();
+
+      for (const capture of [fresh, independent]) {
+        const commit = capture.seal()!;
+
+        commit.publish();
+        commit.notifications.deliver();
+      }
+    } finally {
+      fixed.discard();
+      named.discard();
+      fresh.discard();
+      independent.discard();
+    }
+
+    const beforeReuse = byView();
+
+    session.close();
+    await session.retired;
+    const replacement = binding.prepare(undefined);
+
+    replacement.store.set(13);
+    assert.equal(beforeReuse.seal(), undefined);
+    beforeReuse.discard();
+    assert.throws(byView, TypeError);
+    const row = fresh.image.scopedStreams![0]!;
+    const obsolete = target.prepareAdoption("room");
+    const adopt = (claim: typeof obsolete, decoder = codec) =>
+      prepareRequiredTransferAdoption(fresh.image, {
+        graphs: [receiver],
+        sources: [{ slot: row.slot, claim }],
+        streamBindings: [{ binding: target, reference: "samples" }],
+        mappedStateWrites: [],
+        reactive: [],
+        codec: decoder,
+      });
+    const abandoned = adopt(obsolete);
+
+    obsolete.discard();
+    await obsolete.retired;
+    const successor = target.prepareAdoption("room");
+
+    try {
+      assert.equal(abandoned.seal(), undefined);
+      abandoned.discard();
+      await abandoned.retired;
+      assert.throws(() => adopt(obsolete), TypeError);
+      const next = adopt(successor);
+      const commit = next.seal()!;
+
+      commit.publish();
+      commit.notifications.deliver();
+      await next.retired;
+      assert.equal(successor.store.value.get(), 8);
+    } finally {
+      successor.discard();
+      await successor.retired;
+    }
+
+    const reserved = target.prepareAdoption("room");
+    const beforeReset = adopt(reserved);
+
+    await receiver.reset();
+    assert.equal(beforeReset.seal(), undefined);
+    beforeReset.discard();
+    await beforeReset.retired;
+    const local = target.prepare(undefined);
+
+    local.store.set(undefined);
+    const retained = target.prepareAdoption("room");
+    const replay = adopt(retained, {
+      ...codec,
+      decodeValue() {
+        throw new Error("A retained local value must bypass decoding");
+      },
+    });
+
+    try {
+      assert.throws(() => adopt(reserved), TypeError);
+      const commit = replay.seal()!;
+
+      commit.publish();
+      commit.notifications.deliver();
+      await replay.retired;
+      assert.equal(retained.store.available.get(), true);
+      assert.equal(retained.store.value.get(), undefined);
+      assert.equal(opens, 0);
+    } finally {
+      replay.discard();
+      await replay.retired;
+    }
+  } finally {
+    await Promise.all([sender.retire(), receiver.retire()]);
+  }
+});
+
+test("distinct bindings share a key and keep committed undefined", async () => {
   let keys = 0;
   let opens = 0;
   const messages = createStream({
@@ -47,11 +201,11 @@ test("the page restores equal Channel keys by binding and keeps a committed loca
     },
     open(_input: void): AsyncIterable<number | undefined> {
       opens++;
-      throw new Error("Page adoption opened a connection");
+      throw new Error("Passive adoption opened a connection");
     },
   });
   const contract = defineContract({ namespace: "shop", operations: { messages } });
-  const makePage = () => {
+  const makeReplica = () => {
     const graph = createGraph({ contract });
     const support = createStreamScope(graph).bind(messages, graph.api.messages);
     const sales = createStreamScope(graph).bind(messages, graph.api.messages);
@@ -66,9 +220,9 @@ test("the page restores equal Channel keys by binding and keeps a committed loca
       ],
     };
   };
-  const server = makePage();
-  const browser = makePage();
-  const foreign = makePage();
+  const server = makeReplica();
+  const browser = makeReplica();
+  const foreign = makeReplica();
   const decoded: unknown[] = [];
   const codec: RequiredTransferCodec = {
     encodeValue(value) {
@@ -231,7 +385,7 @@ test("the page restores equal Channel keys by binding and keeps a committed loca
   }
 });
 
-test("a scoped page refuses excluded dependencies before encoding and closes stale restores", async () => {
+test("scoped transfer rejects excluded dependencies and stale claims", async () => {
   const rooms = createStream({
     name: "rooms",
     key: () => "room/7",

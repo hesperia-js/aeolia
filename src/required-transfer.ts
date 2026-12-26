@@ -9,8 +9,8 @@ import {
   scopedProjectionReadables,
 } from "./contract/registry.ts";
 import {
-  readScopedPageAddress,
   readScopedStreamBinding,
+  readScopedStreamKey,
   readScopedStreamStore,
   type ScopedStreamBinding,
 } from "./contract/stream-scope.ts";
@@ -146,7 +146,7 @@ export interface RequiredTransferCaptureOptions {
     readonly construction: ReactiveConstruction<unknown>;
   }[];
   readonly codec: RequiredTransferCodec;
-  /** Select existing roots by binding, with optional read-only page addresses. */
+  /** Bind scoped roots and select additional keys without opening a session. */
   readonly streamBindings?: readonly (StreamBindingReference & {
     /** Original distinct logical keys to capture without preparing a session. */
     readonly keys?: readonly string[];
@@ -352,7 +352,7 @@ function storeWitness(runtime: StoreRuntime<unknown>, scoped?: () => boolean): (
     cells();
 }
 
-function releasePageReads(releases: (() => void)[]): void {
+function releaseAddressReads(releases: (() => void)[]): void {
   for (let index = 0; index < releases.length; index++) releases[index]!();
   releases.length = 0;
 }
@@ -370,20 +370,20 @@ function capturePublication(current: () => boolean, releases: (() => void)[]): T
   return {
     seal() {
       if (phase !== "prepared" || !current()) return undefined;
-      releasePageReads(releases);
+      releaseAddressReads(releases);
       phase = "sealed";
       return commit;
     },
     discard() {
       if (phase !== "prepared") return;
-      releasePageReads(releases);
+      releaseAddressReads(releases);
       phase = "discarded";
     },
     retired: Promise.resolve(),
   };
 }
 
-/** Capture the native cached closure selected by the actual response owner. */
+/** Capture the cached dependencies of the supplied roots and scoped keys. */
 export function prepareRequiredTransferCapture(
   options: RequiredTransferCaptureOptions,
 ): TransferPublication & {
@@ -395,7 +395,7 @@ export function prepareRequiredTransferCapture(
   try {
     return prepareCapture(options, releases);
   } catch (cause) {
-    releasePageReads(releases);
+    releaseAddressReads(releases);
     throw cause;
   }
 }
@@ -501,7 +501,7 @@ function prepareCapture(
       throw new TypeError("A scoped Stream key was selected twice");
 
     return keys.map((key) => {
-      const address = readScopedPageAddress(binding, key, releases);
+      const address = readScopedStreamKey(binding, key, releases);
       const { runtime } = address;
       const graph = graphs.indexOf(address.graph);
 
