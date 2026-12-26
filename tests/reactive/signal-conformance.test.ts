@@ -753,6 +753,42 @@ describe("canonical Signals surface", () => {
       expect(notifications).toBe(2);
     });
 
+    it("rearms only retained sources after a watched hook detaches a source and throws", () => {
+      const removed = new Signal.State(0);
+      const other = new Signal.State(0);
+      const failure = new Error("activation failed");
+      let activations = 0;
+      let notifications = 0;
+      const watcher = new Signal.subtle.Watcher(() => {
+        notifications += 1;
+        watcher.watch();
+      });
+      const retained = new Signal.State(0, {
+        [Signal.subtle.watched]: () => {
+          activations += 1;
+          watcher.unwatch(removed);
+          watcher.watch();
+          throw failure;
+        },
+      });
+
+      expect(() => watcher.watch(removed, retained, other)).toThrow(failure);
+      expect(Signal.subtle.introspectSources(watcher)).toStrictEqual([retained, other]);
+
+      retained.set(1);
+      removed.set(1);
+      other.set(1);
+      retained.set(2);
+      expect(notifications).toBe(3);
+      expect(activations).toBe(1);
+
+      watcher.unwatch(retained, other);
+      watcher.watch();
+      retained.set(3);
+      other.set(2);
+      expect(notifications).toBe(3);
+    });
+
     it("unwatches a signal and treats repeated valid unwatch calls as no-ops", () => {
       const state = new Signal.State(0);
       let notifications = 0;
