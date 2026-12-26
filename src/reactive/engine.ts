@@ -1191,6 +1191,17 @@ function publishState<T>(node: SignalNode<T>, value: T, equal: boolean): void {
     return;
   }
 
+  // An inactive state has no live edges. Global work can still require a propagation pass.
+  if (
+    !node.live &&
+    !propagation.inProgress &&
+    propagation.pendingSeeds.size === 0 &&
+    linkedEvaluationSeeds.size === 0 &&
+    pendingObserverNotifications.size === 0 &&
+    afterPropagationQueue.size === 0
+  )
+    return;
+
   beginPropagation([node as Node<unknown>]);
 }
 
