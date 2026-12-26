@@ -896,7 +896,6 @@ it("resumes a genuine initial boundary without inventing an Event or fold receip
   let reader: object | undefined;
   let capturePublished = false;
   let adoptionPublished = false;
-  let switchedToRealTimers = false;
 
   try {
     const source = sourceGraph.api.events(undefined);
@@ -1156,8 +1155,6 @@ it("resumes a genuine initial boundary without inventing an Event or fold receip
     expect(providerB.trace).not.toContain("return");
 
     stopSecondTarget();
-    jest.useRealTimers();
-    switchedToRealTimers = true;
 
     const expiringProvider = makeProvider(2_000);
     const expiringDefinition = createPositionedStream<void, number, string, number, object>({
@@ -1239,6 +1236,10 @@ it("resumes a genuine initial boundary without inventing an Event or fold receip
 
       stopExpiration = subscribe(expiringState, (notice) => expirationNotices.push(notice));
       expect(expirationNotices[0]?.kind).toBe("changed");
+      jest.advanceTimersByTime(1_999);
+      expect(isPositionedStoreCheckpointCurrent(expiringCheckpoint)).toBe(true);
+      expect(expirationNotices).toHaveLength(1);
+      jest.advanceTimersByTime(1);
       expect(await expired).toStrictEqual({ kind: "invalidated" });
       expect(expirationNotices[expirationNotices.length - 1]?.kind).toBe("invalidated");
       expect(expiringProvider.openings).toHaveLength(1);
@@ -1277,45 +1278,41 @@ it("resumes a genuine initial boundary without inventing an Event or fold receip
     await receiverClaim.restoration.retired;
     expect(providerB.releaseCount(targetReader)).toBe(1);
   } finally {
-    try {
-      if (!capturePublished) capture?.discard();
+    if (!capturePublished) capture?.discard();
 
-      if (!adoptionPublished) {
-        adoption?.discard();
-        claim?.discard();
-      } else claim?.restoration.discard();
+    if (!adoptionPublished) {
+      adoption?.discard();
+      claim?.discard();
+    } else claim?.restoration.discard();
 
-      sourceProjection?.close();
-      sourceGraph.dispose();
-      targetGraph.dispose();
+    sourceProjection?.close();
+    sourceGraph.dispose();
+    targetGraph.dispose();
 
-      if (reader !== undefined && claim === undefined && providerB.releaseCount(reader) === 0)
-        providerB.source.releaseReader(undefined, reader);
+    if (reader !== undefined && claim === undefined && providerB.releaseCount(reader) === 0)
+      providerB.source.releaseReader(undefined, reader);
 
-      if (capture !== undefined)
-        await capture.retired.then(
-          () => undefined,
-          () => undefined,
-        );
+    if (capture !== undefined)
+      await capture.retired.then(
+        () => undefined,
+        () => undefined,
+      );
 
-      if (adoption !== undefined)
-        await adoption.retired.then(
-          () => undefined,
-          () => undefined,
-        );
+    if (adoption !== undefined)
+      await adoption.retired.then(
+        () => undefined,
+        () => undefined,
+      );
 
-      if (claim !== undefined) {
-        await claim.retired.then(
-          () => undefined,
-          () => undefined,
-        );
-        await claim.restoration.retired.then(
-          () => undefined,
-          () => undefined,
-        );
-      }
-    } finally {
-      if (switchedToRealTimers) jest.useFakeTimers();
+    if (claim !== undefined) {
+      await claim.retired.then(
+        () => undefined,
+        () => undefined,
+      );
+      await claim.restoration.retired.then(
+        () => undefined,
+        () => undefined,
+      );
     }
   }
 });
