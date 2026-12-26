@@ -357,6 +357,11 @@ export interface TransferProjectionFacet {
   current(): boolean;
 }
 
+/** @internal Returns the source Store runtime only for shared projections. */
+export function transferProjectionSource(owner: object): StoreRuntime<unknown> | undefined {
+  return projectionSourceRuntimeByOwner.get(owner);
+}
+
 /** @internal Returns exact current native ownership for a projection facet. */
 export function getTransferProjectionFacet(readable: object): TransferProjectionFacet | undefined {
   const row = projectionFacetByReadable.get(readable);
