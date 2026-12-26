@@ -469,6 +469,133 @@ it.each(["write", "reset"] as const)(
   },
 );
 
+it("preserves tagged scalars and store order in v2 snapshots", async () => {
+  const values = [undefined, null, true, "word", -0, NaN, Infinity, -Infinity, 42];
+  const item = createQuery({
+    name: "item",
+    key: (index: number) => String(index),
+    fetch: async (index: number) => values[index],
+  });
+  const graph = createGraph({
+    contract: defineContract({ namespace: "scalar-transfer", operations: { item } }),
+  });
+
+  try {
+    await Promise.all(values.map((_, index) => graph.api.item(values.length - 1 - index).ready));
+    const { entries } = snapshot(graph, { version: 2 });
+
+    expect(entries.map((entry) => entry.address.key)).toStrictEqual(
+      values.map((_, i) => String(i)),
+    );
+    expect(entries.map((entry) => entry.value)).toStrictEqual([
+      { $undefined: true },
+      null,
+      true,
+      "word",
+      { $num: "-0" },
+      { $num: "NaN" },
+      { $num: "Inf" },
+      { $num: "-Inf" },
+      42,
+    ]);
+  } finally {
+    graph.dispose();
+  }
+});
+
+it("stops v2 encoding when a later getter changes a previously captured scalar", () => {
+  const reads: string[] = [];
+  let change = (): void => {};
+  const first = createStore({ name: "first", initial: 1, snapshot: true });
+  const later = createStore({
+    name: "later",
+    snapshot: true,
+    initial: {
+      get trigger() {
+        reads.push("trigger");
+        change();
+        return 1;
+      },
+      get after() {
+        reads.push("after");
+        return 2;
+      },
+    },
+  });
+  const graph = createGraph({
+    contract: defineContract({ namespace: "mixed-transfer", operations: { first, later } }),
+  });
+
+  try {
+    const scalar = graph.api.first();
+
+    graph.api.later();
+    expect(snapshot(graph, { version: 2 }).entries.map((entry) => entry.value)).toStrictEqual([
+      1,
+      { trigger: 1, after: 2 },
+    ]);
+    expect(reads).toStrictEqual(["trigger", "after"]);
+    reads.length = 0;
+    change = () => scalar.set(2);
+
+    expect(() => snapshot(graph, { version: 2 })).toThrow(new Fault("encoding", ["first"]));
+    expect(reads).toStrictEqual(["trigger"]);
+    expect(scalar.value.get()).toBe(2);
+  } finally {
+    graph.dispose();
+  }
+});
+
+it("stops v2 capture before reading a profile field if key enumeration changes a later scalar", () => {
+  let reads = 0;
+  let change = (): void => {};
+  const profile = new Proxy(
+    { id: 7 },
+    {
+      ownKeys(target) {
+        change();
+        return Reflect.ownKeys(target);
+      },
+      get(target, key, receiver) {
+        if (key === "id") reads += 1;
+        return Reflect.get(target, key, receiver);
+      },
+    },
+  );
+  const balance = createStore({ name: "balance", initial: 9n, snapshot: true });
+  const enabled = createStore({ name: "enabled", initial: false, snapshot: true });
+  const user = createStore({ name: "profile", initial: profile, snapshot: true });
+  const quota = createStore({ name: "quota", initial: 1, snapshot: true });
+  const graph = createGraph({
+    contract: defineContract({
+      namespace: "mixed-profile",
+      operations: { balance, enabled, user, quota },
+    }),
+  });
+
+  try {
+    const last = graph.api.quota();
+
+    graph.api.user();
+    graph.api.enabled();
+    graph.api.balance();
+    expect(snapshot(graph, { version: 2 }).entries.map((entry) => entry.value)).toStrictEqual([
+      { $bigint: "9" },
+      false,
+      { id: 7 },
+      1,
+    ]);
+    expect(reads).toBe(1);
+    reads = 0;
+    change = () => last.set(2);
+    expect(() => snapshot(graph, { version: 2 })).toThrow(new Fault("encoding", ["quota"]));
+    expect(reads).toBe(0);
+    expect(last.value.get()).toBe(2);
+  } finally {
+    graph.dispose();
+  }
+});
+
 it("fences a raw source value when its getter writes a successor during v2 encoding", () => {
   const definition = createStore({
     name: "payload",
