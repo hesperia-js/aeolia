@@ -901,7 +901,7 @@ function markFrom(
       // remains dirty must not generate another proposal notification. State
       // signals have no dirty state of their own and notify per write.
       if (current.kind === "signal" || becameMarked) {
-        markCanonicalPending(watcher, current);
+        if (becameMarked) markCanonicalPending(watcher, current);
         canonical.add(watcher);
       }
     }

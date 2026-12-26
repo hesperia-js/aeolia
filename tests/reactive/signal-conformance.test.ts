@@ -781,6 +781,28 @@ describe("canonical Signals surface", () => {
       expect(Signal.subtle.hasSinks(state)).toBe(true);
     });
 
+    it("notifies for state writes while only dirty computed sources appear as pending", () => {
+      const source = new Signal.State(1);
+      const direct = new Signal.State(0);
+      const value = new Signal.Computed(() => source.get() * 2);
+      const pending: Array<readonly unknown[]> = [];
+      const watcher = new Signal.subtle.Watcher(() => {
+        pending.push(watcher.getPending());
+      });
+
+      expect(value.get()).toBe(2);
+      watcher.watch(source, value, direct);
+      direct.set(1);
+      watcher.watch(source);
+      source.set(2);
+      watcher.watch(direct);
+      direct.set(2);
+      expect(value.get()).toBe(4);
+      expect(watcher.getPending()).toEqual([]);
+      expect(pending).toEqual([[], [value], [value]]);
+      watcher.unwatch(source, value, direct);
+    });
+
     it("keeps notifying all watchers and aggregates notify failures", () => {
       const state = new Signal.State(0);
       const firstFailure = new Error("first notify");
