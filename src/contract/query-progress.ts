@@ -367,8 +367,23 @@ function deliverTo(
 }
 
 function drain<T>(runtime: StoreRuntime<T>, owner: QueryProgressAuthority): void {
-  while (owner.queue.length !== 0) {
-    const delivery = owner.queue.shift()!;
+  const queue = owner.queue;
+  let head = 0;
+
+  while (head < queue.length) {
+    const delivery = queue[head]!;
+
+    if (queue.length === 1) queue.pop();
+    else {
+      // Release each payload before callbacks can append more work. Move the
+      // remaining entries only when at least as many slots have been consumed.
+      queue[head++] = undefined;
+
+      if (head * 2 >= queue.length) {
+        queue.splice(0, head);
+        head = 0;
+      }
+    }
 
     if (delivery.target !== undefined) {
       const target = delivery.target;
