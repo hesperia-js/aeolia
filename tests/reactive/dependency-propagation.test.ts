@@ -8,6 +8,7 @@ import {
   prepareRequiredTransferAdoption,
   prepareRequiredTransferCapture,
 } from "../../src/index.ts";
+import { transferPrepare } from "../../src/reactive/engine.ts";
 import type { ClosedEncodedValue, RequiredTransferCodec } from "../../src/index.ts";
 
 describe("canonical Signals graph behavior", () => {
@@ -316,6 +317,54 @@ describe("canonical Signals graph behavior", () => {
     route.set("primary");
     expect(selected.get()).toBe(30);
     expect(primaryRuns).toBe(2);
+  });
+
+  it("checks a shared adopted dependency once per pull and rechecks it on the next pull", () => {
+    const input = new Signal.State(2);
+    const shared = new Signal.Computed(() => input.get() * 2);
+    const branch = new Signal.Computed(() => shared.get() + 1);
+    const total = new Signal.Computed(() => shared.get() + branch.get());
+    const failure = new Error("cached total");
+    let checks = 0;
+    let current = true;
+    const cached = { hasValue: true, hasError: false, error: undefined };
+    const plan = transferPrepare(
+      [],
+      [
+        {
+          ...cached,
+          target: shared,
+          sources: [input],
+          value: 4,
+          semanticCurrent() {
+            checks++;
+            return current;
+          },
+        },
+        { ...cached, target: branch, sources: [shared], value: 5 },
+        {
+          target: total,
+          sources: [shared, branch],
+          hasValue: false,
+          value: undefined,
+          hasError: true,
+          error: failure,
+        },
+      ],
+    );
+
+    expect(plan.current()).toBe(true);
+    plan.publish();
+    plan.notify();
+    checks = 0;
+    expect(() => total.get()).toThrow(failure);
+    expect(checks).toBe(1);
+    expect(() => total.get()).toThrow(failure);
+    expect(checks).toBe(2);
+    current = false;
+    expect(total.get()).toBe(9);
+    input.set(3);
+    expect(total.get()).toBe(13);
   });
 
   it("refuses required adoption when a browser dependency conflicts with its cached Computed", async () => {
