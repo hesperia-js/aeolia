@@ -12,6 +12,7 @@ import type { Readable, WritableSignal, Computed } from "./reactive.ts";
 import type { Store, QueryStore, StreamStore } from "./contract/types.ts";
 import {
   prepareTransferPublication,
+  snapshotCoverageVersion,
   transferGraph,
   transferEpochCurrent,
   transferHasAdmission,
@@ -820,10 +821,15 @@ export function snapshot(graph: Graph, options?: SnapshotOptionsV2): Snapshot | 
   const candidates = stores.filter(
     (store) => store.snapshot && store.baseAvailable && store.transferEligible,
   );
+  let checkedCoverage: object | undefined;
   const checkCoverage = (): void => {
+    const version = snapshotCoverageVersion(graph);
+
+    if (version !== undefined && checkedCoverage === version) return;
     const changed = candidates.find((store) => !store.coverageCurrent());
 
     if (changed !== undefined) throw new Fault("encoding", [String(changed.key)]);
+    checkedCoverage = version;
   };
   const entries: Record<string, SnapshotEntry> = Object.create(null) as Record<
     string,
