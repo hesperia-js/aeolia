@@ -50,6 +50,34 @@ describe("framework-controlled observers", () => {
     observer.dispose();
   });
 
+  it("delivers a queued write to an observer attached later in the same handoff", () => {
+    const amount = signal(1);
+    const total = computed(() => amount.get() * 2);
+    const changes: boolean[] = [];
+    const observer = createObserver({
+      notify() {
+        afterPropagation(() => changes.push(observer.check()));
+      },
+    });
+
+    expect(total.get()).toBe(2);
+    amount.set(3);
+    expect(total.get()).toBe(6);
+
+    afterPropagation(() => {
+      amount.set(4);
+      expect(observer.track(() => total.get())).toBe(8);
+    });
+    expect(changes).toStrictEqual([false]);
+
+    amount.update((value) => value + 1);
+    expect(changes).toStrictEqual([false, true]);
+    observer.dispose();
+    amount.set(6);
+    expect(total.get()).toBe(12);
+    expect(changes).toStrictEqual([false, true]);
+  });
+
   it("preserves an invalidation caused while the initial tracking callback writes", () => {
     const source = signal(0);
     let notifications = 0;
