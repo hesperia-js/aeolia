@@ -909,6 +909,56 @@ describe("query progress", () => {
     graph.dispose();
   });
 
+  it("delivers a growing report backlog and a late listener's seed in FIFO order", async () => {
+    const work = deferred<number>();
+    let report!: (value: number) => void;
+    const query = createQuery<string, number, string, number>({
+      name: "progress.growing-backlog",
+      key: (input) => input,
+      fetch: (_input, options) => {
+        report = options.reportProgress;
+        return work.promise;
+      },
+    });
+    const graph = createGraph({
+      contract: defineContract({ namespace: "progress-backlog", operations: { query } }),
+    });
+    const store = graph.api.query("one");
+    const observation = observeQueryProgress(store);
+    const received: number[] = [];
+    const late: Array<[string, number]> = [];
+    let stopLate: (() => void) | undefined;
+    const stop = observation.subscribe(({ kind, snapshot }) => {
+      if (kind !== "report") return;
+      received.push(snapshot.reportRevision);
+
+      if (snapshot.reportRevision === 1) {
+        for (let value = 2; value <= 8; value += 1) report(value);
+      } else if (snapshot.reportRevision === 2) {
+        report(9);
+        stopLate = observation.subscribe((event) => {
+          late.push([event.kind, event.snapshot.reportRevision]);
+        });
+      } else if (snapshot.reportRevision === 3) report(10);
+    });
+
+    report(1);
+    report(11);
+    work.resolve(1);
+    await store.ready;
+
+    expect(received).toStrictEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+    expect(late).toStrictEqual([
+      ["current", 9],
+      ["report", 10],
+      ["report", 11],
+      ["lifecycle", 11],
+    ]);
+    stopLate?.();
+    stop();
+    graph.dispose();
+  });
+
   it("does not deliver queued events to an observer removed during delivery", async () => {
     const work = deferred<number>();
     let report!: (value: string) => void;
