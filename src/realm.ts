@@ -2862,6 +2862,9 @@ export function prepareRequiredTransferAdoption(
   const semanticCells: { cell: WritableSignal<unknown>; before: unknown; after: unknown }[] = [];
 
   function cacheSemanticCurrent(slot: string): () => boolean {
+    // Native store and authority facets require an enrolled graph.
+    if (states.length === 0) return () => true;
+
     const guards = new Set<number>();
     const cells = new Map<
       Readable<unknown>,
@@ -3102,11 +3105,14 @@ export function prepareRequiredTransferAdoption(
       importedByRuntime.set(native.runtime, { value: base.value });
   }
 
+  // Native dependencies can read caller-provided projection seeds on each root.
+  const sharedDependencies = states.length === 0 ? new Set<string>() : undefined;
+
   function compatibleCache(
     slot: string,
     valueFor: (target: WritableSignal<unknown>) => unknown,
   ): boolean {
-    const seen = new Set<string>();
+    const seen = sharedDependencies ?? new Set<string>();
     const pending = [...nodeRows.get(slot)!.sources];
 
     for (let index = 0; index < pending.length; index += 1) {

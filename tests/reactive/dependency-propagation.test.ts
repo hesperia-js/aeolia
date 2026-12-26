@@ -38,6 +38,88 @@ describe("canonical Signals graph behavior", () => {
     expect([mergeRuns, firstTailRuns, secondTailRuns]).toEqual([2, 2, 2]);
   });
 
+  it("keeps adopted sibling caches distinct and invalidates both through their shared source", async () => {
+    const codec: RequiredTransferCodec = {
+      encodeValue: (value) => value as ClosedEncodedValue,
+      encodeFailure: String,
+      decodeValue: (value) => value,
+      decodeFailure: (failure) => new Error(String(failure)),
+    };
+
+    function make() {
+      let runs = 0;
+      const amount = new Signal.State(5);
+      const subtotal = new Signal.Computed(() => amount.get() * 2);
+      const first = new Signal.Computed(() => {
+        runs += 1;
+        return subtotal.get() + 1;
+      });
+      const second = new Signal.Computed(() => {
+        runs += 1;
+        return subtotal.get() + 2;
+      });
+      const other = new Signal.State(20);
+      const independent = new Signal.Computed(() => {
+        runs += 1;
+        return other.get() + 3;
+      });
+
+      return {
+        amount,
+        other,
+        roots: [first, second, independent, subtotal, amount, other],
+        runs: () => runs,
+      };
+    }
+
+    const server = make();
+
+    expect(server.roots.map((row) => row.get())).toStrictEqual([11, 12, 23, 10, 5, 20]);
+    const capture = prepareRequiredTransferCapture({
+      graphs: [],
+      roots: server.roots.map((source) => ({
+        source,
+        construction: captureReactiveConstruction(source),
+      })),
+      codec,
+    });
+    const seal = capture.seal();
+
+    if (!seal) throw new Error("Capture did not seal");
+    seal.publish();
+    seal.notifications.deliver();
+    await capture.retired;
+    const image = capture.image;
+    const browser = make();
+    const options = {
+      graphs: [],
+      sources: [],
+      mappedStateWrites: [],
+      reactive: browser.roots.map((target, index) => ({
+        slot: image.roots[index]!,
+        target,
+        construction: captureReactiveConstruction(target),
+      })),
+      codec,
+    };
+    const plan = prepareRequiredTransferAdoption(image, options);
+    const commit = plan.seal();
+
+    if (!commit) throw new Error("Adoption did not seal");
+    commit.publish();
+    commit.notifications.deliver();
+    await plan.retired;
+    expect(browser.roots.map((row) => row.get())).toStrictEqual([11, 12, 23, 10, 5, 20]);
+    expect(browser.runs()).toBe(0);
+
+    browser.amount.set(6);
+    expect(browser.roots.map((row) => row.get())).toStrictEqual([13, 14, 23, 12, 6, 20]);
+    expect(browser.runs()).toBe(2);
+    browser.other.set(30);
+    expect(browser.roots[2]!.get()).toBe(33);
+    expect(browser.runs()).toBe(3);
+  });
+
   it("handles one State reached through both direct and derived paths", () => {
     const source = new Signal.State(2);
     const offset = new Signal.Computed(() => source.get() + 10);

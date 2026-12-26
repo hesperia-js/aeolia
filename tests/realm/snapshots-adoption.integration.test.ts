@@ -1896,10 +1896,18 @@ it("maps positioned projection ordinals and aliases from one captured cut", asyn
     expect(checkpoint.values).toStrictEqual([5, 1]);
     expect(checkpoint.resumable).toBe(true);
 
+    let changeSecondRead = false;
+    let reads = 0;
     const seed = {
       boundary: { kind: "event" as const, after: 5 },
       base: { present: true as const, value: 3 },
-      values: checkpoint.values,
+      values: new Proxy([...checkpoint.values] as const, {
+        get(values, key, receiver) {
+          if (changeSecondRead && key === "0" && ++reads === 2) return 99;
+
+          return Reflect.get(values, key, receiver);
+        },
+      }),
     };
     const seedId = "p0-seed";
     const decodedSeeds = new Map<string, unknown>([[seedId, seed]]);
@@ -2016,7 +2024,7 @@ it("maps positioned projection ordinals and aliases from one captured cut", asyn
       return secondProjection.value.get();
     });
 
-    adoption = prepareRequiredTransferAdoption(image, {
+    const options = {
       graphs: [targetGraph],
       sources: [{ slot: image.stores[0]!.slot, claim: receiverClaim }],
       positioned: [{ slot: "p0", claim: receiverClaim, seed }],
@@ -2039,7 +2047,15 @@ it("maps positioned projection ordinals and aliases from one captured cut", asyn
       ],
       codec,
       mappedStateWrites: [],
-    });
+    };
+
+    changeSecondRead = true;
+    expect(() => prepareRequiredTransferAdoption(image, options)).toThrow(
+      "Required server cache conflicts with a browser-winning dependency",
+    );
+    changeSecondRead = false;
+
+    adoption = prepareRequiredTransferAdoption(image, options);
     const commit = adoption.seal();
 
     if (commit === undefined) throw new Error("The positioned projection adoption did not seal");

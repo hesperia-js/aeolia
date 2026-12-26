@@ -2409,13 +2409,21 @@ export function transferPrepare(
       }
     }
 
+    // Consecutive siblings with the same sole input have the same transitive sources.
+    // Share only those arrays. Each target still owns its semantic guard and value.
+    const previous = preparedAdoptions.at(-1);
+    const shared =
+      sources.length === 1 && previous?.sources.length === 1 && sources[0] === previous.sources[0]
+        ? previous.baseline
+        : undefined;
+
     const prepared: PreparedTransferAdoption = {
       node,
       sources,
       tokens: new Map(),
       baseline: {
-        sources: [],
-        epochs: [],
+        sources: shared?.sources ?? [],
+        epochs: shared?.epochs ?? [],
         ...(adoption.semanticCurrent === undefined
           ? {}
           : { semanticCurrent: adoption.semanticCurrent }),
@@ -2470,8 +2478,22 @@ export function transferPrepare(
   for (const adoption of preparedAdoptions) nextSources.set(adoption.node, adoption.sources);
   for (const link of preparedLinks) nextSources.set(link.node, link.sources);
 
+  let prior: { source: Node<unknown>; reachable: Set<Node<unknown>> } | undefined;
+
   for (const [target, sources] of nextSources) {
+    const only = sources.length === 1 ? sources[0] : undefined;
+
+    if (prior !== undefined && only === prior.source) {
+      if (prior.reachable.has(target))
+        throw new TypeError("Reactive transfer would create a dependency cycle");
+
+      continue;
+    }
+
     const visited = new Set<Node<unknown>>();
+
+    if (only !== undefined) prior = { source: only, reachable: visited };
+
     const pending = [...sources];
 
     while (pending.length > 0) {
@@ -2520,31 +2542,33 @@ export function transferPrepare(
       );
     }
 
-    const baselineSources = prepared.baseline.sources as Node<unknown>[];
-    const baselineSeen = new Set<Node<unknown>>();
-    const baselinePending = [...prepared.sources];
+    if (prepared.baseline.sources.length === 0) {
+      const baselineSources = prepared.baseline.sources as Node<unknown>[];
+      const baselineSeen = new Set<Node<unknown>>();
+      const baselinePending = [...prepared.sources];
 
-    for (let index = 0; index < baselinePending.length; index += 1) {
-      const source = baselinePending[index]!;
+      for (let index = 0; index < baselinePending.length; index += 1) {
+        const source = baselinePending[index]!;
 
-      if (baselineSeen.has(source)) continue;
-      baselineSeen.add(source);
-      baselineSources.push(source);
+        if (baselineSeen.has(source)) continue;
+        baselineSeen.add(source);
+        baselineSources.push(source);
 
-      if (source.kind === "computed")
-        baselinePending.push(...(nextSources.get(source) ?? source.dependencies));
+        if (source.kind === "computed")
+          baselinePending.push(...(nextSources.get(source) ?? source.dependencies));
+      }
+
+      const epochs = prepared.baseline.epochs as number[];
+
+      for (const source of baselineSources)
+        epochs.push(
+          source.kind === "signal"
+            ? (writeByNode.get(source)?.semanticEpoch ?? source.semanticEpoch)
+            : nextSources.has(source)
+              ? source.semanticEpoch + 1
+              : source.semanticEpoch,
+        );
     }
-
-    const epochs = prepared.baseline.epochs as number[];
-
-    for (const source of baselineSources)
-      epochs.push(
-        source.kind === "signal"
-          ? (writeByNode.get(source)?.semanticEpoch ?? source.semanticEpoch)
-          : nextSources.has(source)
-            ? source.semanticEpoch + 1
-            : source.semanticEpoch,
-      );
 
     if (prepared.baseline.semanticCurrent !== undefined && !prepared.baseline.semanticCurrent())
       throw new TypeError("Reactive transfer semantic source is stale");
