@@ -546,6 +546,56 @@ it("stops v2 encoding when a later getter changes a previously captured scalar",
   }
 });
 
+it("stops v2 capture before reading a profile field if key enumeration changes a later scalar", () => {
+  let reads = 0;
+  let change = (): void => {};
+  const profile = new Proxy(
+    { id: 7 },
+    {
+      ownKeys(target) {
+        change();
+        return Reflect.ownKeys(target);
+      },
+      get(target, key, receiver) {
+        if (key === "id") reads += 1;
+        return Reflect.get(target, key, receiver);
+      },
+    },
+  );
+  const balance = createStore({ name: "balance", initial: 9n, snapshot: true });
+  const enabled = createStore({ name: "enabled", initial: false, snapshot: true });
+  const user = createStore({ name: "profile", initial: profile, snapshot: true });
+  const quota = createStore({ name: "quota", initial: 1, snapshot: true });
+  const graph = createGraph({
+    contract: defineContract({
+      namespace: "mixed-profile",
+      operations: { balance, enabled, user, quota },
+    }),
+  });
+
+  try {
+    const last = graph.api.quota();
+
+    graph.api.user();
+    graph.api.enabled();
+    graph.api.balance();
+    expect(snapshot(graph, { version: 2 }).entries.map((entry) => entry.value)).toStrictEqual([
+      { $bigint: "9" },
+      false,
+      { id: 7 },
+      1,
+    ]);
+    expect(reads).toBe(1);
+    reads = 0;
+    change = () => last.set(2);
+    expect(() => snapshot(graph, { version: 2 })).toThrow(new Fault("encoding", ["quota"]));
+    expect(reads).toBe(0);
+    expect(last.value.get()).toBe(2);
+  } finally {
+    graph.dispose();
+  }
+});
+
 it("fences a raw source value when its getter writes a successor during v2 encoding", () => {
   const definition = createStore({
     name: "payload",

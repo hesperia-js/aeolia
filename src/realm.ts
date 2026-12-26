@@ -1178,25 +1178,22 @@ function snapshotV2(graph: Graph, options: SnapshotOptionsV2): SnapshotV2 {
     const now = Date.now();
     const entries: SnapshotEntryV2[] = [];
 
-    // Reading the committed signal and encoding these scalar tags cannot invoke
-    // application code. Keep every check for mixed payloads, including bigint.
-    const scalarsOnly = selected.every(({ store }) => {
-      const value = store.committedValue();
-
-      return (
-        value === undefined ||
-        value === null ||
-        typeof value === "boolean" ||
-        typeof value === "string" ||
-        typeof value === "number"
-      );
-    });
-    const checkEntry = scalarsOnly ? () => {} : check;
-
-    if (scalarsOnly) check();
+    check();
 
     for (const { store, address } of selected) {
-      checkEntry();
+      // Only these scalar encodings run without application code. Keep the full
+      // checks around other entries, including bigint's toString conversion.
+      const input = store.committedValue();
+      const checkEntry =
+        input === undefined ||
+        input === null ||
+        typeof input === "boolean" ||
+        typeof input === "string" ||
+        typeof input === "number"
+          ? undefined
+          : check;
+
+      checkEntry?.();
 
       if (
         !Number.isSafeInteger(store.generation) ||
@@ -1209,13 +1206,13 @@ function snapshotV2(graph: Graph, options: SnapshotOptionsV2): SnapshotV2 {
       let value: unknown;
 
       try {
-        value = encodeValue(store.committedValue(), "", new Map(), false, false, checkEntry);
+        value = encodeValue(input, "", new Map(), false, false, checkEntry);
       } catch (error) {
         if (error instanceof Fault && error.kind === "encoding") throw error;
         throw new Fault("encoding", [String(store.key)]);
       }
 
-      checkEntry();
+      checkEntry?.();
       const landing: SnapshotLanding = store.hasAcceptedLanding
         ? Object.freeze({ kind: "accepted", age: Math.max(0, now - store.lastLandingAt!) })
         : Object.freeze({ kind: "none" });
