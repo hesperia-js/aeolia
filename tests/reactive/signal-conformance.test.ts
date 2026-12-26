@@ -767,6 +767,47 @@ describe("canonical Signals surface", () => {
       expect(notifications).toBe(0);
     });
 
+    it("keeps pending order across pulls, overlapping writes and reattachment", () => {
+      const a = new Signal.State(0);
+      const b = new Signal.State(0);
+      const first = new Signal.Computed(() => a.get());
+      const second = new Signal.Computed(() => b.get());
+      const watcher = new Signal.subtle.Watcher(() => undefined);
+      const other = new Signal.subtle.Watcher(() => undefined);
+
+      first.get();
+      second.get();
+      other.watch(second);
+      watcher.watch(first, second);
+      b.set(1);
+      expect(watcher.getPending()[0]).toBe(second);
+      second.get();
+      a.set(1);
+      expect(watcher.getPending()[0]).toBe(first);
+      b.set(2);
+
+      const snapshot = watcher.getPending();
+
+      expect(snapshot[0]).toBe(second);
+      expect(snapshot[1]).toBe(first);
+      first.get();
+      expect(watcher.getPending()).toHaveLength(1);
+      expect(watcher.getPending()[0]).toBe(second);
+      watcher.unwatch(second);
+      expect(other.getPending()[0]).toBe(second);
+      expect(watcher.getPending()).toStrictEqual([]);
+      expect(snapshot).toHaveLength(2);
+
+      second.get();
+      watcher.watch(second);
+      b.set(3);
+      a.set(2);
+      expect(watcher.getPending()[0]).toBe(first);
+      expect(watcher.getPending()[1]).toBe(second);
+      watcher.unwatch(first, second);
+      other.unwatch(second);
+    });
+
     it("validates every watch argument before attaching any source", () => {
       const state = new Signal.State(0);
       const watcher = new Signal.subtle.Watcher(() => undefined);
