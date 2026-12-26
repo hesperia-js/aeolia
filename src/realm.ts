@@ -2733,19 +2733,22 @@ export function prepareRequiredTransferAdoption(
       .filter((native) => native.compare !== undefined)
       .map((native) => [native.runtime.committed, native.compare!]),
   );
-  const writeValues = new Map<WritableSignal<unknown>, unknown>();
+  const stagedWrites = new Map<WritableSignal<unknown>, (typeof writes)[number]>();
   const stageWrite = (target: WritableSignal<unknown>, value: unknown): void => {
-    if (writeValues.has(target)) {
-      if (!Object.is(writeValues.get(target), value))
+    const previous = stagedWrites.get(target);
+
+    if (previous !== undefined) {
+      if (!Object.is(previous.value, value))
         throw new TypeError("Conflicting required State writes");
 
       return;
     }
 
-    writeValues.set(target, value);
     const equals = nativeComparators.get(target);
+    const write = { target, value, ...(equals === undefined ? {} : { equals }) };
 
-    writes.push({ target, value, ...(equals === undefined ? {} : { equals }) });
+    stagedWrites.set(target, write);
+    writes.push(write);
   };
 
   for (const participant of observations)
@@ -2759,7 +2762,20 @@ export function prepareRequiredTransferAdoption(
     incarnation: object;
     landingAt: number | undefined;
   }[] = [];
+  const firstLanding = new Map<StoreRuntime<any>, (typeof metadata)[number]>();
+  const callersByRuntime = new Map<
+    StoreRuntime<any>,
+    NonNullable<NativePassiveClaim["caller"]>[]
+  >();
   const now = Date.now();
+
+  for (const { runtime, caller } of natives) {
+    if (caller === undefined) continue;
+    const group = callersByRuntime.get(runtime);
+
+    if (group === undefined) callersByRuntime.set(runtime, [caller]);
+    else group.push(caller);
+  }
 
   for (const row of image.stores) {
     const native = nativeBySlot.get(row.slot)!;
@@ -2795,16 +2811,14 @@ export function prepareRequiredTransferAdoption(
     const incarnation = native.incarnation;
     const landingAt = row.age === undefined ? undefined : now - row.age;
 
-    metadata.push({ runtime, value, generation, revision, incarnation, landingAt });
+    const landing = { runtime, value, generation, revision, incarnation, landingAt };
+
+    metadata.push(landing);
+    if (!firstLanding.has(runtime)) firstLanding.set(runtime, landing);
     stageWrite(runtime.committed, value);
     stageWrite(runtime.presence, true);
     stageWrite(runtime.errorCell, undefined);
-    const callers = [
-      ...runtime.callers,
-      ...natives.flatMap((candidate) =>
-        candidate.runtime === runtime && candidate.caller !== undefined ? [candidate.caller] : [],
-      ),
-    ];
+    const callers = [...runtime.callers, ...(callersByRuntime.get(runtime) ?? [])];
 
     for (const caller of callers)
       stageWrite(
@@ -2814,24 +2828,22 @@ export function prepareRequiredTransferAdoption(
   }
 
   for (const [slot, native] of callerBySlot) {
-    if (!metadata.some((landing) => landing.runtime === native.runtime)) continue;
+    if (!firstLanding.has(native.runtime)) continue;
     const caller = native.caller!;
     const status = callerRows.get(slot)!.status;
 
     if (status === "ready" || status === "stale") {
-      const write = writes.find((candidate) => candidate.target === caller.statusCell);
+      const write = stagedWrites.get(caller.statusCell);
 
-      if (write !== undefined) {
-        write.value = status;
-        writeValues.set(caller.statusCell, status);
-      } else stageWrite(caller.statusCell, status);
+      if (write !== undefined) write.value = status;
+      else stageWrite(caller.statusCell, status);
     }
   }
 
   let nativePublished = false;
   const priorSemanticGuards = natives.map((native) => transferStoreSemanticCurrent(native.runtime));
   const semanticGuards = natives.map((native) => {
-    const landing = metadata.find((row) => row.runtime === native.runtime);
+    const landing = firstLanding.get(native.runtime);
 
     return transferStoreSemanticCurrent(
       native.runtime,
@@ -3119,7 +3131,7 @@ export function prepareRequiredTransferAdoption(
 
       if (row.kind === "state") {
         const target = targets.get(dependency)! as WritableSignal<unknown>;
-        const actual = writeValues.has(target)
+        const actual = stagedWrites.has(target)
           ? valueFor(target)
           : reactiveInternal.signalValue(target);
 
@@ -3135,7 +3147,7 @@ export function prepareRequiredTransferAdoption(
                 ? "open"
                 : undefined;
           const target = targets.get(dependency) as WritableSignal<unknown>;
-          const actual = writeValues.has(target)
+          const actual = stagedWrites.has(target)
             ? valueFor(target)
             : reactiveInternal.signalValue(target);
 
@@ -3161,7 +3173,7 @@ export function prepareRequiredTransferAdoption(
           const imported = importedByRuntime.get(runtime);
 
           if (imported !== undefined) {
-            const actual = writeValues.has(runtime.committed)
+            const actual = stagedWrites.has(runtime.committed)
               ? valueFor(runtime.committed)
               : reactiveInternal.signalValue(runtime.committed);
 
@@ -3218,7 +3230,7 @@ export function prepareRequiredTransferAdoption(
   const reactivePlan = reactiveInternal.transferPrepare(writes, adoptions, links);
 
   for (const row of semanticCells)
-    row.after = writeValues.has(row.cell) ? reactivePlan.valueFor(row.cell) : row.before;
+    row.after = stagedWrites.has(row.cell) ? reactivePlan.valueFor(row.cell) : row.before;
 
   for (const slot of adoptionSlots)
     if (!compatibleCache(slot, reactivePlan.valueFor))

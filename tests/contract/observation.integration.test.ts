@@ -708,3 +708,81 @@ it("maps cached observation metadata only to an existing receiver publisher", as
     missing.graph.dispose();
   }
 });
+
+it("restores separate caller statuses for a shared query while populating the physical store", async () => {
+  const query = createQuery({
+    name: "customer",
+    key: (id: string) => id,
+    fetch: async (id) => id,
+  });
+  const contract = defineContract({ namespace: "customer", operations: { query } });
+  const source = createGraph({ contract });
+  const target = createGraph({ contract });
+  const codec: RequiredTransferCodec = {
+    encodeValue: (value) => value as ClosedEncodedValue,
+    encodeFailure: (cause) => String(cause),
+    decodeValue: (value) => value,
+    decodeFailure: (failure) => new Error(String(failure)),
+  };
+
+  try {
+    const short = { revalidateAfterMs: 0 };
+    const long = { revalidateAfterMs: 100 };
+    const first = source.api.query("same", short);
+    const second = source.api.query("same", long);
+
+    await Promise.all([first.ready, second.ready]);
+    const read = computed(() => [first.status.get(), second.status.get()].join("/"));
+
+    expect(read.get()).toBe("ready/ready");
+    const capture = prepareRequiredTransferCapture({
+      graphs: [source],
+      roots: [{ source: read, construction: captureReactiveConstruction(read) }],
+      codec,
+    });
+    const sent = capture.seal()!;
+
+    sent.publish();
+    sent.notifications.deliver();
+    await capture.retired;
+
+    const { image } = capture;
+
+    expect(image.stores).toHaveLength(1);
+    expect(image.callers).toHaveLength(2);
+    const physical = preparePassiveTransferClaim(target, target.api.query, "same", short);
+    const left = preparePassiveTransferClaim(target, target.api.query, "same", short);
+    const right = preparePassiveTransferClaim(target, target.api.query, "same", long);
+    const restored = computed(() => [left.store.status.get(), right.store.status.get()].join("/"));
+    const adoption = prepareRequiredTransferAdoption(image, {
+      graphs: [target],
+      sources: [
+        { slot: image.callers[1]!.slot, claim: right },
+        { slot: image.stores[0]!.slot, claim: physical },
+        { slot: image.callers[0]!.slot, claim: left },
+      ],
+      reactive: [
+        {
+          slot: image.roots[0]!,
+          target: restored,
+          construction: captureReactiveConstruction(restored),
+        },
+      ],
+      codec,
+      mappedStateWrites: [],
+    });
+    const received = adoption.seal()!;
+
+    received.publish();
+    received.notifications.deliver();
+    await adoption.retired;
+    expect(physical.store.value.get()).toBe("same");
+    expect(physical.store.status.get()).toBe("stale");
+    expect(left.store.status.get()).toBe("ready");
+    expect(right.store.status.get()).toBe("ready");
+    expect(restored.get()).toBe("ready/ready");
+  } finally {
+    target.dispose();
+    source.dispose();
+  }
+});
