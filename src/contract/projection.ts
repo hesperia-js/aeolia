@@ -3939,11 +3939,11 @@ export function transferPositionedCheckpoint(
     throw new TypeError("Required positioned capture needs a current resumable native boundary");
 
   const runtime = capture.runtime;
-  const seen = new Set<object>();
+  const indices = new Map<object, number>();
 
   for (const item of capture.projections) {
-    if (seen.has(item.runtime)) throw new TypeError("A required fold must be enrolled once");
-    seen.add(item.runtime);
+    if (indices.has(item.runtime)) throw new TypeError("A required fold must be enrolled once");
+    indices.set(item.runtime, indices.size);
   }
 
   const continuation = capture.continuation;
@@ -3971,11 +3971,9 @@ export function transferPositionedCheckpoint(
 
       if (facet === undefined) return undefined;
 
-      for (let index = 0; index < capture.projections.length; index++)
-        if (capture.projections[index]!.runtime === facet.runtime)
-          return { index, role: facet.role };
+      const index = indices.get(facet.runtime);
 
-      return undefined;
+      return index === undefined ? undefined : { index, role: facet.role };
     },
   });
 }
