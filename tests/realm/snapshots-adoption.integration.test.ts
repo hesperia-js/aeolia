@@ -1443,6 +1443,46 @@ it("refuses generic snapshots for multiple reader-scoped Stores sharing one logi
     targetGraph.dispose();
   }
 });
+it("assigns reset authorities by graph identity in the supplied graph order", async () => {
+  const contract = defineContract({ namespace: "required-reset-graph", operations: {} });
+  const first = createGraph({ contract });
+  const second = createGraph({ contract });
+  const unused = createGraph({ contract });
+
+  try {
+    Object.defineProperty(unused, "resetVersion", {
+      get() {
+        throw new Error("Capture must not read public resetVersion properties");
+      },
+    });
+    const roots = [first, second].map((graph) => {
+      const source = computed(() => graph.resetVersion.get());
+
+      expect(source.get()).toBe(0);
+      return { source, construction: captureReactiveConstruction(source) };
+    });
+    const capture = prepareRequiredTransferCapture({
+      graphs: [second, unused, first],
+      roots,
+      codec: requiredTransferCodec,
+    });
+    const publication = capture.seal();
+
+    if (publication === undefined) throw new Error("The stable required capture did not seal");
+    publication.publish();
+    publication.notifications.deliver();
+    await capture.retired;
+
+    const resets = capture.image.nodes.filter((node) => node.facet === "graph-reset");
+
+    expect(resets.map((node) => node.graph)).toStrictEqual([2, 0]);
+  } finally {
+    first.dispose();
+    second.dispose();
+    unused.dispose();
+  }
+});
+
 it("refuses a required capture when its codec changes the cached source", () => {
   const graph = createGraph({
     contract: defineContract({ namespace: "required-capture-reentry", operations: {} }),
