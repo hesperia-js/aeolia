@@ -11,6 +11,32 @@ import {
 import type { ClosedEncodedValue, RequiredTransferCodec } from "../../src/index.ts";
 
 describe("canonical Signals graph behavior", () => {
+  it("refreshes repeated cold reads across failures and switches to a nested source", () => {
+    const source = new Signal.State(1);
+    const useNested = new Signal.State(false);
+    const nested = new Signal.Computed(() => source.get() * 2);
+    const failure = new Error("negative");
+    let runs = 0;
+    const result = new Signal.Computed(() => {
+      runs += 1;
+      const value = useNested.get() ? nested.get() : source.get();
+
+      if (value < 0) throw failure;
+      return value;
+    });
+
+    expect([result.get(), result.get(), result.get(), runs]).toEqual([1, 1, 1, 1]);
+    source.set(-1);
+    for (let read = 0; read < 3; read++) expect(() => result.get()).toThrow(failure);
+    expect(runs).toBe(2);
+    source.set(3);
+    expect([result.get(), result.get(), result.get(), runs]).toEqual([3, 3, 3, 3]);
+    useNested.set(true);
+    expect([result.get(), result.get(), result.get(), runs]).toEqual([6, 6, 6, 4]);
+    source.set(5);
+    expect([result.get(), result.get(), runs]).toEqual([10, 10, 5]);
+  });
+
   it("settles an uneven reconverging graph exactly once per pull", () => {
     const source = new Signal.State(1);
     const left = new Signal.Computed(() => source.get() + 1);
@@ -478,6 +504,9 @@ describe("canonical Signals graph behavior", () => {
       expect(targetDerived.get()).toBe(10);
       expect(targetRuns).toBe(2);
 
+      const label = new Signal.Computed(() => targetServerState.get().toUpperCase());
+
+      expect([label.get(), label.get(), label.get()]).toEqual(["BROWSER", "BROWSER", "BROWSER"]);
       const image = capture.image;
       const derivedSlot = image.roots[0]!;
       const derivedRow = image.nodes.find((node) => node.slot === derivedSlot);
@@ -512,8 +541,11 @@ describe("canonical Signals graph behavior", () => {
       expect(targetDerived.get()).toBe(10);
       expect(targetRuns).toBe(2);
       expect(targetServerState.get()).toBe("server");
+      const publishedLabel = label.get();
+
       adoptionCommit.notifications.deliver();
       await adoption.retired;
+      expect(publishedLabel).toBe("SERVER");
     } finally {
       if (!adoptionPublished) adoption?.discard();
       if (!capturePublished) capture?.discard();
