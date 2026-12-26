@@ -1823,7 +1823,11 @@ export function prepareRequiredTransferCapture(
   const cached = reactiveInternal.transferCapture(roots.map((root) => root.source));
 
   if (!cached.current()) throw new TypeError("Required cached closure is not current");
-  const guards: (() => boolean)[] = graphStates.map((state) => transferEpochCurrent(state));
+  const resetGraphs = new Map<Readable<unknown>, number>();
+  const guards: (() => boolean)[] = graphStates.map((state, index) => {
+    resetGraphs.set(state.resetVersion, index);
+    return transferEpochCurrent(state);
+  });
   const nodeSlots = new Map<Readable<unknown>, string>();
   const sourceSlots = new Map<StoreRuntime<any>, string>();
   const witnesses: TransferSourceWitness[] = [];
@@ -2009,17 +2013,18 @@ export function prepareRequiredTransferCapture(
 
     let authority: RequiredTransferNode | undefined;
 
-    for (let index = 0; index < graphStates.length; index += 1)
-      if (node.source === graphStates[index]!.resetVersion)
-        authority = {
-          slot,
-          kind: "authority",
-          graph: index,
-          facet: "graph-reset",
-          sources: [],
-          hasValue: false,
-          hasError: false,
-        };
+    const resetGraph = resetGraphs.get(node.source);
+
+    if (resetGraph !== undefined)
+      authority = {
+        slot,
+        kind: "authority",
+        graph: resetGraph,
+        facet: "graph-reset",
+        sources: [],
+        hasValue: false,
+        hasError: false,
+      };
 
     const nativeAuthority = transferAuthority(node.source);
 
