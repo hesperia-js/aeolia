@@ -82,6 +82,7 @@ interface ComputedNode<T> extends NodeBase<T> {
   readonly compute: (this: Computed<T>) => T;
   dependencies: Node<unknown>[];
   dependencyTokens: Map<Node<unknown>, number>;
+  validatedSignals?: object;
   hasRun: boolean;
   hasValue: boolean;
   hasError: boolean;
@@ -135,6 +136,7 @@ const watcherStates = new WeakMap<object, WatcherState>();
 const observerStates = new WeakMap<object, ObserverState>();
 
 let anonymousReadableId = 0;
+let unchangedSignals: object | undefined;
 
 const trackingStack: ComputationFrame[] = [];
 let trackingSuppressed = 0;
@@ -429,6 +431,7 @@ function replaceDependencies(node: ComputedNode<unknown>, frame: ComputationFram
 
   node.dependencies = next;
   node.dependencyTokens = frame.dependencyTokens;
+  node.validatedSignals = undefined;
   node.captureEpoch += 1;
   node.semanticEpoch += 1;
   node.adoptedBaseline = undefined;
@@ -522,7 +525,19 @@ function adoptedBaselineCurrent(baseline: AdoptedBaseline): boolean {
 }
 
 function dependencyChanged(node: ComputedNode<unknown>): boolean {
-  return dependenciesChanged(node.dependencies, node.dependencyTokens);
+  if (node.live) return dependenciesChanged(node.dependencies, node.dependencyTokens);
+  if (unchangedSignals !== undefined && node.validatedSignals === unchangedSignals) return false;
+
+  // Only direct signal inputs can be checked without running authored code.
+  for (const dependency of node.dependencies) {
+    if (dependency.kind === "computed")
+      return dependenciesChanged(node.dependencies, node.dependencyTokens);
+
+    if (dependency.token !== node.dependencyTokens.get(dependency)) return true;
+  }
+
+  node.validatedSignals = unchangedSignals ??= {};
+  return false;
 }
 
 function ensureFreshComputed<T>(node: ComputedNode<T>): void {
@@ -1165,6 +1180,8 @@ function publishState<T>(node: SignalNode<T>, value: T, equal: boolean): void {
   }
 
   node.semanticEpoch += 1;
+
+  unchangedSignals = undefined;
 
   if (helperNotificationDepth > 0) {
     node.value = value;
@@ -2594,6 +2611,8 @@ export function transferPrepare(
     publish: (): void => {
       if (published) throw new TypeError("Reactive transfer was already published");
       published = true;
+
+      unchangedSignals = undefined;
 
       for (let index = 0; index < preparedWrites.length; index += 1) {
         const write = preparedWrites[index]!;
