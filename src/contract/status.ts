@@ -5,15 +5,18 @@ import { __internal as reactiveInternal, computed, signal } from "../reactive.ts
 import type { QueryCaller, QueryRequest, StoreRuntime } from "./runtime.ts";
 import { finiteNonNegative } from "./runtime-validation.ts";
 
+function matchesCurrentRequest<T>(runtime: StoreRuntime<T>, request: QueryRequest): boolean {
+  return (
+    !request.settled &&
+    !request.superseded &&
+    request.generation === runtime.generation &&
+    request.resetEpoch === runtime.graph.__runtime.resetEpoch
+  );
+}
+
 export function isCurrentRequest<T>(runtime: StoreRuntime<T>): QueryRequest | undefined {
   for (const request of runtime.requests) {
-    if (
-      !request.settled &&
-      !request.superseded &&
-      request.generation === runtime.generation &&
-      request.resetEpoch === runtime.graph.__runtime.resetEpoch
-    )
-      return request;
+    if (matchesCurrentRequest(runtime, request)) return request;
   }
 
   return undefined;
@@ -35,9 +38,14 @@ export function statusFor<T>(
   const runtime = caller.runtime;
 
   assertStoreOpen(runtime);
-  const current = isCurrentRequest(runtime);
+  const active = runtime.activeRequest;
+  const pending =
+    (active !== undefined &&
+      runtime.requests.has(active) &&
+      matchesCurrentRequest(runtime, active)) ||
+    isCurrentRequest(runtime) !== undefined;
 
-  if (current != null) return runtime.hasAcceptedLanding ? "revalidating" : "fetching";
+  if (pending) return runtime.hasAcceptedLanding ? "revalidating" : "fetching";
   if (!runtime.hasAcceptedLanding && runtime.failing) return "failed";
   if (!runtime.hasAcceptedLanding) return "empty";
   if (runtime.failing) return "failed";
