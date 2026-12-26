@@ -1684,6 +1684,67 @@ it("adopts an excluded query cache with mapped State writes before deferred noti
     targetGraph.dispose();
   }
 });
+it("uses checkpoint order for projection facets and rejects missing or duplicate folds", async () => {
+  const backend = testBackend();
+  const events = createPositionedStream<void, number, string, number, object>({
+    name: "facet-order",
+    key: () => "events",
+    source: {
+      open: backend.stream<void, { position: number; value: number }>("facet-order"),
+      validateReader: () => true,
+      isReaderCurrent: () => true,
+      acknowledge: () => undefined,
+      releaseReader: () => undefined,
+    },
+  });
+  const graph = createGraph({ contract: queryContract({ events }) });
+
+  try {
+    const store = graph.api.events();
+    const policy = { kind: "reduce" as const, initial: 0, step: (a: number, b: number) => a + b };
+    const first = project(store, policy);
+    const second = project(store, policy);
+    const folded = until(second.value, (value) => value === 5);
+
+    backend.emit("facet-order", { position: 1, value: 5 });
+    await folded;
+    const source = computed(() =>
+      first.status.get() === "open" && second.error.get() === undefined ? first.value.get() : -1,
+    );
+
+    expect(source.get()).toBe(5);
+    const roots = [{ source, construction: captureReactiveConstruction(source) }];
+    const prepare = (members: (typeof first)[]) =>
+      prepareRequiredTransferCapture({
+        graphs: [graph],
+        roots,
+        positioned: [capturePositionedStore(store, members)],
+        codec: requiredTransferCodec,
+      });
+    const plan = prepare([second, first]);
+
+    try {
+      expect(
+        plan.image.nodes
+          .filter((node) => node.kind === "native")
+          .map((node) => [node.facet, node.projection]),
+      ).toStrictEqual([
+        ["projection-status", 1],
+        ["projection-error", 0],
+        ["projection-value", 1],
+      ]);
+    } finally {
+      plan.discard();
+      await plan.retired;
+    }
+
+    expect(() => prepare([first])).toThrow(TypeError);
+    expect(() => prepare([first, second, first])).toThrow(TypeError);
+  } finally {
+    graph.dispose();
+  }
+});
+
 it("maps positioned projection ordinals and aliases from one captured cut", async () => {
   type Event = { readonly position: number; readonly value: number };
   type Reservation = {
