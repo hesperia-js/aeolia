@@ -632,6 +632,8 @@ export function startQueryRequest<T>(
     }
 
     runtime.source = source;
+    // An authority check can inspect this generation before admission.
+    runtime.requestMissGeneration = undefined;
     runtime.requests.add(request);
     updateCollectionCandidate(runtime);
     const predecessor = runtime.activeRequest;

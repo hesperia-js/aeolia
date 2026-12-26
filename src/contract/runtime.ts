@@ -278,6 +278,7 @@ export interface StoreRuntime<T> {
   readonly streamStatus: Computed<StreamStatus>;
   callers: QueryCaller<T>[];
   readonly requests: Set<QueryRequest>;
+  requestMissGeneration?: number;
   readonly livenessStops: Unsubscribe[];
   readonly readStops: Unsubscribe[];
   /** Lazily created query-only progress metadata; never part of store values. */

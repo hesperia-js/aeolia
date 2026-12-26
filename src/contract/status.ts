@@ -6,6 +6,9 @@ import type { QueryCaller, QueryRequest, StoreRuntime } from "./runtime.ts";
 import { finiteNonNegative } from "./runtime-validation.ts";
 
 export function isCurrentRequest<T>(runtime: StoreRuntime<T>): QueryRequest | undefined {
+  if (runtime.requests.size === 0 || runtime.requestMissGeneration === runtime.generation)
+    return undefined;
+
   for (const request of runtime.requests) {
     if (
       !request.settled &&
@@ -16,6 +19,8 @@ export function isCurrentRequest<T>(runtime: StoreRuntime<T>): QueryRequest | un
       return request;
   }
 
+  // Settling or superseding an existing request can only remove matches.
+  runtime.requestMissGeneration = runtime.generation;
   return undefined;
 }
 
