@@ -834,6 +834,13 @@ export function callerForSource<T>(
   return caller;
 }
 
+// Caller lists only grow within an incarnation. Collection changes the incarnation,
+// and passive publication replaces the list. After expiry each caller's status matters.
+const futureDeadlines = new WeakMap<
+  object,
+  { incarnation: object; count: number; base: number; deadline: number }
+>();
+
 export function armStoreTimer<T>(runtime: StoreRuntime<T>): void {
   assertStoreOpen(runtime);
 
@@ -850,6 +857,20 @@ export function armStoreTimer<T>(runtime: StoreRuntime<T>): void {
     return;
 
   const at = Date.now();
+  const { callers, incarnation } = runtime;
+  const cached = callers.length > 1 ? futureDeadlines.get(callers) : undefined;
+
+  if (
+    cached !== undefined &&
+    cached.incarnation === incarnation &&
+    cached.count === callers.length &&
+    cached.base === base &&
+    cached.deadline > at &&
+    !runtime.invalidated
+  )
+    return scheduleStoreTimer(runtime, base, at, cached.deadline);
+
+  let elapsed = false;
   let deadline: number | undefined =
     runtime.invalidated && !runtime.failing && runtime.valueLive ? at : undefined;
 
@@ -858,6 +879,7 @@ export function armStoreTimer<T>(runtime: StoreRuntime<T>): void {
     const candidate = base + caller.windowMs;
 
     if (candidate <= at) {
+      elapsed = true;
       if (runtime.valueLive || caller.statusCell.peek() === "ready") deadline = at;
       continue;
     }
@@ -866,6 +888,19 @@ export function armStoreTimer<T>(runtime: StoreRuntime<T>): void {
   }
 
   if (deadline === undefined) return;
+
+  if (!elapsed && !runtime.invalidated && incarnation !== undefined && callers.length > 1)
+    futureDeadlines.set(callers, { incarnation, count: callers.length, base, deadline });
+
+  scheduleStoreTimer(runtime, base, at, deadline);
+}
+
+function scheduleStoreTimer<T>(
+  runtime: StoreRuntime<T>,
+  base: number,
+  at: number,
+  deadline: number,
+): void {
   const delay = Math.min(MAX_TIMER_DELAY_MS, Math.max(0, deadline - at));
 
   runtime.timer = setTimeout(() => {

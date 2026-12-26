@@ -264,6 +264,54 @@ describe("query stores and freshness", () => {
     graph.dispose();
   });
 
+  it("reschedules mixed windows after a shorter caller joins and after collection", async () => {
+    const backend = testBackend();
+    const query = userQuery(backend);
+    const graph = createGraph({
+      contract: defineContract({ namespace: "operations", operations: { query } }),
+      idleMs: 50,
+    });
+    const input = { id: "windows" };
+
+    try {
+      const first = graph.api.query(input, { revalidateAfterMs: 30 });
+      const unlimited = graph.api.query(input);
+      const ready = first.ready;
+
+      backend.resolve(backend.calls[0]!, input);
+      await ready;
+      const shorter = graph.api.query(input, { revalidateAfterMs: 10 });
+      const stop = watch(unlimited.status, () => undefined);
+
+      jest.advanceTimersByTime(9);
+      expect(shorter.status.get()).toBe("ready");
+      jest.advanceTimersByTime(1);
+      expect(shorter.status.get()).toBe("stale");
+      expect(first.status.get()).toBe("ready");
+      jest.advanceTimersByTime(20);
+      expect(first.status.get()).toBe("stale");
+      expect(unlimited.status.get()).toBe("ready");
+      stop();
+      await flush();
+      jest.advanceTimersByTime(51);
+      expect(first.value.get()).toBeUndefined();
+
+      const next = graph.api.query(input, { revalidateAfterMs: 4 });
+
+      graph.api.query(input, { revalidateAfterMs: 15 });
+      graph.api.query(input);
+      const nextReady = next.ready;
+
+      backend.resolve(backend.calls[1]!, input);
+      await nextReady;
+      jest.advanceTimersByTime(4);
+      expect(next.status.get()).toBe("stale");
+      expect(backend.calls).toHaveLength(2);
+    } finally {
+      graph.dispose();
+    }
+  });
+
   it("uses the most recent fresh member call as the timer fetch source", async () => {
     const backend = testBackend();
     const query = createQuery({
