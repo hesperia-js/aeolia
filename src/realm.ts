@@ -1971,6 +1971,8 @@ export function prepareRequiredTransferCapture(
     return slot;
   };
 
+  let contextStores: Map<object, StoreRuntime<any>> | undefined;
+
   for (const node of cached.nodes) {
     const slot = nodeSlots.get(node.source)!;
     const runtime = transferReadableStore(node.source);
@@ -2027,10 +2029,20 @@ export function prepareRequiredTransferCapture(
       if (!graphHandles.includes(nativeAuthority.graph))
         throw new TypeError("Required context authority belongs to an unlisted graph");
 
-      const owned = cached.nodes.find(
-        (candidate) =>
-          transferReadableStore(candidate.source)?.binding?.context === nativeAuthority.owner,
-      );
+      if (contextStores === undefined) {
+        contextStores = new Map();
+
+        // The first cached native source determines the store slot for both context facets.
+        for (const candidate of cached.nodes) {
+          const store = transferReadableStore(candidate.source);
+          const context = store?.binding?.context;
+
+          if (store !== undefined && context !== undefined && !contextStores.has(context))
+            contextStores.set(context, store);
+        }
+      }
+
+      const owned = contextStores.get(nativeAuthority.owner);
 
       if (owned === undefined)
         throw new TypeError(
@@ -2040,7 +2052,7 @@ export function prepareRequiredTransferCapture(
       authority = {
         slot,
         kind: "authority",
-        store: sourceSlot(transferReadableStore(owned.source)!),
+        store: sourceSlot(owned),
         facet: nativeAuthority.kind,
         sources: dependencies,
         hasValue: false,
