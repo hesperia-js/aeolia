@@ -112,6 +112,7 @@ test("scoped transfer rejects stale claims and keeps local values", async () => 
     temporary.discard();
     await temporary.retired;
     const fresh = byView();
+    const unrelated = binding.prepareAdoption("unused");
 
     try {
       assert.equal(fixed.seal(), undefined);
@@ -130,6 +131,8 @@ test("scoped transfer rejects stale claims and keeps local values", async () => 
       named.discard();
       fresh.discard();
       independent.discard();
+      unrelated.discard();
+      await unrelated.retired;
     }
 
     const beforeReuse = byView();
@@ -186,14 +189,15 @@ test("scoped transfer rejects stale claims and keeps local values", async () => 
     const local = target.prepare(undefined);
     const retain = async (present: boolean) => {
       const retained = target.prepareAdoption("room");
-      const replay = adopt(retained, {
-        ...codec,
-        decodeValue() {
-          throw new Error("A local session must bypass decoding");
-        },
-      });
 
       try {
+        const replay = adopt(retained, {
+          ...codec,
+          decodeValue() {
+            throw new Error("A local session must bypass decoding");
+          },
+        });
+
         assert.throws(() => adopt(reserved), TypeError);
         const commit = replay.seal()!;
 
@@ -204,8 +208,8 @@ test("scoped transfer rejects stale claims and keeps local values", async () => 
         assert.equal(retained.store.value.get(), undefined);
         assert.equal(opens, 0);
       } finally {
-        replay.discard();
-        await replay.retired;
+        retained.discard();
+        await retained.retired;
       }
     };
 
