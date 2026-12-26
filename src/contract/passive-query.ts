@@ -1315,24 +1315,37 @@ export function preparePassiveTransferPublication(
       const availableCache = restoredQuery === undefined ? undefined : { value: true };
 
       for (const record of callers) {
+        const caller = record.kind === "query" ? record.caller : undefined;
+        let statusCache: { readonly value: "ready" } | undefined;
+
+        if (caller !== undefined) {
+          const status = statusFor({ ...caller, runtime: planned });
+
+          nativeWrites.push(asWrite(caller.statusCell, status));
+          if (restoredQuery !== undefined && status === "ready") statusCache = { value: status };
+        }
+
         for (const { target, source } of record.facets) {
           const cache =
             source === runtime.value
               ? valueCache
               : source === runtime.store.available
                 ? availableCache
-                : undefined;
+                : source === caller?.status
+                  ? statusCache
+                  : undefined;
 
           if (linkCold(target, [source], cache) && cache !== undefined)
             cachedStoreFacets.push(target);
         }
 
-        if (record.kind !== "query") continue;
-        const { caller } = record;
+        if (caller === undefined) continue;
 
-        nativeWrites.push(asWrite(caller.statusCell, statusFor({ ...caller, runtime: planned })));
-
-        linkCold(caller.status as Computed<unknown>, [runtime.lifecycle, caller.statusCell]);
+        linkCold(
+          caller.status as Computed<unknown>,
+          [runtime.lifecycle, caller.statusCell],
+          statusCache,
+        );
         linkCold(caller.pending as Computed<unknown>, [caller.status]);
       }
 
