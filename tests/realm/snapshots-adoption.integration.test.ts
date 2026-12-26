@@ -349,6 +349,123 @@ describe("realm snapshots and adoption", () => {
     graph.dispose();
   });
 
+  it("publishes fresh V1 entries around a throwing getter and retains present undefined", () => {
+    const graph = createGraph({ contract: queryContract({}) });
+    let reads = 0;
+
+    try {
+      const report = adopt(graph, {
+        ...snapshot(graph),
+        entries: {
+          first: { value: { $undefined: true }, generation: 4, age: 0 },
+          broken: {
+            get value() {
+              reads += 1;
+              throw new Error("unavailable");
+            },
+            generation: 1,
+            age: 0,
+          },
+          last: { value: { id: 3 }, generation: 9, age: 5 },
+        },
+      } as never);
+
+      expect(reads).toBe(1);
+      expect(report.adopted.map(String)).toStrictEqual(["first", "last"]);
+      expect(report.skipped.map(String)).toStrictEqual(["broken"]);
+      expect(peekStore(graph.at("first"))).toMatchObject({
+        kind: "stable",
+        present: true,
+        value: undefined,
+        valueRevision: 1,
+      });
+      expect(graph.at("broken").available.get()).toBe(false);
+      expect(graph.at("last").value.get()).toStrictEqual({ id: 3 });
+    } finally {
+      graph.dispose();
+    }
+  });
+
+  it("rejects a fresh V1 batch if an entry getter claims an earlier key", () => {
+    const graph = createGraph({ contract: queryContract({}) });
+
+    try {
+      const incoming = {
+        ...snapshot(graph),
+        entries: {
+          first: { value: 1, generation: 0, age: 0 },
+          last: {
+            get value() {
+              graph.at("first").set(9);
+              return 2;
+            },
+            generation: 0,
+            age: 0,
+          },
+        },
+      };
+
+      expect(() => adopt(graph, incoming as never)).toThrow(Fault);
+      expect(graph.at("first").value.get()).toBe(9);
+      expect(graph.at("last").available.get()).toBe(false);
+    } finally {
+      graph.dispose();
+    }
+  });
+
+  for (const kind of ["declared", "configured"] as const) {
+    it(`stops V1 before the next comparison when a ${kind} store claims an earlier key`, () => {
+      const comparisons: string[] = [];
+      const trigger = () => {
+        comparisons.push("trigger");
+        graph.at("fresh").set(9);
+        return false;
+      };
+      const later = () => {
+        comparisons.push("later");
+        return false;
+      };
+      const query = createQuery({
+        name: "lookup",
+        key: (key: string) => key,
+        fetch: async () => 0,
+      });
+      const contract =
+        kind === "declared"
+          ? queryContract({
+              query,
+              trigger: createStore({ name: "trigger", initial: 1, equals: trigger }),
+              later: createStore({ name: "later", initial: 2, equals: later }),
+            })
+          : queryContract({ query });
+      const graph = createGraph({ contract });
+
+      try {
+        if (kind === "configured") {
+          graph.api.query("trigger", { initial: 1, equals: trigger });
+          graph.api.query("later", { initial: 2, equals: later });
+        }
+
+        const incoming = {
+          ...snapshot(graph),
+          entries: {
+            fresh: { value: 1, generation: 0, age: 0 },
+            trigger: { value: 4, generation: 0, age: 0 },
+            later: { value: 5, generation: 0, age: 0 },
+          },
+        };
+
+        expect(() => adopt(graph, incoming as never)).toThrow(Fault);
+        expect(comparisons).toStrictEqual(["trigger"]);
+        expect(graph.at("fresh").value.get()).toBe(9);
+        expect(graph.at("trigger").value.get()).toBe(1);
+        expect(graph.at("later").value.get()).toBe(2);
+      } finally {
+        graph.dispose();
+      }
+    });
+  }
+
   it("refuses V1 adoption atomically if equality reentry exhausts a later Store", () => {
     let inOuter = false;
     let comparatorCalls = 0;
