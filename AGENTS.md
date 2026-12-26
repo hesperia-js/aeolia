@@ -44,6 +44,12 @@ scripts, compilers, and tests for exact counts, dependency tracing, mechanical
 transforms, and repeatable checks. Inspect and validate scripted changes rather
 than assuming automation made them correct.
 
+For repeated reads of small UTF-8 files on Windows, use a warm Node REPL when
+available. Read from the selected checkout with `node:fs/promises` and
+`readFile(path, "utf8")`. Group independent reads with `Promise.all` and read
+again after edits. If the REPL is unavailable, pass the paths together to
+`Get-Content -Raw -LiteralPath` in one PowerShell call.
+
 ### 6. Follow the AI contribution policy
 
 Read and follow [AI_POLICY.md](AI_POLICY.md). AI may help draft contributions and
