@@ -939,6 +939,7 @@ function beginPropagation(
   let consecutiveWrites = new Map<Node<unknown>, number>();
   const errors: unknown[] = [];
   let pendingSubscriptions: Set<SubscriptionRecord> | undefined;
+  let subscriptionCursor: SetIterator<SubscriptionRecord> | undefined;
 
   try {
     for (const seed of seeds) propagation.pendingSeeds.add(seed);
@@ -965,8 +966,8 @@ function beginPropagation(
         directAdoptions = undefined;
 
         if (subscriptions !== undefined) {
-          for (const subscription of subscriptions)
-            (pendingSubscriptions ??= new Set()).add(subscription);
+          if (pendingSubscriptions === undefined) pendingSubscriptions = subscriptions;
+          else for (const subscription of subscriptions) pendingSubscriptions.add(subscription);
         }
 
         for (const watcher of helperWatchers) {
@@ -1018,12 +1019,20 @@ function beginPropagation(
       }
 
       if (propagation.pendingSeeds.size === 0 && pendingSubscriptions !== undefined) {
-        const settledSubscriptions = [...pendingSubscriptions];
+        const cursor = subscriptionCursor ?? pendingSubscriptions.values();
 
-        pendingSubscriptions = undefined;
+        while (true) {
+          const next = cursor.next();
 
-        for (let index = 0; index < settledSubscriptions.length; index += 1) {
-          const subscription = settledSubscriptions[index]!;
+          if (next.done) {
+            subscriptionCursor = undefined;
+            pendingSubscriptions = undefined;
+            break;
+          }
+
+          const subscription = next.value;
+
+          if (subscriptionCursor !== undefined) pendingSubscriptions.delete(subscription);
 
           if (!subscription.active || subscription.initializing) continue;
 
@@ -1046,11 +1055,16 @@ function beginPropagation(
           }
 
           if (propagation.pendingSeeds.size > 0) {
-            // The current pass is no longer settled. Defer the remaining
-            // subscribers until the new seeds have gone through marking and
-            // watcher notification, so they cannot read stale computeds.
-            for (let remaining = index + 1; remaining < settledSubscriptions.length; remaining += 1)
-              (pendingSubscriptions ??= new Set()).add(settledSubscriptions[remaining]!);
+            // Only an interrupted batch needs to retain its unread subscribers.
+            // Remove the delivered prefix once so new writes can requeue it.
+            if (subscriptionCursor === undefined) {
+              for (const delivered of pendingSubscriptions) {
+                pendingSubscriptions.delete(delivered);
+                if (delivered === subscription) break;
+              }
+
+              subscriptionCursor = cursor;
+            }
 
             break;
           }

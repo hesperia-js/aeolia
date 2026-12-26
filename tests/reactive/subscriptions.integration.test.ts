@@ -3,7 +3,9 @@ import { createGraph, createStore } from "../../src/index.ts";
 import { Fault } from "../../src/fault.ts";
 import {
   Signal,
+  afterPropagation,
   computed,
+  createObserver,
   signal,
   subscribe,
   watch,
@@ -321,6 +323,83 @@ describe("Aeolia value subscriptions", () => {
     expect(maximumDepth).toBe(1);
     stop();
     stopDerivedWatch();
+  });
+
+  it("finishes independent row writes before handing the view back to its observer", () => {
+    const rows = signal([0, 0, 0]);
+    const fields = rows.get().map((initial) => signal(initial));
+    const snapshots: number[][] = [];
+    const read = () => fields.map((field) => field.get());
+    const observer = createObserver({
+      notify() {
+        afterPropagation(() => {
+          if (observer.check()) snapshots.push(observer.track(read));
+        });
+      },
+    });
+    const stops = fields.map((field, index) =>
+      subscribe(rows, (values) => field.set(values[index]!)),
+    );
+
+    try {
+      expect(observer.track(read)).toStrictEqual([0, 0, 0]);
+      rows.set([1, 2, 3]);
+      rows.set([4, 2, 6]);
+      expect(snapshots).toStrictEqual([
+        [1, 2, 3],
+        [4, 2, 6],
+      ]);
+    } finally {
+      observer.dispose();
+      for (const stop of stops) stop();
+    }
+  });
+
+  it("settles interrupted deliveries before the next callback and drains again after handoff", () => {
+    const source = signal(0);
+    const side = signal(1);
+    const doubled = computed(() => side.get() * 2);
+    const events: string[] = [];
+    const stopWatch = watch(doubled, () => events.push("marked"));
+    const failure = new Error("interrupted");
+    const values: number[][] = [[], [], [], []];
+    let writer = -1;
+
+    expect(doubled.get()).toBe(2);
+
+    const stops = values.map((observed, index) =>
+      subscribe(source, (value) => {
+        if (value === 0) return;
+
+        if (value === 1) {
+          writer = index;
+          stops[(index + 1) % values.length]!();
+          afterPropagation(() => {
+            events.push("settled");
+            source.set(3);
+          });
+          side.set(2);
+          source.set(2);
+          throw failure;
+        }
+
+        observed.push(value);
+        events.push(`${value}:${doubled.get()}`);
+      }),
+    );
+
+    try {
+      expect(() => source.set(1)).toThrow(failure);
+      expect(events).toStrictEqual(["marked", "2:4", "2:4", "2:4", "settled", "3:4", "3:4", "3:4"]);
+      expect(writer).toBeGreaterThanOrEqual(0);
+
+      for (const [index, observed] of values.entries()) {
+        expect(observed).toStrictEqual(index === (writer + 1) % values.length ? [] : [2, 3]);
+      }
+    } finally {
+      for (const stop of stops) stop();
+      stopWatch();
+    }
   });
 
   it("does not deliver after unsubscribe and bounds subscription feedback", () => {
