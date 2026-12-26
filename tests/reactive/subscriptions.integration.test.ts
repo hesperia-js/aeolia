@@ -354,6 +354,82 @@ describe("Aeolia value subscriptions", () => {
     expect(loop.peek()).toBe(9);
   });
 
+  for (const register of [watch, subscribe]) {
+    it(`keeps queued ${register.name} callbacks valid when half the listeners leave during delivery`, () => {
+      const source = signal(0);
+      const calls: number[] = [];
+      const stops: Array<() => void> = [];
+      let delivering = false;
+
+      for (let index = 0; index < 8; index++) {
+        const stop = register(source, () => {
+          if (!delivering) return;
+          calls.push(index);
+
+          if (index === 0) {
+            for (const removed of [1, 3, 5, 7]) stops[removed]!();
+          }
+        });
+
+        stops.push(stop);
+      }
+
+      delivering = true;
+      source.set(1);
+      expect(calls).toStrictEqual([0, 2, 4, 6]);
+      stops[4]!();
+      calls.length = 0;
+      source.set(2);
+      expect(calls).toStrictEqual([0, 2, 6]);
+
+      for (const stop of stops) stop();
+      calls.length = 0;
+      source.set(3);
+      expect(calls).toStrictEqual([]);
+    });
+
+    it(`preserves ${register.name} order across removals during delivery and repeated replacement`, () => {
+      const source = signal(0);
+      const calls: string[] = [];
+      let stopMiddle: (() => void) | undefined;
+      const stopFirst = register(source, () => {
+        calls.push("first");
+        stopMiddle?.();
+      });
+
+      const group = Array.from({ length: 512 }, (_, index) =>
+        register(source, () => calls.push(String(index))),
+      );
+
+      stopMiddle = register(source, () => calls.push("middle"));
+      const repeated = () => calls.push("repeated");
+      const stopRepeated = register(source, repeated);
+      const stopLast = register(source, () => calls.push("last"));
+      let stopReplacement = register(source, repeated);
+
+      for (const stop of group) stop();
+      calls.length = 0;
+      source.set(1);
+      expect(calls).toStrictEqual(["first", "repeated", "last", "repeated"]);
+      stopRepeated();
+
+      for (let value = 2; value <= 100; value++) {
+        stopReplacement();
+        stopReplacement = register(source, repeated);
+        calls.length = 0;
+        source.set(value);
+        expect(calls).toStrictEqual(["first", "last", "repeated"]);
+      }
+
+      stopReplacement();
+      stopLast();
+      stopFirst();
+      calls.length = 0;
+      source.set(101);
+      expect(calls).toStrictEqual([]);
+    });
+  }
+
   it("runs every subscriber and aggregates later callback failures", () => {
     const source = signal(0);
     const first = new Error("first subscription");
