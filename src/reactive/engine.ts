@@ -504,18 +504,22 @@ function dependenciesChanged(
   });
 }
 
-function adoptedBaselineCurrent(baseline: AdoptedBaseline): boolean {
+function adoptedBaselineCurrent(
+  baseline: AdoptedBaseline,
+  checked?: Set<AdoptedBaseline>,
+): boolean {
   for (let index = 0; index < baseline.sources.length; index += 1) {
     const source = baseline.sources[index]!;
 
     if (source.semanticEpoch !== baseline.epochs[index]) return false;
 
-    if (
-      source.kind === "computed" &&
-      source.adoptedBaseline !== undefined &&
-      !adoptedBaselineCurrent(source.adoptedBaseline)
-    )
-      return false;
+    if (source.kind !== "computed" || source.adoptedBaseline === undefined) continue;
+    const nested = source.adoptedBaseline;
+
+    if (checked?.has(nested)) continue;
+    checked ??= new Set();
+    if (!adoptedBaselineCurrent(nested, checked)) return false;
+    checked.add(nested);
   }
 
   return baseline.semanticCurrent?.() ?? true;
