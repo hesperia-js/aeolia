@@ -4,6 +4,8 @@ import {
   Fault,
   Signal,
   adopt,
+  bindOperation,
+  createBindingContext,
   captureReactiveConstruction,
   computed,
   createGraph,
@@ -1474,6 +1476,66 @@ it("refuses a required capture when its codec changes the cached source", () => 
   ).toThrow(TypeError);
   expect(source.get()).toBe(4);
   graph.dispose();
+});
+
+it("matches each context to its first cached store and refuses a missing owner", async () => {
+  const fetch = async (input: string) => input;
+  const query = createQuery({ name: "required.context", key: (input: string) => input, fetch });
+  const graph = createGraph({ contract: queryContract({ query }) });
+  const first = createBindingContext(graph);
+  const other = createBindingContext(graph);
+
+  try {
+    const binding = bindOperation(graph, query, { context: first, profile: {}, fetch });
+    const later = binding.member("later");
+    const earlier = binding.member("earlier");
+    const peer = bindOperation(graph, query, { context: other, profile: {}, fetch }).member("peer");
+
+    await Promise.all([later.ready, earlier.ready, peer.ready]);
+    const source = computed(() =>
+      other.active.get() && first.active.get()
+        ? [earlier.value.get(), peer.value.get(), later.value.get()]
+        : [],
+    );
+
+    expect(source.get()).toStrictEqual(["earlier", "peer", "later"]);
+    const plan = prepareRequiredTransferCapture({
+      graphs: [graph],
+      roots: [{ source, construction: captureReactiveConstruction(source) }],
+      codec: requiredTransferCodec,
+    });
+
+    try {
+      const keys = new Map(plan.image.stores.map((store) => [store.slot, store.key]));
+
+      expect(
+        plan.image.nodes
+          .filter((node) => node.kind === "authority")
+          .map((node) => [node.facet, keys.get(node.store!)]),
+      ).toStrictEqual([
+        ["context-active", "peer"],
+        ["context-active", "earlier"],
+        ["context-active-cell", "peer"],
+        ["context-active-cell", "earlier"],
+      ]);
+    } finally {
+      plan.discard();
+      await plan.retired;
+    }
+
+    const orphan = computed(() => other.active.get() && earlier.value.get());
+
+    expect(orphan.get()).toBe("earlier");
+    expect(() =>
+      prepareRequiredTransferCapture({
+        graphs: [graph],
+        roots: [{ source: orphan, construction: captureReactiveConstruction(orphan) }],
+        codec: requiredTransferCodec,
+      }),
+    ).toThrow("Required context authority lacks a corresponding acquired native source");
+  } finally {
+    graph.dispose();
+  }
 });
 
 it("adopts an excluded query cache with mapped State writes before deferred notifications", async () => {
