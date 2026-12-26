@@ -633,6 +633,88 @@ it("restores shared folds over one dormant source Store without replaying the la
   }
 });
 
+it("rechecks the completed fold after a late join and every reader callback", async () => {
+  const backend = testBackend();
+  const accepted: unknown[] = [];
+  let checks = 0;
+  let onCheck: (() => void) | undefined;
+  const stream = createPositionedStream<void, number, string, number, object>({
+    name: "fold-ack",
+    key: () => "fold-ack/one",
+    source: {
+      open: backend.stream<void, { position: number; value: number }>("fold-ack"),
+      validateReader: () => true,
+      isReaderCurrent: () => {
+        checks++;
+        onCheck?.();
+        return true;
+      },
+      acknowledge: (_input, _reader, receipt) => {
+        accepted.push(receipt);
+      },
+      releaseReader: () => undefined,
+    },
+  });
+  const graph = createGraph({
+    contract: defineContract({ namespace: "fold-ack", operations: { stream } }),
+  });
+  const policy = {
+    kind: "reduce" as const,
+    initial: 0,
+    step: (sum: number, value: number) => sum + value,
+  };
+  const restored = preparePositionedStoreRestore(
+    graph.api.stream,
+    undefined,
+    [policy, policy] as const,
+    { after: 0, latest: 0, values: [0, 0] },
+    {},
+  );
+  const [first, second] = restored.projections;
+  let late: Projection<number> | undefined;
+  const stop = subscribe(first.value, (value) => {
+    if (value === 3) late = project(restored.source, policy);
+  });
+
+  try {
+    restored.activate();
+    const folded = until(second.value, (value) => value === 1);
+
+    backend.emit("fold-ack", { position: 1, value: 1 });
+    await folded;
+    const initial = positionedFoldReceipt(first);
+
+    if (!initial) throw new Error("Missing first receipt");
+    const before = checks;
+
+    acknowledgePositionedFold(first, initial);
+    acknowledgePositionedFold(first, initial);
+    expect(accepted).toStrictEqual([initial, initial]);
+    expect(checks).toBe(before + 2);
+
+    const next = until(second.value, (value) => value === 3);
+
+    backend.emit("fold-ack", { position: 2, value: 2 });
+    await next;
+    const receipt = positionedFoldReceipt(second);
+
+    if (!late || !receipt) throw new Error("Missing late projection or receipt");
+    expect(late.value.get()).toBe(0);
+    expect(() => acknowledgePositionedFold(first, initial)).toThrow(TypeError);
+    expect(() => acknowledgePositionedFold(second, receipt)).toThrow(TypeError);
+    late.close();
+    acknowledgePositionedFold(second, receipt);
+    expect(accepted).toStrictEqual([initial, initial, receipt]);
+
+    onCheck = () => second.close();
+    expect(() => acknowledgePositionedFold(second, receipt)).toThrow(TypeError);
+    expect(accepted).toStrictEqual([initial, initial, receipt]);
+  } finally {
+    stop();
+    graph.dispose();
+  }
+});
+
 it("captures a nonresumable empty cut while the actual first next is pending", async () => {
   type Event = { readonly position: number; readonly value: number };
   let nextCalls = 0;
