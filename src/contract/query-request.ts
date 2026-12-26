@@ -853,6 +853,8 @@ export function armStoreTimer<T>(runtime: StoreRuntime<T>): void {
   let deadline: number | undefined =
     runtime.invalidated && !runtime.failing && runtime.valueLive ? at : undefined;
 
+  if (deadline === undefined && !runtime.hasSeenFiniteWindow) return;
+
   for (const caller of runtime.callers) {
     if (!Number.isFinite(caller.windowMs)) continue;
     const candidate = base + caller.windowMs;

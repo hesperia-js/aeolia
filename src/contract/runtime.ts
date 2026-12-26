@@ -277,6 +277,8 @@ export interface StoreRuntime<T> {
   readonly streamStatusCell: WritableSignal<StreamStatus>;
   readonly streamStatus: Computed<StreamStatus>;
   callers: QueryCaller<T>[];
+  /** Stays set across idle collection because a held caller can rejoin later. */
+  hasSeenFiniteWindow?: true;
   readonly requests: Set<QueryRequest>;
   readonly livenessStops: Unsubscribe[];
   readonly readStops: Unsubscribe[];
