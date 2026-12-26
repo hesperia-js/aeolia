@@ -15,17 +15,22 @@ import { isSignalOptions } from "./types.ts";
 import type { Watcher } from "./classes.ts";
 import type { Observer } from "./types.ts";
 
+interface ListenerList<T> {
+  readonly slots: (T | undefined)[];
+  size: number;
+}
+
 interface WatchRecord {
   readonly source: Node<unknown>;
   readonly observer: () => void;
-  active: boolean;
+  slot: number;
 }
 
 interface SubscriptionRecord {
   readonly source: Node<unknown>;
   readonly observer: (value: unknown) => void;
   lastToken: number;
-  active: boolean;
+  slot: number;
   initializing: boolean;
 }
 
@@ -54,8 +59,8 @@ interface NodeBase<T> {
   dependents: Map<ComputedNode<unknown>, number>;
   captureEpoch: number;
   semanticEpoch: number;
-  readonly watchers: WatchRecord[];
-  subscriptions?: SubscriptionRecord[];
+  watchers?: ListenerList<WatchRecord>;
+  subscriptions?: ListenerList<SubscriptionRecord>;
   readonly canonicalWatchers: Set<Watcher>;
   readonly observers: Set<ObserverState>;
   readonly watchedCallback?: LifecycleCallback<T>;
@@ -884,15 +889,17 @@ function markFrom(
       current.captureEpoch += 1;
     }
 
-    for (const watcher of current.watchers) {
-      if (watcher.active) reached.add(watcher);
+    if (current.watchers !== undefined) {
+      for (const watcher of current.watchers.slots) {
+        if (watcher !== undefined) reached.add(watcher);
+      }
     }
 
     const currentSubscriptions = current.subscriptions;
 
     if (currentSubscriptions !== undefined) {
-      for (const subscription of currentSubscriptions) {
-        if (subscription.active) (subscriptions ??= new Set()).add(subscription);
+      for (const subscription of currentSubscriptions.slots) {
+        if (subscription !== undefined) (subscriptions ??= new Set()).add(subscription);
       }
     }
 
@@ -970,7 +977,7 @@ function beginPropagation(
         }
 
         for (const watcher of helperWatchers) {
-          if (!watcher.active) continue;
+          if (watcher.slot < 0) continue;
           const previousDepth = helperNotificationDepth;
 
           helperNotificationDepth = previousDepth + 1;
@@ -1025,7 +1032,7 @@ function beginPropagation(
         for (let index = 0; index < settledSubscriptions.length; index += 1) {
           const subscription = settledSubscriptions[index]!;
 
-          if (!subscription.active || subscription.initializing) continue;
+          if (subscription.slot < 0 || subscription.initializing) continue;
 
           try {
             const value = readNode(subscription.source, false);
@@ -1194,11 +1201,35 @@ function publishState<T>(node: SignalNode<T>, value: T, equal: boolean): void {
   beginPropagation([node as Node<unknown>]);
 }
 
-function removeWatchRecord(node: Node<unknown>, record: WatchRecord): void {
-  record.active = false;
-  const index = node.watchers.indexOf(record);
+function removeRecord<T extends { slot: number }>(
+  list: ListenerList<T>,
+  record: T,
+): ListenerList<T> | undefined {
+  const { slots } = list;
 
-  if (index >= 0) node.watchers.splice(index, 1);
+  slots[record.slot] = undefined;
+  record.slot = -1;
+  list.size -= 1;
+  if (list.size === 0) return undefined;
+
+  // Preserve registration order while bounding the number of empty slots scanned on delivery.
+  if (list.size * 2 <= slots.length) {
+    let index = 0;
+
+    for (const listener of slots) {
+      if (listener === undefined) continue;
+      listener.slot = index;
+      slots[index++] = listener;
+    }
+
+    slots.length = index;
+  }
+
+  return list;
+}
+
+function removeWatchRecord(node: Node<unknown>, record: WatchRecord): void {
+  node.watchers = removeRecord(node.watchers!, record);
   node.watcherRefs = Math.max(0, node.watcherRefs - 1);
   node.captureEpoch += 1;
   if (node.live && node.watcherRefs + node.liveDependentRefs === 0) deactivate(node);
@@ -1213,13 +1244,16 @@ export function watchReadable(source: Readable<unknown>, observer: () => void): 
     // writes delivered on the next propagation pass.
     if (node.kind === "computed") readNode(node, false);
 
+    const watchers = (node.watchers ??= { slots: [], size: 0 });
     const record: WatchRecord = {
       source: node,
       observer,
-      active: true,
+      slot: watchers.slots.length,
     };
 
-    node.watchers.push(record);
+    watchers.slots.push(record);
+    watchers.size += 1;
+
     node.watcherRefs += 1;
     node.captureEpoch += 1;
     if (!node.live) activate(node);
@@ -1237,15 +1271,7 @@ export function watchReadable(source: Readable<unknown>, observer: () => void): 
 }
 
 function removeSubscriptionRecord(node: Node<unknown>, record: SubscriptionRecord): void {
-  record.active = false;
-  const subscriptions = node.subscriptions;
-
-  if (subscriptions !== undefined) {
-    const index = subscriptions.indexOf(record);
-
-    if (index >= 0) subscriptions.splice(index, 1);
-    if (subscriptions.length === 0) node.subscriptions = undefined;
-  }
+  node.subscriptions = removeRecord(node.subscriptions!, record);
 
   node.watcherRefs = Math.max(0, node.watcherRefs - 1);
   node.captureEpoch += 1;
@@ -1276,16 +1302,19 @@ export function subscribeReadable<T>(
       // to avoid recursive callback entry.
       untrack(() => readNode(sourceNode, false));
 
+      const subscriptions = (sourceNode.subscriptions ??= { slots: [], size: 0 });
       const subscription: SubscriptionRecord = {
         source: sourceNode,
         observer: observer as (value: unknown) => void,
         lastToken: sourceNode.token,
-        active: true,
+        slot: subscriptions.slots.length,
         initializing: true,
       };
 
       record = subscription;
-      (sourceNode.subscriptions ??= []).push(subscription);
+      subscriptions.slots.push(subscription);
+      subscriptions.size += 1;
+
       sourceNode.watcherRefs += 1;
       sourceNode.captureEpoch += 1;
       if (!sourceNode.live) activate(sourceNode);
@@ -1350,7 +1379,7 @@ export function subscribeReadable<T>(
     completed = true;
     return result;
   } finally {
-    if (!completed && node !== undefined && record !== undefined && record.active) {
+    if (!completed && node !== undefined && record !== undefined && record.slot >= 0) {
       // The wrapper reports lifecycle errors after its callback returns. If
       // that makes setup fail, remove the record before the error escapes.
       removeSubscriptionRecord(node, record);
@@ -1373,7 +1402,6 @@ function initializeNodeBase<T, K extends Node<T>["kind"]>(
     dependents: new Map(),
     captureEpoch: 0,
     semanticEpoch: 0,
-    watchers: [],
     canonicalWatchers: new Set(),
     observers: new Set(),
     watchedCallback: options[watched],
