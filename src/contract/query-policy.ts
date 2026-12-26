@@ -478,12 +478,10 @@ export function registerTransferDispatchTarget(
   runtime: StoreRuntime<any>,
 ): void {
   if (dispatch === undefined) return;
-  const covered = [...dispatch.operation.scopes].some(
-    (scope) =>
-      scope.coverage.owner === ownerFor(runtime) && scope.coverage.key === String(runtime.key),
-  );
 
-  if (!covered) throw new TypeError("Native transfer dispatch reached an uncovered target");
+  if (!coverageFor(runtime)?.operations.has(dispatch.operation))
+    throw new TypeError("Native transfer dispatch reached an uncovered target");
+
   registerTransferWork(runtime, dispatch.work);
 }
 /** @internal Pure required-transfer eligibility; it does not change the visible cache. */
@@ -794,6 +792,14 @@ export function createTransferScope(
   return scopeAt(info, String(runtime.key), runtime).handle;
 }
 
+function coveredAddresses(scopes: ReadonlySet<ScopeRecord>): Set<CoverageRecord> {
+  const addresses = new Set<CoverageRecord>();
+
+  for (const scope of scopes) addresses.add(scope.coverage);
+
+  return addresses;
+}
+
 /**
  * Prepares persistent exclusion before the exact native mutation roles dispatch.
  * @param scopes - Authentic affected addresses; overlaps retain independent operations.
@@ -893,18 +899,15 @@ export function prepareTransferOperation(
     nextVersion: object;
   }[] = [];
 
-  for (const scope of scopeSet)
-    if (!changes.some((change) => change.coverage === scope.coverage)) {
-      const coverage = scope.coverage;
-
-      changes.push({
-        coverage,
-        previous: coverage.operations,
-        next: new Set([...coverage.operations, record]),
-        version: coverage.version,
-        nextVersion: {},
-      });
-    }
+  for (const coverage of coveredAddresses(scopeSet)) {
+    changes.push({
+      coverage,
+      previous: coverage.operations,
+      next: new Set([...coverage.operations, record]),
+      version: coverage.version,
+      nextVersion: {},
+    });
+  }
 
   const publication = prepareTransferPublication(
     () => {
@@ -1196,20 +1199,18 @@ export function prepareTransferOperationRetirement(
     nextVersion: object;
   }[] = [];
 
-  for (const scope of record.scopes)
-    if (!changes.some((change) => change.coverage === scope.coverage)) {
-      const coverage = scope.coverage;
-      const next = new Set(coverage.operations);
+  for (const coverage of coveredAddresses(record.scopes)) {
+    const next = new Set(coverage.operations);
 
-      next.delete(record);
-      changes.push({
-        coverage,
-        previous: coverage.operations,
-        next,
-        version: coverage.version,
-        nextVersion: {},
-      });
-    }
+    next.delete(record);
+    changes.push({
+      coverage,
+      previous: coverage.operations,
+      next,
+      version: coverage.version,
+      nextVersion: {},
+    });
+  }
 
   const nextVersion = {};
   const retiredScopes = new Set<ScopeRecord>();
