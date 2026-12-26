@@ -56,6 +56,8 @@ import {
   positionedInitialBoundaryWriterByOpenOptions,
   positionedStreamSourceByDefinition,
   assertBindingContextOpen,
+  addReaderStore,
+  removeReaderStore,
   boundStreamByStore,
   captureStoreRuntime,
   changeBoundAddress,
@@ -1774,12 +1776,7 @@ export function createPositionedStoreSession<T>(
     else {
       state.stores.set(runtime.identity, runtime as StoreRuntime<unknown>);
 
-      if (binding !== undefined) {
-        const readerStores = binding.readerStores ?? new Set<StoreRuntime<unknown>>();
-
-        binding.readerStores = readerStores;
-        readerStores.add(runtime as StoreRuntime<unknown>);
-      }
+      if (binding !== undefined) addReaderStore(binding, runtime as StoreRuntime<unknown>);
     }
 
     if (binding !== undefined) {
@@ -1940,8 +1937,7 @@ export function createPositionedStoreSession<T>(
       runtime.incarnation = undefined;
       if (preparation !== undefined) preparation.discarded = true;
     } else {
-      if (binding?.readerStores !== undefined)
-        binding.readerStores.delete(runtime as StoreRuntime<unknown>);
+      if (binding !== undefined) removeReaderStore(binding, runtime as StoreRuntime<unknown>);
 
       if (state.stores.get(runtime.identity) === runtime) state.stores.delete(runtime.identity);
       if (runtime.binding?.context.disposed !== true) changeBoundAddress(runtime);

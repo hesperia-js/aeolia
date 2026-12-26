@@ -277,6 +277,65 @@ export const positionedOpenRequestByOpenOptions = new WeakMap<
   { readonly after?: unknown; readonly reader?: unknown }
 >();
 
+type ReaderStore = StoreRuntime<unknown>;
+type ReaderIndex = Map<string, Set<ReaderStore>>;
+
+// Atomic publication swaps the entire reader set. Each set owns its own lazy index.
+const readerIndexes = new WeakMap<Set<ReaderStore>, ReaderIndex>();
+
+function indexReader(index: ReaderIndex, reader: ReaderStore): void {
+  let members = index.get(reader.key);
+
+  if (members === undefined) {
+    members = new Set();
+    index.set(reader.key, members);
+  }
+
+  members.add(reader);
+}
+
+export function addReaderStore(binding: StreamBindingRuntime, reader: ReaderStore): void {
+  const readers = (binding.readerStores ??= new Set());
+
+  readers.add(reader);
+  const index = readerIndexes.get(readers);
+
+  if (index !== undefined) indexReader(index, reader);
+}
+
+export function removeReaderStore(binding: StreamBindingRuntime, reader: ReaderStore): void {
+  const readers = binding.readerStores;
+
+  if (!readers?.delete(reader)) return;
+  const index = readerIndexes.get(readers);
+  const members = index?.get(reader.key);
+
+  if (members?.delete(reader) && members.size === 0) index?.delete(reader.key);
+}
+
+export function clearReaderStores(binding: StreamBindingRuntime): void {
+  const readers = binding.readerStores;
+
+  if (readers === undefined) return;
+  readers.clear();
+  readerIndexes.delete(readers);
+}
+
+export function readerStoresAt(binding: StoreBindingRuntime, key: string): readonly ReaderStore[] {
+  if (binding.kind !== "stream" || !binding.readerStores?.size) return [];
+  const readers = binding.readerStores;
+  let index = readerIndexes.get(readers);
+
+  if (index === undefined) {
+    index = new Map();
+    for (const reader of readers) indexReader(index, reader);
+    readerIndexes.set(readers, index);
+  }
+
+  // Address stamps need a snapshot, even if the live membership changes later.
+  return Array.from(index.get(key) ?? []);
+}
+
 export function bindingAddress(binding: StoreBindingRuntime, key: string): BindingAddressRuntime {
   let address = binding.addresses.get(key);
 

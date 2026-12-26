@@ -55,6 +55,7 @@ import {
   queryBindingByHandle,
   streamBindingByHandle,
   assertBindingContextOpen,
+  clearReaderStores,
   beginBindingAddress,
   endBindingAddress,
 } from "./registry.ts";
@@ -1107,7 +1108,7 @@ function disposeBindingContext(context: BindingContextRuntime): void {
   for (const members of context.streamBindings.values())
     for (const binding of members.values()) {
       binding.addresses.clear();
-      binding.readerStores?.clear();
+      clearReaderStores(binding);
     }
 
   context.mutationControllers.clear();
