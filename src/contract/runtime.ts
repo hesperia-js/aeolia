@@ -414,6 +414,7 @@ export interface GraphRuntimeState<C extends Contract> {
   stores: Map<string | StoreIdentity, StoreRuntime<unknown>>;
   readonly queryDefinitions: Map<QueryDefinition<any, any, any, any>, QueryAcquisition>;
   readonly mutationDefinitions: Set<MutationDefinition<any, any>>;
+  hasStreamMembers?: true;
   /** Exact positioned declarations admitted by this graph before API exposure. */
   readonly positionedDefinitions: Set<PositionedStreamDefinition<any, any, any, any, any>>;
   readonly bindingContexts: Set<BindingContextRuntime>;
