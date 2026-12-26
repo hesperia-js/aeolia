@@ -815,6 +815,8 @@ function buildApi<C extends Contract>(state: GraphRuntimeState<C>, tree: Operati
       } else {
         const definition = value as NativeStreamDefinition<unknown, unknown, any, any, any>;
 
+        state.hasStreamMembers = true;
+
         if (definition.kind === "positioned-stream") {
           if (!positionedStreamSourceByDefinition.has(definition))
             throw new TypeError("Positioned stream must be created by createPositionedStream");
@@ -992,11 +994,13 @@ function cancelPending<C extends Contract>(state: GraphRuntimeState<C>, reason?:
               controllerSet.has(request.controller),
           ),
         );
-  const streams = [...state.stores.values()].flatMap((runtime) => {
-    const session = runtime.stream;
+  const streams = state.hasStreamMembers
+    ? [...state.stores.values()].flatMap((runtime) => {
+        const session = runtime.stream;
 
-    return session !== undefined && !session.ended ? [{ runtime, session }] : [];
-  });
+        return session !== undefined && !session.ended ? [{ runtime, session }] : [];
+      })
+    : [];
   const projections = [...state.projections].flatMap((projection) => {
     const cancel = projection.captureCancellation();
 

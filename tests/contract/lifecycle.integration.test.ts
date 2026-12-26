@@ -708,6 +708,49 @@ it("leaves a dormant positioned reader prepared by an abort listener for the nex
   }
 });
 
+it("cancels queries before closing streams declared inside operation groups", async () => {
+  const backend = testBackend();
+  const stream = createStream({
+    name: "cancel.events",
+    key: () => "events",
+    open: backend.stream<void, number>("cancel.events"),
+  });
+  let streamAborted: boolean | undefined;
+  const query = createQuery({
+    name: "cancel.item",
+    key: () => "item",
+    fetch: (_input: void, { abortSignal }) =>
+      new Promise<number>((_resolve, reject) => {
+        abortSignal.addEventListener("abort", () => {
+          streamAborted = backend.calls[0]!.aborted;
+          reject(abortSignal.reason);
+        });
+      }),
+  });
+  const graph = createGraph({
+    contract: defineContract({
+      namespace: "cancel-groups",
+      operations: { feed: { stream }, query },
+    }),
+  });
+
+  try {
+    const events = graph.api.feed.stream(undefined, { initial: 7 });
+    const ready = graph.api.query().ready;
+    const reason = new Error("leave group");
+
+    expect(backend.calls[0]!.aborted).toBe(false);
+    graph.cancelPending(reason);
+    await expect(ready).rejects.toBe(reason);
+    expect(streamAborted).toBe(false);
+    expect(backend.calls[0]!.aborted).toBe(true);
+    expect(events.status.get()).toBe("closed");
+    expect(events.value.get()).toBe(7);
+  } finally {
+    graph.dispose();
+  }
+});
+
 it("retains prearmed freshness and collection timers after cancelling the entry work", async () => {
   const backend = testBackend();
   const query = createQuery({
