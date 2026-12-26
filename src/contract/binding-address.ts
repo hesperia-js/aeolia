@@ -16,6 +16,7 @@ import {
   bindingAddress,
   captureStoreRuntime,
   queryBindingByHandle,
+  readerStoresAt,
   streamBindingByHandle,
 } from "./registry.ts";
 
@@ -83,32 +84,25 @@ interface ReaderAddressSnapshot {
   readonly predictions: readonly { readonly id: number; readonly dead: boolean }[];
 }
 
-function readerStoreRuntimes(binding: StoreBindingRuntime): readonly StoreRuntime<unknown>[] {
-  return binding.kind === "stream" ? [...(binding.readerStores ?? [])] : [];
-}
-
 function readerAddressSnapshots(
-  binding: StoreBindingRuntime,
-  key: string,
+  readers: readonly StoreRuntime<unknown>[],
 ): readonly ReaderAddressSnapshot[] {
-  return readerStoreRuntimes(binding)
-    .filter((runtime) => String(runtime.key) === key)
-    .map((runtime) => ({
-      runtime,
-      incarnation: runtime.incarnation,
-      revision: runtime.valueRevision,
-      generation: runtime.generation,
-      stream: runtime.stream,
-      transitioning: runtime.transitioning,
-      disposed: runtime.disposed,
-      basePresent: runtime.baseAvailable,
-      requests: runtime.requests.size,
-      activeRequest: runtime.activeRequest,
-      predictions: reactiveInternal.signalValue(runtime.predictionStack).map((prediction) => ({
-        id: prediction.id,
-        dead: prediction.dead,
-      })),
-    }));
+  return readers.map((runtime) => ({
+    runtime,
+    incarnation: runtime.incarnation,
+    revision: runtime.valueRevision,
+    generation: runtime.generation,
+    stream: runtime.stream,
+    transitioning: runtime.transitioning,
+    disposed: runtime.disposed,
+    basePresent: runtime.baseAvailable,
+    requests: runtime.requests.size,
+    activeRequest: runtime.activeRequest,
+    predictions: reactiveInternal.signalValue(runtime.predictionStack).map((prediction) => ({
+      id: prediction.id,
+      dead: prediction.dead,
+    })),
+  }));
 }
 
 function readerAddressSnapshotCurrent(snapshot: ReaderAddressSnapshot): boolean {
@@ -178,9 +172,8 @@ export function importedBaselineCurrent(runtime: StoreRuntime<unknown>): boolean
 /** @internal Used by inspection and guarded stream import; empty shells grant no occupation. */
 export function boundAddressOccupied(binding: StoreBindingRuntime, key: string): boolean {
   const runtime = binding.stores.get(key);
-  const readerOccupied = readerStoreRuntimes(binding).some(
+  const readerOccupied = readerStoresAt(binding, key).some(
     (reader) =>
-      String(reader.key) === key &&
       !reader.disposed &&
       (reader.transitioning ||
         reader.baseAvailable ||
@@ -213,9 +206,7 @@ export function boundAddressOccupied(binding: StoreBindingRuntime, key: string):
 function factsCurrent(facts: AddressFacts): boolean {
   const { binding, runtime, address } = facts;
   const state = binding.context.state;
-  const readerStores = readerStoreRuntimes(binding).filter(
-    (reader) => String(reader.key) === facts.key,
-  );
+  const readerStores = readerStoresAt(binding, facts.key);
   const readerSnapshotsCurrent = facts.readerSnapshots.every(readerAddressSnapshotCurrent);
 
   return (
@@ -290,6 +281,7 @@ export function inspectBoundAddress(
   const address = binding.addresses.get(checkedKey);
   const runtime = binding.stores.get(checkedKey);
   const state = binding.context.state;
+  const readerStores = readerStoresAt(binding, checkedKey);
   const facts: AddressFacts = {
     binding,
     key: checkedKey,
@@ -297,10 +289,8 @@ export function inspectBoundAddress(
     guard: address?.guard,
     epoch: state.resetEpoch,
     runtime,
-    readerStores: readerStoreRuntimes(binding).filter(
-      (reader) => String(reader.key) === checkedKey,
-    ),
-    readerSnapshots: readerAddressSnapshots(binding, checkedKey),
+    readerStores,
+    readerSnapshots: readerAddressSnapshots(readerStores),
     incarnation: runtime?.incarnation,
     revision: runtime?.valueRevision,
     generation: runtime?.generation,

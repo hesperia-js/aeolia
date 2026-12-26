@@ -13,6 +13,7 @@ import {
   beginStoreAddress,
   captureStoreRuntime,
   changeBoundAddress,
+  removeReaderStore,
   endStoreAddress,
 } from "./registry.ts";
 import {
@@ -384,8 +385,7 @@ export function discardPositionedStoreSession<T>(
     if (state.stores.get(runtime.identity) === runtime) state.stores.delete(runtime.identity);
     const binding = runtime.binding;
 
-    if (binding?.kind === "stream" && binding.readerStores?.has(runtime as StoreRuntime<unknown>))
-      binding.readerStores.delete(runtime as StoreRuntime<unknown>);
+    if (binding?.kind === "stream") removeReaderStore(binding, runtime as StoreRuntime<unknown>);
 
     if (runtime.binding?.context.disposed !== true) changeBoundAddress(runtime);
     updateCollectionCandidate(runtime);

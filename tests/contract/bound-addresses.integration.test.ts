@@ -1306,6 +1306,89 @@ it("keeps same-key positioned claims out of bound addresses until publication", 
   }
 });
 
+it("tracks reader replacement at constant size and preserves unrelated stamps", async () => {
+  const releases: string[] = [];
+  const stream = createPositionedStream<string, number, string, number, object>({
+    name: "reader-keys",
+    key: (room) => room,
+    source: {
+      open: () => {
+        throw new Error("Dormant readers must stay closed");
+      },
+      validateReader: () => true,
+      isReaderCurrent: () => true,
+      acknowledge: () => undefined,
+      releaseReader: (room) => releases.push(room),
+    },
+  });
+  const graph = createGraph({
+    contract: defineContract({ namespace: "reader-keys", operations: { stream } }),
+  });
+  const context = createBindingContext(graph);
+  const binding = bindStream(graph, stream, graph.api.stream, { context });
+  const restore = (room: string) =>
+    preparePositionedStoreRestore(
+      binding,
+      room,
+      [{ kind: "reduce", initial: 0, step: (sum: number, value: number) => sum + value }] as const,
+      { after: 0, latest: 0, values: [0] },
+      {},
+    );
+
+  try {
+    const first = restore("one");
+    const peer = restore("peer");
+    const previous = inspectBoundAddress(binding, storeKey("one"));
+    const stable = inspectBoundAddress(binding, storeKey("peer"));
+    const empty = inspectBoundAddress(binding, storeKey("two"));
+
+    if (
+      previous.kind !== "stable" ||
+      previous.state !== "occupied" ||
+      stable.kind !== "stable" ||
+      stable.state !== "occupied" ||
+      empty.kind !== "stable" ||
+      empty.state !== "empty"
+    )
+      throw new Error("Expected two occupied reader keys and one empty key");
+
+    const session = binding.session(first.source);
+
+    first.discard();
+    const second = restore("two");
+
+    await session.detached;
+
+    expect(
+      inspectBoundAddress(binding, storeKey("one"), { expected: previous.stamp }),
+    ).toStrictEqual({
+      kind: "changed",
+    });
+    expect(inspectBoundAddress(binding, storeKey("one"))).toMatchObject({ state: "empty" });
+    expect(
+      inspectBoundAddress(binding, storeKey("peer"), { expected: stable.stamp }),
+    ).toMatchObject({
+      kind: "stable",
+      state: "occupied",
+    });
+    expect(inspectBoundAddress(binding, storeKey("two"), { expected: empty.stamp })).toStrictEqual({
+      kind: "changed",
+    });
+    expect(inspectBoundAddress(binding, storeKey("two"))).toMatchObject({
+      state: "occupied",
+      present: true,
+      basePresent: true,
+    });
+    expect(() => binding.member("two", { expectEmpty: empty.condition })).toThrow(TypeError);
+    second.discard();
+    peer.discard();
+    expect(releases).toStrictEqual(["one", "two", "peer"]);
+  } finally {
+    context.dispose();
+    graph.dispose();
+  }
+});
+
 it("aggregates reader-scoped Stores at their binding address without deleting another key", async () => {
   type Input = { readonly room: string };
   type Event = { position: number; value: number };
