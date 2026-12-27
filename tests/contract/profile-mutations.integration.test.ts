@@ -575,6 +575,66 @@ describe("context-bound mutation effects", () => {
     }
   });
 
+  it("sees siblings added by a key getter in registration order during a bulk edit", async () => {
+    const f = fixture();
+
+    try {
+      const rows = Array.from({ length: 160 }, (_, id) => {
+        const binding = bindOperation(f.graph, f.query, {
+          context: f.context,
+          profile: { id },
+          fetch: f.query.fetch,
+        });
+        const input = { id: String(id) };
+
+        binding.member(input, { initial: id });
+        return { binding, input };
+      });
+      const shared = { id: "shared" };
+      const last = rows.at(-1)!.binding;
+
+      last.member(shared, { initial: 10 });
+      f.labels.member(shared, { initial: "label" });
+
+      const effect = profileEffect(f.save, 0, f.query, {
+        prepare(phase) {
+          for (const { binding, input } of rows) {
+            const [ticket] = phase.existing(input);
+
+            expect(ticket!.profile).toBe(binding.profile);
+          }
+
+          const before = phase.existing(shared);
+
+          expect(before).toHaveLength(2);
+          expect(before[0]!.profile).toBe(f.labels.profile);
+          expect(before[1]!.profile).toBe(last.profile);
+          expect(phase.existing(shared)[0]).not.toBe(before[0]);
+
+          const after = phase.existing({
+            get id() {
+              f.native.member(shared, { initial: 1 });
+              return shared.id;
+            },
+          });
+
+          expect(after).toHaveLength(3);
+          expect(after[1]!.profile).toBe(f.labels.profile);
+          expect(after[2]!.profile).toBe(last.profile);
+          return [phase.original(after[0]!.forBinding(f.native)!)];
+        },
+        settle: () => [],
+      });
+      const saving = f.binding(effect).member({ ...shared, value: 2 });
+
+      expect(visible(f.native.member(shared))).toBe(2);
+      f.completeSave();
+      await saving;
+    } finally {
+      f.graph.dispose();
+    }
+  });
+
   it("completes all preparation before publication and dispatch, preserving a later resolver failure", async () => {
     const backend = testBackend();
     const query = createQuery({ name: "query", key: () => "one", fetch: async () => 1 });

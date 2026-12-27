@@ -27,11 +27,13 @@ import type {
   MutationBindingRuntime,
   Prediction,
   ProfileEffectRuntime,
+  QueryBindingRuntime,
   QueryTargetRuntime,
   StoreRuntime,
 } from "./runtime.ts";
 import { AbortError, assertGraphOpen, graphFault, reportContinuationError } from "./faults.ts";
 import { callerForSource, startQuery, invalidateStore } from "./query-request.ts";
+import { queryStoreKeysCurrent } from "./store.ts";
 import {
   markPredictionSucceeded,
   preparePrediction,
@@ -522,6 +524,39 @@ function targetOwnedByPhase(phase: EffectPhaseRuntime, value: object): QueryTarg
   return target;
 }
 
+const profileScanLimit = 128;
+
+function indexQueryProfiles(
+  state: GraphRuntimeState<any>,
+  profiles: ReadonlyMap<object, QueryBindingRuntime>,
+) {
+  // Keep dense profiles on the direct path and limit scratch space to two keys per profile on average.
+  let budget = 2 * profiles.size;
+
+  for (const binding of profiles.values()) {
+    budget -= binding.stores.size;
+    if (budget < 0) return;
+  }
+
+  const current = queryStoreKeysCurrent(state);
+  const byKey = new Map<string, Map<object, QueryBindingRuntime>>();
+
+  for (const binding of profiles.values()) {
+    for (const key of binding.stores.keys()) {
+      let matches = byKey.get(key);
+
+      if (matches === undefined) {
+        matches = new Map();
+        byKey.set(key, matches);
+      }
+
+      matches.set(binding.profile, binding);
+    }
+  }
+
+  return { current, byKey };
+}
+
 function effectPhase(
   attempt: BoundMutationAttempt,
   effect: ProfileEffectRuntime,
@@ -579,6 +614,8 @@ function effectPhase(
     });
     return handle;
   };
+  let scansRemaining = profileScanLimit;
+  let index: ReturnType<typeof indexQueryProfiles>;
   const common = {
     input,
     selectedInput,
@@ -604,9 +641,20 @@ function effectPhase(
 
       assertActive();
       const targets: ExistingTarget<any>[] = [];
+      const context = phase.binding.context;
+      const profiles = context.bindings.get(effect.query);
 
-      for (const binding of phase.binding.context.bindings.get(effect.query)?.values() ?? []) {
-        const runtime = binding.stores.get(String(key));
+      if (profiles === undefined) return Object.freeze(targets);
+      scansRemaining -= 1;
+
+      if (scansRemaining === 0 && profiles.size >= profileScanLimit)
+        index = indexQueryProfiles(context.state, profiles);
+
+      if (index !== undefined && !index.current()) index = undefined;
+      const candidates = index === undefined ? profiles : index.byKey.get(key);
+
+      for (const binding of candidates?.values() ?? []) {
+        const runtime = binding.stores.get(key);
 
         if (
           runtime === undefined ||
@@ -667,6 +715,10 @@ function effectPhase(
   } catch (error) {
     phase.active = false;
     throw error;
+  } finally {
+    // A resolver may retain its context or await. Later lookups scan the live bindings.
+    scansRemaining = 0;
+    index = undefined;
   }
 }
 
