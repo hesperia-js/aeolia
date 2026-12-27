@@ -38,7 +38,7 @@ describe("canonical Signals graph behavior", () => {
     expect([mergeRuns, firstTailRuns, secondTailRuns]).toEqual([2, 2, 2]);
   });
 
-  it("keeps adopted sibling caches distinct and invalidates both through their shared source", async () => {
+  it("invalidates adopted siblings only through the inputs each one shares", async () => {
     const codec: RequiredTransferCodec = {
       encodeValue: (value) => value as ClosedEncodedValue,
       encodeFailure: String,
@@ -63,18 +63,29 @@ describe("canonical Signals graph behavior", () => {
         runs += 1;
         return other.get() + 3;
       });
+      const rate = new Signal.State(2);
+      const quote = (factor: Signal.State<number>, fee: number) =>
+        new Signal.Computed(() => {
+          runs += 1;
+          return subtotal.get() * factor.get() + fee;
+        });
+      const quotes = [quote(rate, 1), quote(rate, 2), quote(other, 3)];
 
       return {
         amount,
         other,
-        roots: [first, second, independent, subtotal, amount, other],
+        rate,
+        quotes,
+        roots: [first, second, independent, ...quotes, subtotal, amount, other, rate],
         runs: () => runs,
       };
     }
 
     const server = make();
 
-    expect(server.roots.map((row) => row.get())).toStrictEqual([11, 12, 23, 10, 5, 20]);
+    const initial = [11, 12, 23, 21, 22, 203, 10, 5, 20, 2];
+
+    expect(server.roots.map((row) => row.get())).toStrictEqual(initial);
     const capture = prepareRequiredTransferCapture({
       graphs: [],
       roots: server.roots.map((source) => ({
@@ -109,15 +120,21 @@ describe("canonical Signals graph behavior", () => {
     commit.publish();
     commit.notifications.deliver();
     await plan.retired;
-    expect(browser.roots.map((row) => row.get())).toStrictEqual([11, 12, 23, 10, 5, 20]);
+    expect(browser.roots.map((row) => row.get())).toStrictEqual(initial);
     expect(browser.runs()).toBe(0);
 
-    browser.amount.set(6);
-    expect(browser.roots.map((row) => row.get())).toStrictEqual([13, 14, 23, 12, 6, 20]);
-    expect(browser.runs()).toBe(2);
     browser.other.set(30);
     expect(browser.roots[2]!.get()).toBe(33);
-    expect(browser.runs()).toBe(3);
+    expect(browser.quotes.map((row) => row.get())).toStrictEqual([21, 22, 303]);
+    expect(browser.runs()).toBe(2);
+    browser.rate.set(3);
+    expect(browser.quotes.map((row) => row.get())).toStrictEqual([31, 32, 303]);
+    expect(browser.runs()).toBe(4);
+    browser.amount.set(6);
+    expect(browser.roots.map((row) => row.get())).toStrictEqual([
+      13, 14, 33, 37, 38, 363, 12, 6, 30, 3,
+    ]);
+    expect(browser.runs()).toBe(9);
   });
 
   it("handles one State reached through both direct and derived paths", () => {

@@ -2162,6 +2162,19 @@ interface PreparedTransferLiveness {
   readonly changedLive: boolean;
 }
 
+function sameTransferSources(
+  sources: readonly Node<unknown>[],
+  previous: readonly Node<unknown>[],
+): boolean {
+  if (sources.length !== previous.length) return false;
+
+  for (let index = 0; index < sources.length; index += 1) {
+    if (sources[index] !== previous[index]) return false;
+  }
+
+  return true;
+}
+
 function prepareTransferLiveness(
   nextSources: ReadonlyMap<ComputedNode<unknown>, readonly Node<unknown>[]>,
 ): PreparedTransferLiveness[] {
@@ -2409,11 +2422,11 @@ export function transferPrepare(
       }
     }
 
-    // Consecutive siblings with the same sole input have the same transitive sources.
+    // Identical ordered inputs yield identical baseline sources and epochs.
     // Share only those arrays. Each target still owns its semantic guard and value.
     const previous = preparedAdoptions.at(-1);
     const shared =
-      sources.length === 1 && previous?.sources.length === 1 && sources[0] === previous.sources[0]
+      previous !== undefined && sameTransferSources(sources, previous.sources)
         ? previous.baseline
         : undefined;
 
@@ -2478,12 +2491,15 @@ export function transferPrepare(
   for (const adoption of preparedAdoptions) nextSources.set(adoption.node, adoption.sources);
   for (const link of preparedLinks) nextSources.set(link.node, link.sources);
 
-  let prior: { source: Node<unknown>; reachable: Set<Node<unknown>> } | undefined;
+  type Reachability = { sources: readonly Node<unknown>[]; reachable: Set<Node<unknown>> };
+  let single: Reachability | undefined;
+  let multiple: Reachability | undefined;
 
   for (const [target, sources] of nextSources) {
-    const only = sources.length === 1 ? sources[0] : undefined;
+    if (sources.length === 0) continue;
+    const prior = sources.length === 1 ? single : multiple;
 
-    if (prior !== undefined && only === prior.source) {
+    if (prior !== undefined && sameTransferSources(sources, prior.sources)) {
       if (prior.reachable.has(target))
         throw new TypeError("Reactive transfer would create a dependency cycle");
 
@@ -2492,7 +2508,8 @@ export function transferPrepare(
 
     const visited = new Set<Node<unknown>>();
 
-    if (only !== undefined) prior = { source: only, reachable: visited };
+    if (sources.length === 1) single = { sources, reachable: visited };
+    else multiple = { sources, reachable: visited };
 
     const pending = [...sources];
 

@@ -2697,3 +2697,94 @@ it("publishes a genuine passive observation lease with required adoption", async
     abandonedGraph.dispose();
   }
 });
+
+it("invalidates only the adopted siblings owned by a disposed query graph", async () => {
+  const query = createQuery({
+    name: "required.siblings",
+    key: (input: number) => String(input),
+    fetch: (input) => Promise.resolve(input),
+    snapshot: true,
+  });
+  const contract = queryContract({ query });
+  const senders = [createGraph({ contract }), createGraph({ contract })] as const;
+  const receivers = [createGraph({ contract }), createGraph({ contract })] as const;
+
+  function siblings(left: Readable<number | undefined>, right: Readable<number | undefined>) {
+    const runs = [0, 0, 0, 0];
+    const weight = signal(1);
+    const roots = [left, left, right, right].map((value, index) =>
+      computed(() => {
+        runs[index]! += 1;
+        return weight.get() * (value.get() ?? 0) + index;
+      }),
+    );
+
+    return { roots, runs, weight };
+  }
+
+  async function publish(plan: ReturnType<typeof prepareRequiredTransferAdoption>) {
+    const commit = plan.seal();
+
+    if (commit === undefined) {
+      plan.discard();
+      await plan.retired;
+      throw new Error("Sibling transfer did not seal");
+    }
+
+    commit.publish();
+    commit.notifications.deliver();
+    await plan.retired;
+  }
+
+  try {
+    const left = senders[0].api.query(5);
+    const right = senders[1].api.query(8);
+
+    await Promise.all([left.ready, right.ready]);
+    const server = siblings(left.value, right.value);
+
+    expect(server.roots.map((row) => row.get())).toStrictEqual([5, 6, 10, 11]);
+    const capture = prepareRequiredTransferCapture({
+      graphs: senders,
+      roots: [...server.roots, server.weight].map((source) => ({
+        source,
+        construction: captureReactiveConstruction(source),
+      })),
+      codec: requiredTransferCodec,
+    });
+
+    await publish(capture);
+    const image = capture.image;
+    const claims = receivers.map((graph, index) =>
+      preparePassiveTransferClaim(graph, graph.api.query, index === 0 ? 5 : 8),
+    );
+    const client = siblings(claims[0]!.store.value, claims[1]!.store.value);
+
+    await publish(
+      prepareRequiredTransferAdoption(image, {
+        graphs: receivers,
+        sources: image.stores.map((row) => ({ slot: row.slot, claim: claims[row.graph]! })),
+        reactive: [...client.roots, client.weight].map((target, index) => ({
+          slot: image.roots[index]!,
+          target,
+          construction: captureReactiveConstruction(target),
+        })),
+        codec: requiredTransferCodec,
+        mappedStateWrites: [],
+      }),
+    );
+    expect(client.roots.map((row) => row.get())).toStrictEqual([5, 6, 10, 11]);
+    expect(client.runs).toStrictEqual([0, 0, 0, 0]);
+
+    receivers[0].dispose();
+    expect(() => client.roots[0]!.get()).toThrow("disposed");
+    expect(() => client.roots[1]!.get()).toThrow("disposed");
+    expect(client.roots.slice(2).map((row) => row.get())).toStrictEqual([10, 11]);
+    expect(client.runs).toStrictEqual([1, 1, 0, 0]);
+    client.weight.set(2);
+    expect(client.roots.slice(2).map((row) => row.get())).toStrictEqual([18, 19]);
+    expect(client.runs).toStrictEqual([1, 1, 1, 1]);
+  } finally {
+    for (const graph of [...senders, ...receivers]) graph.dispose();
+  }
+});
