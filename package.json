@@ -67,7 +67,7 @@
     "test": "bun run build && bun test tests",
     "test:package": "bun run build && bun test tests/package && bun run tests/package/run.ts",
     "prepublishOnly": "bun run test:package",
-    "typecheck": "bunx tsc --noEmit -p tsconfig.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
     "check": "bun run typecheck && bun run test",
     "fmt": "oxfmt",
     "fmt:check": "oxfmt --check",
