@@ -28,6 +28,7 @@ import {
   transferCaller,
 } from "./contract/query-policy.ts";
 import type { TransferPublication } from "./contract/query-policy.ts";
+import { snapshotEpochCurrent } from "./contract/transfer-epoch.ts";
 import { getObservationTransferFacet } from "./contract/observation-state.ts";
 import {
   transferPositionedCheckpoint,
@@ -1128,14 +1129,23 @@ function snapshotV2(graph: Graph, options: SnapshotOptionsV2): SnapshotV2 {
     .realmStores(graph)
     .filter((store) => store.snapshot && store.baseAvailable && store.transferEligible);
   const stores = candidates.filter((store) => !store.covered);
+  const unchanged = candidates.every((store) => store.canReuseCheck)
+    ? snapshotEpochCurrent()
+    : undefined;
+  let checked = false;
   let mappings: CapturedBinding[] = [];
-  const check = (): void => {
-    const coverageChanged = candidates.find((store) => !store.coverageCurrent());
+  const check = (final = false): void => {
+    // Never renew this witness. A reentrant write can still be in progress.
+    if (final || !checked || !unchanged?.()) {
+      const coverageChanged = candidates.find((store) => !store.coverageCurrent());
 
-    if (coverageChanged !== undefined) throw new Fault("encoding", [String(coverageChanged.key)]);
-    const changed = stores.find((store) => !store.current());
+      if (coverageChanged !== undefined) throw new Fault("encoding", [String(coverageChanged.key)]);
+      const changed = stores.find((store) => !store.current());
 
-    if (changed !== undefined) throw new Fault("encoding", [String(changed.key)]);
+      if (changed !== undefined) throw new Fault("encoding", [String(changed.key)]);
+      checked = true;
+    }
+
     if (!graphCurrent() || mappings.some((row) => !row.current())) throw new Fault("encoding", []);
   };
 
@@ -1221,7 +1231,7 @@ function snapshotV2(graph: Graph, options: SnapshotOptionsV2): SnapshotV2 {
       } else entries.push(Object.freeze({ ...fields, address, landing }));
     }
 
-    check();
+    check(true);
     return Object.freeze({
       version: 2,
       namespace,

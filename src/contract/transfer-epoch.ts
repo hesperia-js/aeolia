@@ -3,6 +3,19 @@ interface Epoch {
 }
 const epochs = new WeakMap<object, Epoch>();
 const positionedCaptureListeners = new WeakMap<object, Set<() => void>>();
+let snapshotEpoch: object | undefined;
+
+/** @internal A synchronous capture can reuse its checks until any native transition. */
+export function snapshotEpochCurrent(): () => boolean {
+  const captured = (snapshotEpoch ??= {});
+
+  return () => snapshotEpoch === captured;
+}
+
+/** @internal Invalidate before publication or observer reentry, including coverage-only changes. */
+export function invalidateSnapshotEpoch(): void {
+  snapshotEpoch = undefined;
+}
 
 /** @internal Attach only the targets of an authentic positioned Store capture. */
 export function observePositionedTransferChanges(
@@ -45,7 +58,8 @@ function stopPositionedCaptureChanges(
   };
 }
 
-function notifyPositionedCaptureChange(target: object): void {
+function notifyTransferChange(target: object): void {
+  invalidateSnapshotEpoch();
   const listeners = positionedCaptureListeners.get(target);
 
   if (listeners === undefined) return;
@@ -72,7 +86,7 @@ export function epoch(target: object): Epoch {
 /** @internal Records an actual native transition, including equality-preserving transitions. */
 export function noteTransferChange(target: object): void {
   epoch(target).value = {};
-  notifyPositionedCaptureChange(target);
+  notifyTransferChange(target);
 }
 /** @internal Preallocates a native epoch replacement for a fixed publication tail. */
 export function prepareTransferChange(target: object): {
@@ -89,7 +103,7 @@ export function prepareTransferChange(target: object): {
     afterCurrent: () => record.value === after,
     publish: () => {
       record.value = after;
-      notifyPositionedCaptureChange(target);
+      notifyTransferChange(target);
     },
   };
 }

@@ -3,7 +3,12 @@ import type { GraphRuntimeState, StoreRuntime, QueryCaller } from "./runtime.ts"
 import { __internal as reactiveInternal } from "../reactive.ts";
 import { assertStoreHandlePublished, streamBindingByHandle } from "./registry.ts";
 import { createPhysicalCompletion } from "./physical-promise.ts";
-import { epoch, noteTransferChange, transferEpochCurrent } from "./transfer-epoch.ts";
+import {
+  epoch,
+  invalidateSnapshotEpoch,
+  noteTransferChange,
+  transferEpochCurrent,
+} from "./transfer-epoch.ts";
 export {
   noteTransferChange,
   observePositionedTransferChanges,
@@ -613,6 +618,7 @@ export function prepareTransferPublication(
   const publish = (): void => {
     if (phase === "published") return;
     if (phase !== "sealed") throw new TypeError("Transfer publication has not been sealed");
+    invalidateSnapshotEpoch();
     publishFields();
     phase = "published";
   };

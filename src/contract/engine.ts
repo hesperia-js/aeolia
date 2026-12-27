@@ -199,6 +199,11 @@ function realmStores(graph: Graph): readonly RealmStoreState[] {
 
       return {
         bound: runtime.binding !== undefined,
+        canReuseCheck:
+          binding === undefined &&
+          session === undefined &&
+          streamToken === undefined &&
+          equals === Object.is,
         binding,
         identity: runtime.identity,
         valueRevision: revision,

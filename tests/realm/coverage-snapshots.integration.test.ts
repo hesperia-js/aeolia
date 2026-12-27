@@ -110,6 +110,84 @@ for (const kind of ["raw", "bound"] as const) {
   });
 }
 
+it.each(["write", "coverage", "both"] as const)(
+  "stops v2 at the first stale getter and reports coverage before writes (%s)",
+  async (change) => {
+    const reads: string[] = [];
+    let onRead = (): void => {};
+    const earlier = createStore({ name: "earlier", initial: 1, snapshot: true });
+    const query = createQuery({
+      name: "ordering.query",
+      key: () => "payload",
+      fetch: async () => ({
+        get first() {
+          reads.push("first");
+          onRead();
+          return 1;
+        },
+        get later() {
+          reads.push("later");
+          return 2;
+        },
+      }),
+    });
+    const mutation = createMutation({
+      name: "ordering.mutation",
+      run: async (_input: object) => {},
+      affects: [],
+    });
+    const graph = createGraph({
+      contract: defineContract({ namespace: "ordering", operations: { earlier, query, mutation } }),
+    });
+
+    try {
+      const previous = graph.api.earlier();
+      const store = graph.api.query();
+
+      await store.ready;
+      expect(snapshot(graph, { version: 2 }).entries).toHaveLength(2);
+      expect(reads).toEqual(["first", "later"]);
+      reads.length = 0;
+      const plan =
+        change === "write"
+          ? undefined
+          : prepareTransferOperation(
+              [createTransferScope(graph, graph.api.query, store)],
+              [{ role: "raw", source: graph.api.mutation, input: {} }],
+            );
+
+      onRead = () => {
+        if (plan) {
+          const commit = plan.seal();
+
+          if (!commit) throw new Error("The operation did not seal");
+          commit.publish();
+          commit.notifications.deliver();
+        }
+
+        if (change !== "coverage") previous.set(1);
+        reads.push("changed");
+      };
+      let failure: unknown;
+
+      try {
+        snapshot(graph, { version: 2 });
+      } catch (cause) {
+        failure = cause;
+      }
+
+      expect(reads).toEqual(["first", "changed"]);
+      expect(failure).toBeInstanceOf(Fault);
+      expect(failure).toMatchObject({
+        kind: "encoding",
+        involved: [change === "write" ? "earlier" : "payload"],
+      });
+    } finally {
+      graph.dispose();
+    }
+  },
+);
+
 for (const version of [1, 2] as const) {
   it(`refuses v${version} encoding when a successor is published and retired during encoding`, async () => {
     let duringEncoding = (): void => {};
