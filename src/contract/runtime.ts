@@ -554,6 +554,8 @@ export interface EffectInstructionRuntime {
 export interface RealmStoreState {
   /** Whether v1's raw-key representation cannot describe this store. */
   readonly bound: boolean;
+  /** Whether a synchronous v2 capture can reuse a successful check until a native transition. */
+  readonly canReuseCheck: boolean;
   /** Exact native binding; undefined retains the raw-key namespace. */
   readonly binding: StoreBindingRuntime | undefined;
   /** Actual graph-local physical entry, never a transport address. */
