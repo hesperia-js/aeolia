@@ -161,9 +161,9 @@ jobs:
         shell: bash
         run: |
           if [ "$RUNNER_OS" = Linux ]; then
-            bunx --no-install playwright install --with-deps chromium
+            bunx --no-install playwright install --with-deps --only-shell chromium
           else
-            bunx --no-install playwright install chromium
+            bunx --no-install playwright install --only-shell chromium
           fi
       - name: Test installed candidate
         if: needs.checks.outputs.package == 'true'
