@@ -44,7 +44,6 @@ const buildMode = (outDir: string, marker: "true" | "false", clean: boolean) =>
 
 try {
   await buildMode(output, "false", true);
-  await buildMode(join(output, "development"), "true", false);
   const compilerArgs = [
     "x",
     "tsc",
@@ -54,7 +53,14 @@ try {
     "--noEmitOnError",
   ];
 
-  await $`${process.execPath} ${compilerArgs}`.cwd(root);
+  const results = await Promise.allSettled([
+    buildMode(join(output, "development"), "true", false),
+    $`${process.execPath} ${compilerArgs}`.cwd(root),
+  ]);
+
+  for (const result of results) {
+    if (result.status === "rejected") throw result.reason;
+  }
 } catch (error) {
   await rm(output, { recursive: true, force: true });
   throw error;
