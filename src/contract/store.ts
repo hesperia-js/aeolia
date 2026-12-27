@@ -398,6 +398,20 @@ export function peekStore<T>(store: Store<T>): StoreCapture<T> {
   return captureStoreRuntime(runtime);
 }
 
+const queryStoreVersions = new WeakMap<GraphRuntimeState<any>["stores"], object>();
+
+/** @internal New bound keys invalidate this version. Passive publication replaces the map. */
+export function queryStoreKeysCurrent(state: GraphRuntimeState<any>): () => boolean {
+  let version = queryStoreVersions.get(state.stores);
+
+  if (version === undefined) {
+    version = {};
+    queryStoreVersions.set(state.stores, version);
+  }
+
+  return () => queryStoreVersions.get(state.stores) === version;
+}
+
 /** Deferred callers validate configuration before admitting this physical shell. */
 export function getOrCreateStore<T>(
   state: GraphRuntimeState<any>,
@@ -428,7 +442,12 @@ export function getOrCreateStore<T>(
 
   inheritTransferCoverage(runtime);
   changeBoundAddress(runtime);
-  if (binding !== undefined) binding.stores.set(String(key), runtime as StoreRuntime<unknown>);
+
+  if (binding !== undefined) {
+    binding.stores.set(String(key), runtime as StoreRuntime<unknown>);
+    if (binding.kind === "query") queryStoreVersions.delete(state.stores);
+  }
+
   state.stores.set(
     binding === undefined ? String(key) : runtime.identity,
     runtime as StoreRuntime<unknown>,
