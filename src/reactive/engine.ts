@@ -104,6 +104,8 @@ interface ComputedEvaluation<T> {
 type Node<T> = SignalNode<T> | ComputedNode<T>;
 
 interface AdoptedBaseline {
+  readonly leading?: SignalNode<unknown>;
+  readonly leadingEpoch?: number;
   readonly sources: readonly Node<unknown>[];
   readonly epochs: readonly number[];
   readonly semanticCurrent?: () => boolean;
@@ -508,7 +510,16 @@ function adoptedBaselineCurrent(baseline: AdoptedBaseline): boolean {
   for (let index = 0; index < baseline.sources.length; index += 1) {
     const source = baseline.sources[index]!;
 
-    if (source.semanticEpoch !== baseline.epochs[index]) return false;
+    // A leading State always has a Computed after it and may also occur beneath it.
+    if (
+      index === 0 &&
+      baseline.leading !== undefined &&
+      baseline.leading.semanticEpoch !== baseline.leadingEpoch
+    )
+      return false;
+
+    if (source.semanticEpoch !== baseline.epochs[index] && source !== baseline.leading)
+      return false;
 
     if (
       source.kind === "computed" &&
@@ -2162,13 +2173,22 @@ interface PreparedTransferLiveness {
   readonly changedLive: boolean;
 }
 
-function sameTransferSources(
+function leadingTransferState(sources: readonly Node<unknown>[]): SignalNode<unknown> | undefined {
+  return sources.length === 2 && sources[0]!.kind === "signal" && sources[1]!.kind === "computed"
+    ? sources[0]
+    : undefined;
+}
+
+function sameTransferTail(
   sources: readonly Node<unknown>[],
   previous: readonly Node<unknown>[],
 ): boolean {
   if (sources.length !== previous.length) return false;
 
-  for (let index = 0; index < sources.length; index += 1) {
+  // A State has no children. It cannot reach a Computed target or alter its sibling's closure.
+  const start = leadingTransferState(sources) && previous[0]!.kind === "signal" ? 1 : 0;
+
+  for (let index = start; index < sources.length; index += 1) {
     if (sources[index] !== previous[index]) return false;
   }
 
@@ -2422,11 +2442,11 @@ export function transferPrepare(
       }
     }
 
-    // Identical ordered inputs yield identical baseline sources and epochs.
-    // Share only those arrays. Each target still owns its semantic guard and value.
+    // Keep the direct State and its planned epoch local to each target.
+    const first = leadingTransferState(sources);
     const previous = preparedAdoptions.at(-1);
     const shared =
-      previous !== undefined && sameTransferSources(sources, previous.sources)
+      previous !== undefined && sameTransferTail(sources, previous.sources)
         ? previous.baseline
         : undefined;
 
@@ -2435,6 +2455,11 @@ export function transferPrepare(
       sources,
       tokens: new Map(),
       baseline: {
+        leading: first,
+        leadingEpoch:
+          first === undefined
+            ? undefined
+            : (writeByNode.get(first)?.semanticEpoch ?? first.semanticEpoch),
         sources: shared?.sources ?? [],
         epochs: shared?.epochs ?? [],
         ...(adoption.semanticCurrent === undefined
@@ -2499,7 +2524,7 @@ export function transferPrepare(
     if (sources.length === 0) continue;
     const prior = sources.length === 1 ? single : multiple;
 
-    if (prior !== undefined && sameTransferSources(sources, prior.sources)) {
+    if (prior !== undefined && sameTransferTail(sources, prior.sources)) {
       if (prior.reachable.has(target))
         throw new TypeError("Reactive transfer would create a dependency cycle");
 
@@ -2562,7 +2587,8 @@ export function transferPrepare(
     if (prepared.baseline.sources.length === 0) {
       const baselineSources = prepared.baseline.sources as Node<unknown>[];
       const baselineSeen = new Set<Node<unknown>>();
-      const baselinePending = [...prepared.sources];
+      const baselinePending =
+        prepared.baseline.leading === undefined ? [...prepared.sources] : [prepared.sources[1]!];
 
       for (let index = 0; index < baselinePending.length; index += 1) {
         const source = baselinePending[index]!;

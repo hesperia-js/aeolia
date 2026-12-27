@@ -2788,3 +2788,69 @@ it("invalidates only the adopted siblings owned by a disposed query graph", asyn
     for (const graph of [...senders, ...receivers]) graph.dispose();
   }
 });
+
+it("checks the adopted amount of each row before its shared subtotal", async () => {
+  function ledger(initial: number) {
+    const amounts = [signal(initial), signal(initial * 2), signal(initial * 3)];
+    const subtotal = computed(() => amounts[2]!.get() + 1);
+    const runs = [0, 0, 0];
+    const rows = amounts.map((amount, index) =>
+      computed(() => {
+        runs[index]! += 1;
+        return amount.get() / subtotal.get();
+      }),
+    );
+
+    return {
+      amounts,
+      runs,
+      roots: [...rows, subtotal, ...amounts],
+      read: () => rows.map((row) => row.get()),
+    };
+  }
+
+  const source = ledger(1);
+  const target = ledger(0);
+
+  expect(source.read()).toStrictEqual([0.25, 0.5, 0.75]);
+  const capture = prepareRequiredTransferCapture({
+    graphs: [],
+    roots: source.roots.map((source) => ({
+      source,
+      construction: captureReactiveConstruction(source),
+    })),
+    codec: requiredTransferCodec,
+  });
+  const sealed = capture.seal()!;
+
+  sealed.publish();
+  sealed.notifications.deliver();
+  await capture.retired;
+  const plan = prepareRequiredTransferAdoption(capture.image, {
+    graphs: [],
+    sources: [],
+    reactive: target.roots.map((target, index) => ({
+      slot: capture.image.roots[index]!,
+      target,
+      construction: captureReactiveConstruction(target),
+    })),
+    codec: requiredTransferCodec,
+    mappedStateWrites: [],
+  });
+  const commit = plan.seal()!;
+
+  commit.publish();
+  commit.notifications.deliver();
+  await plan.retired;
+  expect(target.read()).toStrictEqual([0.25, 0.5, 0.75]);
+  expect(target.runs).toStrictEqual([0, 0, 0]);
+  target.amounts[1]!.set(4);
+  expect(target.read()).toStrictEqual([0.25, 1, 0.75]);
+  expect(target.runs).toStrictEqual([0, 1, 0]);
+  target.amounts[0]!.set(2);
+  expect(target.read()).toStrictEqual([0.5, 1, 0.75]);
+  expect(target.runs).toStrictEqual([1, 1, 0]);
+  target.amounts[2]!.set(7);
+  expect(target.read()).toStrictEqual([0.25, 0.5, 0.875]);
+  expect(target.runs).toStrictEqual([2, 2, 1]);
+});

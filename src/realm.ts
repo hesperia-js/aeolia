@@ -2869,6 +2869,12 @@ export function prepareRequiredTransferAdoption(
   let single: SemanticInputs | undefined;
   let multiple: SemanticInputs | undefined;
 
+  function plainState(slot: TransferSlot): boolean {
+    const row = nodeRows.get(slot)!;
+
+    return row.kind === "state" && row.store === undefined && row.sources.length === 0;
+  }
+
   function semanticInputs(slot: string) {
     const sources = nodeRows.get(slot)!.sources;
     const prior = sources.length === 1 ? single : multiple;
@@ -2878,6 +2884,15 @@ export function prepareRequiredTransferAdoption(
 
       while (index < sources.length && sources[index] === prior.sources[index]) index += 1;
       if (index === sources.length) return prior;
+
+      // An authored State leaf contributes no native guard or cell.
+      if (
+        sources.length === 2 &&
+        sources[1] === prior.sources[1] &&
+        plainState(sources[0]!) &&
+        plainState(prior.sources[0]!)
+      )
+        return prior;
     }
 
     const guards = new Set<number>();
