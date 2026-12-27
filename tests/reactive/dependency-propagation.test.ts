@@ -38,6 +38,105 @@ describe("canonical Signals graph behavior", () => {
     expect([mergeRuns, firstTailRuns, secondTailRuns]).toEqual([2, 2, 2]);
   });
 
+  it("invalidates adopted siblings only through the inputs each one shares", async () => {
+    const codec: RequiredTransferCodec = {
+      encodeValue: (value) => value as ClosedEncodedValue,
+      encodeFailure: String,
+      decodeValue: (value) => value,
+      decodeFailure: (failure) => new Error(String(failure)),
+    };
+
+    function make() {
+      let runs = 0;
+      const amount = new Signal.State(5);
+      const subtotal = new Signal.Computed(() => amount.get() * 2);
+      const first = new Signal.Computed(() => {
+        runs += 1;
+        return subtotal.get() + 1;
+      });
+      const second = new Signal.Computed(() => {
+        runs += 1;
+        return subtotal.get() + 2;
+      });
+      const other = new Signal.State(20);
+      const independent = new Signal.Computed(() => {
+        runs += 1;
+        return other.get() + 3;
+      });
+      const rate = new Signal.State(2);
+      const quote = (factor: Signal.State<number>, fee: number) =>
+        new Signal.Computed(() => {
+          runs += 1;
+          return subtotal.get() * factor.get() + fee;
+        });
+      const quotes = [quote(rate, 1), quote(rate, 2), quote(other, 3)];
+
+      return {
+        amount,
+        other,
+        rate,
+        quotes,
+        roots: [first, second, independent, ...quotes, subtotal, amount, other, rate],
+        runs: () => runs,
+      };
+    }
+
+    const server = make();
+
+    const initial = [11, 12, 23, 21, 22, 203, 10, 5, 20, 2];
+
+    expect(server.roots.map((row) => row.get())).toStrictEqual(initial);
+    const capture = prepareRequiredTransferCapture({
+      graphs: [],
+      roots: server.roots.map((source) => ({
+        source,
+        construction: captureReactiveConstruction(source),
+      })),
+      codec,
+    });
+    const seal = capture.seal();
+
+    if (!seal) throw new Error("Capture did not seal");
+    seal.publish();
+    seal.notifications.deliver();
+    await capture.retired;
+    const image = capture.image;
+    const browser = make();
+    const options = {
+      graphs: [],
+      sources: [],
+      mappedStateWrites: [],
+      reactive: browser.roots.map((target, index) => ({
+        slot: image.roots[index]!,
+        target,
+        construction: captureReactiveConstruction(target),
+      })),
+      codec,
+    };
+    const plan = prepareRequiredTransferAdoption(image, options);
+    const commit = plan.seal();
+
+    if (!commit) throw new Error("Adoption did not seal");
+    commit.publish();
+    commit.notifications.deliver();
+    await plan.retired;
+    expect(browser.roots.map((row) => row.get())).toStrictEqual(initial);
+    expect(browser.runs()).toBe(0);
+
+    browser.other.set(30);
+    expect(browser.roots[2]!.get()).toBe(33);
+    expect(browser.quotes.map((row) => row.get())).toStrictEqual([21, 22, 303]);
+    expect(browser.runs()).toBe(2);
+    browser.rate.set(3);
+    expect(browser.quotes.map((row) => row.get())).toStrictEqual([31, 32, 303]);
+    expect(browser.runs()).toBe(4);
+    browser.amount.set(6);
+    expect(browser.roots.map((row) => row.get())).toStrictEqual([
+      13, 14, 33, 37, 38, 363, 12, 6, 30, 3,
+    ]);
+    expect(browser.runs()).toBe(9);
+  });
+
   it("handles one State reached through both direct and derived paths", () => {
     const source = new Signal.State(2);
     const offset = new Signal.Computed(() => source.get() + 10);

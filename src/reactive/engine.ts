@@ -104,6 +104,8 @@ interface ComputedEvaluation<T> {
 type Node<T> = SignalNode<T> | ComputedNode<T>;
 
 interface AdoptedBaseline {
+  readonly leading?: SignalNode<unknown>;
+  readonly leadingEpoch?: number;
   readonly sources: readonly Node<unknown>[];
   readonly epochs: readonly number[];
   readonly semanticCurrent?: () => boolean;
@@ -508,7 +510,16 @@ function adoptedBaselineCurrent(baseline: AdoptedBaseline): boolean {
   for (let index = 0; index < baseline.sources.length; index += 1) {
     const source = baseline.sources[index]!;
 
-    if (source.semanticEpoch !== baseline.epochs[index]) return false;
+    // A leading State always has a Computed after it and may also occur beneath it.
+    if (
+      index === 0 &&
+      baseline.leading !== undefined &&
+      baseline.leading.semanticEpoch !== baseline.leadingEpoch
+    )
+      return false;
+
+    if (source.semanticEpoch !== baseline.epochs[index] && source !== baseline.leading)
+      return false;
 
     if (
       source.kind === "computed" &&
@@ -2162,6 +2173,28 @@ interface PreparedTransferLiveness {
   readonly changedLive: boolean;
 }
 
+function leadingTransferState(sources: readonly Node<unknown>[]): SignalNode<unknown> | undefined {
+  return sources.length === 2 && sources[0]!.kind === "signal" && sources[1]!.kind === "computed"
+    ? sources[0]
+    : undefined;
+}
+
+function sameTransferTail(
+  sources: readonly Node<unknown>[],
+  previous: readonly Node<unknown>[],
+): boolean {
+  if (sources.length !== previous.length) return false;
+
+  // A State has no children. It cannot reach a Computed target or alter its sibling's closure.
+  const start = leadingTransferState(sources) && previous[0]!.kind === "signal" ? 1 : 0;
+
+  for (let index = start; index < sources.length; index += 1) {
+    if (sources[index] !== previous[index]) return false;
+  }
+
+  return true;
+}
+
 function prepareTransferLiveness(
   nextSources: ReadonlyMap<ComputedNode<unknown>, readonly Node<unknown>[]>,
 ): PreparedTransferLiveness[] {
@@ -2409,13 +2442,26 @@ export function transferPrepare(
       }
     }
 
+    // Keep the direct State and its planned epoch local to each target.
+    const first = leadingTransferState(sources);
+    const previous = preparedAdoptions.at(-1);
+    const shared =
+      previous !== undefined && sameTransferTail(sources, previous.sources)
+        ? previous.baseline
+        : undefined;
+
     const prepared: PreparedTransferAdoption = {
       node,
       sources,
       tokens: new Map(),
       baseline: {
-        sources: [],
-        epochs: [],
+        leading: first,
+        leadingEpoch:
+          first === undefined
+            ? undefined
+            : (writeByNode.get(first)?.semanticEpoch ?? first.semanticEpoch),
+        sources: shared?.sources ?? [],
+        epochs: shared?.epochs ?? [],
         ...(adoption.semanticCurrent === undefined
           ? {}
           : { semanticCurrent: adoption.semanticCurrent }),
@@ -2470,8 +2516,26 @@ export function transferPrepare(
   for (const adoption of preparedAdoptions) nextSources.set(adoption.node, adoption.sources);
   for (const link of preparedLinks) nextSources.set(link.node, link.sources);
 
+  type Reachability = { sources: readonly Node<unknown>[]; reachable: Set<Node<unknown>> };
+  let single: Reachability | undefined;
+  let multiple: Reachability | undefined;
+
   for (const [target, sources] of nextSources) {
+    if (sources.length === 0) continue;
+    const prior = sources.length === 1 ? single : multiple;
+
+    if (prior !== undefined && sameTransferTail(sources, prior.sources)) {
+      if (prior.reachable.has(target))
+        throw new TypeError("Reactive transfer would create a dependency cycle");
+
+      continue;
+    }
+
     const visited = new Set<Node<unknown>>();
+
+    if (sources.length === 1) single = { sources, reachable: visited };
+    else multiple = { sources, reachable: visited };
+
     const pending = [...sources];
 
     while (pending.length > 0) {
@@ -2520,31 +2584,34 @@ export function transferPrepare(
       );
     }
 
-    const baselineSources = prepared.baseline.sources as Node<unknown>[];
-    const baselineSeen = new Set<Node<unknown>>();
-    const baselinePending = [...prepared.sources];
+    if (prepared.baseline.sources.length === 0) {
+      const baselineSources = prepared.baseline.sources as Node<unknown>[];
+      const baselineSeen = new Set<Node<unknown>>();
+      const baselinePending =
+        prepared.baseline.leading === undefined ? [...prepared.sources] : [prepared.sources[1]!];
 
-    for (let index = 0; index < baselinePending.length; index += 1) {
-      const source = baselinePending[index]!;
+      for (let index = 0; index < baselinePending.length; index += 1) {
+        const source = baselinePending[index]!;
 
-      if (baselineSeen.has(source)) continue;
-      baselineSeen.add(source);
-      baselineSources.push(source);
+        if (baselineSeen.has(source)) continue;
+        baselineSeen.add(source);
+        baselineSources.push(source);
 
-      if (source.kind === "computed")
-        baselinePending.push(...(nextSources.get(source) ?? source.dependencies));
+        if (source.kind === "computed")
+          baselinePending.push(...(nextSources.get(source) ?? source.dependencies));
+      }
+
+      const epochs = prepared.baseline.epochs as number[];
+
+      for (const source of baselineSources)
+        epochs.push(
+          source.kind === "signal"
+            ? (writeByNode.get(source)?.semanticEpoch ?? source.semanticEpoch)
+            : nextSources.has(source)
+              ? source.semanticEpoch + 1
+              : source.semanticEpoch,
+        );
     }
-
-    const epochs = prepared.baseline.epochs as number[];
-
-    for (const source of baselineSources)
-      epochs.push(
-        source.kind === "signal"
-          ? (writeByNode.get(source)?.semanticEpoch ?? source.semanticEpoch)
-          : nextSources.has(source)
-            ? source.semanticEpoch + 1
-            : source.semanticEpoch,
-      );
 
     if (prepared.baseline.semanticCurrent !== undefined && !prepared.baseline.semanticCurrent())
       throw new TypeError("Reactive transfer semantic source is stale");

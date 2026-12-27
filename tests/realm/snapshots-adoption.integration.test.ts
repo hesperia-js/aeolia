@@ -1896,10 +1896,18 @@ it("maps positioned projection ordinals and aliases from one captured cut", asyn
     expect(checkpoint.values).toStrictEqual([5, 1]);
     expect(checkpoint.resumable).toBe(true);
 
+    let changeSecondRead = false;
+    let reads = 0;
     const seed = {
       boundary: { kind: "event" as const, after: 5 },
       base: { present: true as const, value: 3 },
-      values: checkpoint.values,
+      values: new Proxy([...checkpoint.values] as const, {
+        get(values, key, receiver) {
+          if (changeSecondRead && key === "0" && ++reads === 2) return 99;
+
+          return Reflect.get(values, key, receiver);
+        },
+      }),
     };
     const seedId = "p0-seed";
     const decodedSeeds = new Map<string, unknown>([[seedId, seed]]);
@@ -2016,7 +2024,7 @@ it("maps positioned projection ordinals and aliases from one captured cut", asyn
       return secondProjection.value.get();
     });
 
-    adoption = prepareRequiredTransferAdoption(image, {
+    const options = {
       graphs: [targetGraph],
       sources: [{ slot: image.stores[0]!.slot, claim: receiverClaim }],
       positioned: [{ slot: "p0", claim: receiverClaim, seed }],
@@ -2039,7 +2047,15 @@ it("maps positioned projection ordinals and aliases from one captured cut", asyn
       ],
       codec,
       mappedStateWrites: [],
-    });
+    };
+
+    changeSecondRead = true;
+    expect(() => prepareRequiredTransferAdoption(image, options)).toThrow(
+      "Required server cache conflicts with a browser-winning dependency",
+    );
+    changeSecondRead = false;
+
+    adoption = prepareRequiredTransferAdoption(image, options);
     const commit = adoption.seal();
 
     if (commit === undefined) throw new Error("The positioned projection adoption did not seal");
@@ -2680,4 +2696,161 @@ it("publishes a genuine passive observation lease with required adoption", async
     targetGraph.dispose();
     abandonedGraph.dispose();
   }
+});
+
+it("invalidates only the adopted siblings owned by a disposed query graph", async () => {
+  const query = createQuery({
+    name: "required.siblings",
+    key: (input: number) => String(input),
+    fetch: (input) => Promise.resolve(input),
+    snapshot: true,
+  });
+  const contract = queryContract({ query });
+  const senders = [createGraph({ contract }), createGraph({ contract })] as const;
+  const receivers = [createGraph({ contract }), createGraph({ contract })] as const;
+
+  function siblings(left: Readable<number | undefined>, right: Readable<number | undefined>) {
+    const runs = [0, 0, 0, 0];
+    const weight = signal(1);
+    const roots = [left, left, right, right].map((value, index) =>
+      computed(() => {
+        runs[index]! += 1;
+        return weight.get() * (value.get() ?? 0) + index;
+      }),
+    );
+
+    return { roots, runs, weight };
+  }
+
+  async function publish(plan: ReturnType<typeof prepareRequiredTransferAdoption>) {
+    const commit = plan.seal();
+
+    if (commit === undefined) {
+      plan.discard();
+      await plan.retired;
+      throw new Error("Sibling transfer did not seal");
+    }
+
+    commit.publish();
+    commit.notifications.deliver();
+    await plan.retired;
+  }
+
+  try {
+    const left = senders[0].api.query(5);
+    const right = senders[1].api.query(8);
+
+    await Promise.all([left.ready, right.ready]);
+    const server = siblings(left.value, right.value);
+
+    expect(server.roots.map((row) => row.get())).toStrictEqual([5, 6, 10, 11]);
+    const capture = prepareRequiredTransferCapture({
+      graphs: senders,
+      roots: [...server.roots, server.weight].map((source) => ({
+        source,
+        construction: captureReactiveConstruction(source),
+      })),
+      codec: requiredTransferCodec,
+    });
+
+    await publish(capture);
+    const image = capture.image;
+    const claims = receivers.map((graph, index) =>
+      preparePassiveTransferClaim(graph, graph.api.query, index === 0 ? 5 : 8),
+    );
+    const client = siblings(claims[0]!.store.value, claims[1]!.store.value);
+
+    await publish(
+      prepareRequiredTransferAdoption(image, {
+        graphs: receivers,
+        sources: image.stores.map((row) => ({ slot: row.slot, claim: claims[row.graph]! })),
+        reactive: [...client.roots, client.weight].map((target, index) => ({
+          slot: image.roots[index]!,
+          target,
+          construction: captureReactiveConstruction(target),
+        })),
+        codec: requiredTransferCodec,
+        mappedStateWrites: [],
+      }),
+    );
+    expect(client.roots.map((row) => row.get())).toStrictEqual([5, 6, 10, 11]);
+    expect(client.runs).toStrictEqual([0, 0, 0, 0]);
+
+    receivers[0].dispose();
+    expect(() => client.roots[0]!.get()).toThrow("disposed");
+    expect(() => client.roots[1]!.get()).toThrow("disposed");
+    expect(client.roots.slice(2).map((row) => row.get())).toStrictEqual([10, 11]);
+    expect(client.runs).toStrictEqual([1, 1, 0, 0]);
+    client.weight.set(2);
+    expect(client.roots.slice(2).map((row) => row.get())).toStrictEqual([18, 19]);
+    expect(client.runs).toStrictEqual([1, 1, 1, 1]);
+  } finally {
+    for (const graph of [...senders, ...receivers]) graph.dispose();
+  }
+});
+
+it("checks the adopted amount of each row before its shared subtotal", async () => {
+  function ledger(initial: number) {
+    const amounts = [signal(initial), signal(initial * 2), signal(initial * 3)];
+    const subtotal = computed(() => amounts[2]!.get() + 1);
+    const runs = [0, 0, 0];
+    const rows = amounts.map((amount, index) =>
+      computed(() => {
+        runs[index]! += 1;
+        return amount.get() / subtotal.get();
+      }),
+    );
+
+    return {
+      amounts,
+      runs,
+      roots: [...rows, subtotal, ...amounts],
+      read: () => rows.map((row) => row.get()),
+    };
+  }
+
+  const source = ledger(1);
+  const target = ledger(0);
+
+  expect(source.read()).toStrictEqual([0.25, 0.5, 0.75]);
+  const capture = prepareRequiredTransferCapture({
+    graphs: [],
+    roots: source.roots.map((source) => ({
+      source,
+      construction: captureReactiveConstruction(source),
+    })),
+    codec: requiredTransferCodec,
+  });
+  const sealed = capture.seal()!;
+
+  sealed.publish();
+  sealed.notifications.deliver();
+  await capture.retired;
+  const plan = prepareRequiredTransferAdoption(capture.image, {
+    graphs: [],
+    sources: [],
+    reactive: target.roots.map((target, index) => ({
+      slot: capture.image.roots[index]!,
+      target,
+      construction: captureReactiveConstruction(target),
+    })),
+    codec: requiredTransferCodec,
+    mappedStateWrites: [],
+  });
+  const commit = plan.seal()!;
+
+  commit.publish();
+  commit.notifications.deliver();
+  await plan.retired;
+  expect(target.read()).toStrictEqual([0.25, 0.5, 0.75]);
+  expect(target.runs).toStrictEqual([0, 0, 0]);
+  target.amounts[1]!.set(4);
+  expect(target.read()).toStrictEqual([0.25, 1, 0.75]);
+  expect(target.runs).toStrictEqual([0, 1, 0]);
+  target.amounts[0]!.set(2);
+  expect(target.read()).toStrictEqual([0.5, 1, 0.75]);
+  expect(target.runs).toStrictEqual([1, 1, 0]);
+  target.amounts[2]!.set(7);
+  expect(target.read()).toStrictEqual([0.25, 0.5, 0.875]);
+  expect(target.runs).toStrictEqual([2, 2, 1]);
 });

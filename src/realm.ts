@@ -2861,14 +2861,44 @@ export function prepareRequiredTransferAdoption(
   const nativeIndex = new Map(natives.map((native, index) => [native, index]));
   const semanticCells: { cell: WritableSignal<unknown>; before: unknown; after: unknown }[] = [];
 
-  function cacheSemanticCurrent(slot: string): () => boolean {
+  type SemanticInputs = {
+    sources: readonly TransferSlot[];
+    indexes: number[];
+    cells: WritableSignal<unknown>[];
+  };
+  let single: SemanticInputs | undefined;
+  let multiple: SemanticInputs | undefined;
+
+  function plainState(slot: TransferSlot): boolean {
+    const row = nodeRows.get(slot)!;
+
+    return row.kind === "state" && row.store === undefined && row.sources.length === 0;
+  }
+
+  function semanticInputs(slot: string) {
+    const sources = nodeRows.get(slot)!.sources;
+    const prior = sources.length === 1 ? single : multiple;
+
+    if (prior !== undefined && sources.length === prior.sources.length) {
+      let index = 0;
+
+      while (index < sources.length && sources[index] === prior.sources[index]) index += 1;
+      if (index === sources.length) return prior;
+
+      // An authored State leaf contributes no native guard or cell.
+      if (
+        sources.length === 2 &&
+        sources[1] === prior.sources[1] &&
+        plainState(sources[0]!) &&
+        plainState(prior.sources[0]!)
+      )
+        return prior;
+    }
+
     const guards = new Set<number>();
-    const cells = new Map<
-      Readable<unknown>,
-      { cell: WritableSignal<unknown>; before: unknown; after: unknown }
-    >();
+    const cells = new Set<WritableSignal<unknown>>();
     const seen = new Set<string>();
-    const pending = [...nodeRows.get(slot)!.sources];
+    const pending = [...sources];
 
     for (let index = 0; index < pending.length; index += 1) {
       const key = pending[index]!;
@@ -2886,22 +2916,35 @@ export function prepareRequiredTransferAdoption(
       if (row.kind === "native" || row.kind === "authority") {
         const target = targets.get(key)!;
 
-        if (reactiveInternal.transferConstruction(target).kind === "state" && !cells.has(target)) {
-          const cell = target as WritableSignal<unknown>;
-          const value = reactiveInternal.signalValue(cell);
-          const record = { cell, before: value, after: value };
-
-          cells.set(target, record);
-          semanticCells.push(record);
-        }
+        if (reactiveInternal.transferConstruction(target).kind === "state")
+          cells.add(target as WritableSignal<unknown>);
       }
 
       for (let sourceIndex = 0; sourceIndex < row.sources.length; sourceIndex += 1)
         pending.push(row.sources[sourceIndex]!);
     }
 
-    const indexes = [...guards];
-    const cellRows = [...cells.values()];
+    const inputs = { sources, indexes: [...guards], cells: [...cells] };
+
+    if (sources.length === 1) single = inputs;
+    else if (sources.length > 1) multiple = inputs;
+
+    return inputs;
+  }
+
+  function cacheSemanticCurrent(slot: string): () => boolean {
+    // Native store and authority facets require an enrolled graph.
+    if (states.length === 0) return () => true;
+
+    // Decoding a sibling can change a cell. Only the dependency identities are shared.
+    const { indexes, cells } = semanticInputs(slot);
+    const cellRows = cells.map((cell) => {
+      const value = reactiveInternal.signalValue(cell);
+      const record = { cell, before: value, after: value };
+
+      semanticCells.push(record);
+      return record;
+    });
 
     return () => {
       const rows = nativePublished ? semanticGuards : priorSemanticGuards;
@@ -3102,11 +3145,14 @@ export function prepareRequiredTransferAdoption(
       importedByRuntime.set(native.runtime, { value: base.value });
   }
 
+  // Only positioned transfers can read caller-provided projection seeds during compatibility checks.
+  const sharedDependencies = positionedRows.length === 0 ? new Set<string>() : undefined;
+
   function compatibleCache(
     slot: string,
     valueFor: (target: WritableSignal<unknown>) => unknown,
   ): boolean {
-    const seen = new Set<string>();
+    const seen = sharedDependencies ?? new Set<string>();
     const pending = [...nodeRows.get(slot)!.sources];
 
     for (let index = 0; index < pending.length; index += 1) {
