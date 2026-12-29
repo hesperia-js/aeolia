@@ -589,3 +589,110 @@ it("passes branded options and explicit overrides through the normal member admi
     graph.dispose();
   }
 });
+
+it("delivers a growing progress backlog and a late seed in FIFO order", async () => {
+  const work = Promise.withResolvers<number>();
+  let report!: (value: number) => void;
+  let fetches = 0;
+  const query = createQuery<string, number, string, number>({
+    name: "progress-backlog",
+    key: (input) => input,
+    fetch: (_input, options) => {
+      fetches++;
+      report = options.reportProgress;
+      return work.promise;
+    },
+  });
+  const graph = createGraph({
+    contract: defineContract({ namespace: "progress-backlog", operations: { query } }),
+  });
+  const store = graph.api.query("one");
+  const observation = observeQueryProgress(store);
+  const received: number[] = [];
+  const late: Array<[string, number]> = [];
+  let stopLate: (() => void) | undefined;
+  const stop = observation.subscribe(({ kind, snapshot }) => {
+    if (kind !== "report") return;
+    received.push(snapshot.reportRevision);
+
+    if (snapshot.reportRevision === 1) {
+      for (let value = 2; value <= 8; value++) report(value);
+    } else if (snapshot.reportRevision === 2) {
+      report(9);
+      stopLate = observation.subscribe((event) => {
+        late.push([event.kind, event.snapshot.reportRevision]);
+      });
+    } else if (snapshot.reportRevision === 3) report(10);
+  });
+
+  try {
+    report(1);
+    report(11);
+    work.resolve(1);
+    expect(await store.ready).toBe(1);
+
+    expect(received).toStrictEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+    expect(late).toStrictEqual([
+      ["current", 9],
+      ["report", 10],
+      ["report", 11],
+      ["lifecycle", 11],
+    ]);
+    expect(store.progress.get()).toMatchObject({ status: "complete", reportRevision: 11 });
+    expect(fetches).toBe(1);
+  } finally {
+    stopLate?.();
+    stop();
+    graph.dispose();
+    work.resolve(0);
+  }
+});
+
+it("retires queued progress and late seeds when a listener disposes the graph", () => {
+  const work = Promise.withResolvers<number>();
+  let report!: (value: number) => void;
+  let signal!: AbortSignal;
+  let fetches = 0;
+  const query = createQuery<string, number, string, number>({
+    name: "progress-retirement",
+    key: (input) => input,
+    fetch: (_input, options) => {
+      fetches++;
+      report = options.reportProgress;
+      signal = options.abortSignal;
+      return work.promise;
+    },
+  });
+  const graph = createGraph({
+    contract: defineContract({ namespace: "progress-retirement", operations: { query } }),
+  });
+  const store = graph.api.query("one");
+  const observation = observeQueryProgress(store);
+  const received: string[] = [];
+  const late: string[] = [];
+  let stopLate: (() => void) | undefined;
+  const stop = observation.subscribe(({ kind, snapshot }) => {
+    if (kind !== "report") return;
+    received.push(String(snapshot.value));
+    if (snapshot.reportRevision !== 1) return;
+
+    for (let value = 2; value <= 8; value++) report(value);
+    stopLate = observation.subscribe((event) => late.push(event.kind));
+    report(9);
+    graph.dispose();
+  });
+
+  try {
+    report(1);
+    report(10);
+    expect(received).toStrictEqual(["1"]);
+    expect(late).toStrictEqual([]);
+    expect(signal.aborted).toBe(true);
+    expect(fetches).toBe(1);
+  } finally {
+    stopLate?.();
+    stop();
+    graph.dispose();
+    work.resolve(0);
+  }
+});

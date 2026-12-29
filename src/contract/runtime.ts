@@ -103,7 +103,7 @@ export interface QueryProgressAuthority {
   request?: QueryRequest;
   sequence: number;
   readonly listeners: Set<QueryProgressListener>;
-  readonly queue: QueryProgressDelivery[];
+  readonly queue: (QueryProgressDelivery | undefined)[];
   readonly continuationErrors: unknown[];
   dispatching: boolean;
 }
