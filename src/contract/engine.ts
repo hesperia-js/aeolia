@@ -113,6 +113,7 @@ function adoptRealmEntries(graph: Graph, entries: readonly RealmAdoptionEntry[])
 
     return {
       entry,
+      existing,
       generation,
       runtime,
       current: () =>
@@ -140,12 +141,20 @@ function adoptRealmEntries(graph: Graph, entries: readonly RealmAdoptionEntry[])
     };
 
     for (const { runtime } of rows) reactiveInternal.assertWritesAllowed(runtime.committed);
+    const allFresh = rows.every(
+      ({ entry, existing }) => existing === undefined && !state.declaredStores.has(entry.key),
+    );
+
+    // Fresh stores have no authored comparator to reenter during preparation.
+    if (allFresh) check();
     const prepared = rows.map((row) => {
       const write = reactiveInternal.prepareStateWrite(row.runtime.committed, row.entry.value);
 
-      check();
+      if (!allFresh) check();
       return { ...row, write };
     });
+
+    if (allFresh) check();
 
     for (const { entry, write } of prepared)
       if (!write.current()) throw new Fault("snapshot", [entry.key]);
