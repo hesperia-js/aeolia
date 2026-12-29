@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, jest } from "bun:test";
+import { isCurrentRequest, statusFor } from "../../src/contract/status.ts";
+import type { QueryCaller, QueryRequest, StoreRuntime } from "../../src/contract/runtime.ts";
 import { adopt, snapshot } from "../../src/realm.ts";
 import { createGraph } from "../../src/contract/index.ts";
 import { Fault } from "../../src/fault.ts";
@@ -416,6 +418,101 @@ describe("QueryStore.ready", () => {
     await expect(retryReady).resolves.toBe(42);
     stop();
     graph.dispose();
+  });
+
+  it("excludes a superseded request from status during its synchronous abort callback", async () => {
+    const backend = testBackend();
+    const respond = backend.respond<string, number>("refresh");
+    const statuses: string[] = [];
+    let readStatus: () => string;
+    const refresh = createQuery({
+      name: "refresh",
+      key: (input: string) => input,
+      fetch: (input, options) => {
+        options.abortSignal.addEventListener("abort", () => statuses.push(readStatus()), {
+          once: true,
+        });
+        return respond(input, options);
+      },
+    });
+    const graph = createGraph({
+      contract: defineContract({ namespace: "refresh", operations: { refresh } }),
+    });
+
+    try {
+      const view = graph.api.refresh("same", { initial: 1 });
+
+      readStatus = () => graph.api.refresh("same").status.get();
+      const first = view.revalidate();
+
+      expect(view.status.get()).toBe("revalidating");
+      const latest = view.revalidate();
+
+      expect(statuses).toStrictEqual(["ready"]);
+      expect(backend.calls).toHaveLength(2);
+      expect(view.status.get()).toBe("revalidating");
+      backend.resolve(backend.calls[1]!, 3);
+      await latest;
+      backend.resolve(backend.calls[0]!, 2);
+      await first;
+      expect(view.value.get()).toBe(3);
+      expect(view.status.get()).toBe("ready");
+    } finally {
+      graph.dispose();
+    }
+  });
+
+  it("ignores reentrant progress from a superseded execution during abort", async () => {
+    const backend = testBackend();
+    const respond = backend.respond<string, number>("progress");
+    const reporters: Array<(value: string) => void> = [];
+    const duringAbort: Array<string | undefined> = [];
+    const refresh = createQuery<string, number, string, string>({
+      name: "progress",
+      key: (input) => input,
+      fetch: (input, options) => {
+        reporters.push(options.reportProgress);
+
+        if (reporters.length === 1) {
+          options.abortSignal.addEventListener(
+            "abort",
+            () => {
+              reporters[0]!("obsolete");
+              duringAbort.push(view.progress.get().value);
+            },
+            { once: true },
+          );
+        }
+
+        return respond(input, options);
+      },
+    });
+    const graph = createGraph({
+      contract: defineContract({ namespace: "refresh-progress", operations: { refresh } }),
+    });
+    const view = graph.api.refresh("same", { initial: 1 });
+
+    try {
+      const first = view.revalidate();
+
+      reporters[0]!("first");
+      expect(view.progress.get().value).toBe("first");
+      const latest = view.revalidate();
+
+      expect(duringAbort).toEqual(["first"]);
+      expect(backend.calls).toHaveLength(2);
+      reporters[1]!("latest");
+      reporters[0]!("late");
+      expect(view.progress.get().value).toBe("latest");
+      backend.resolve(backend.calls[1]!, 3);
+      await latest;
+      backend.resolve(backend.calls[0]!, 2);
+      await first;
+      expect(view.value.get()).toBe(3);
+      expect(view.status.get()).toBe("ready");
+    } finally {
+      graph.dispose();
+    }
   });
 
   it("follows a superseding request and ignores the aborted request's failure", async () => {
@@ -948,5 +1045,78 @@ describe("QueryStore.ready", () => {
 
     stop();
     graph.dispose();
+  });
+});
+
+describe("query status request selection", () => {
+  it("falls back to the ordered current request when the active pointer is ineligible", () => {
+    const request = (overrides: Partial<QueryRequest> = {}): QueryRequest => ({
+      controller: new AbortController(),
+      progressIdentity: {},
+      generation: 3,
+      resetEpoch: 2,
+      automaticRecovery: false,
+      predictionIds: [],
+      promise: Promise.resolve(),
+      outcome: Promise.resolve({ ok: true }),
+      resolveOutcome: () => undefined,
+      outcomeReported: false,
+      removeCallerAbort: () => undefined,
+      settled: false,
+      superseded: false,
+      ...overrides,
+    });
+    const first = request();
+    const second = request();
+    const detached = request();
+    const settled = request({ settled: true });
+    const superseded = request({ superseded: true });
+    const oldGeneration = request({ generation: 2 });
+    const oldEpoch = request({ resetEpoch: 1 });
+    const runtime = {
+      graph: { __runtime: { resetEpoch: 2, disposed: false } },
+      requests: new Set([settled, superseded, oldGeneration, oldEpoch, first, second]),
+      activeRequest: detached as QueryRequest | undefined,
+      generation: 3,
+      disposed: false,
+      hasCommitted: false,
+      failing: false,
+      invalidated: false,
+      refreshOnActivation: false,
+      lastLandingAt: 0,
+    };
+    const nativeRuntime = runtime as unknown as StoreRuntime<number | undefined>;
+    const caller = { runtime: nativeRuntime, windowMs: 100 } as QueryCaller<number | undefined>;
+
+    // Constructed states exercise fallback and insertion order without mutating a live graph.
+    for (const active of [
+      undefined,
+      detached,
+      settled,
+      superseded,
+      oldGeneration,
+      oldEpoch,
+      second,
+    ]) {
+      runtime.activeRequest = active;
+      expect(isCurrentRequest(nativeRuntime)).toBe(first);
+      expect(statusFor(caller, 0)).toBe("fetching");
+      runtime.hasCommitted = true;
+      expect(statusFor(caller, 0)).toBe("revalidating");
+      runtime.hasCommitted = false;
+    }
+
+    runtime.requests.delete(first);
+    expect(isCurrentRequest(nativeRuntime)).toBe(second);
+    runtime.requests.delete(second);
+
+    for (const active of [detached, settled, superseded, oldGeneration, oldEpoch]) {
+      runtime.activeRequest = active;
+      expect(isCurrentRequest(nativeRuntime)).toBeUndefined();
+      expect(statusFor(caller, 0)).toBe("empty");
+      runtime.hasCommitted = true;
+      expect(statusFor(caller, 0)).toBe("ready");
+      runtime.hasCommitted = false;
+    }
   });
 });
