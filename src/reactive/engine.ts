@@ -86,6 +86,7 @@ interface ComputedNode<T> extends NodeBase<T> {
   error?: unknown;
   computing: boolean;
   marked: boolean;
+  validatedWhileLive: boolean;
   adoptedBaseline?: AdoptedBaseline;
 }
 
@@ -135,6 +136,8 @@ let trackingSuppressed = 0;
 let stateEqualityDepth = 0;
 let predictionReadRefusalDepth = 0;
 let stalenessWalkDepth = 0;
+let activationDepth = 0;
+let livenessRevision = 0;
 let terminalReadDepth = 0;
 let activeWalk: Set<Node<unknown>> | undefined;
 let helperNotificationDepth = 0;
@@ -380,25 +383,42 @@ function notifyLiveness(node: Node<unknown>, live: boolean): void {
 function activate(node: Node<unknown>): void {
   if (node.live) return;
   node.live = true;
-  invokeLifecycle(node, node.watchedCallback);
-  notifyLiveness(node, true);
-  if (node.kind !== "computed") return;
+  livenessRevision += 1;
+  activationDepth += 1;
 
-  for (const dependency of node.dependencies) {
-    if (dependency !== node) addLiveEdge(dependency, node);
+  try {
+    invokeLifecycle(node, node.watchedCallback);
+    notifyLiveness(node, true);
+    if (node.kind === "computed") attachDependencies(node);
+  } finally {
+    activationDepth -= 1;
+  }
+}
+
+function attachDependencies(node: ComputedNode<unknown>): void {
+  const dependencies = node.dependencies;
+
+  for (const dependency of dependencies) {
+    if (!node.live) return;
+    if (dependency === node || dependency.dependents.has(node)) continue;
+    if (node.dependencies !== dependencies && !node.dependencies.includes(dependency)) continue;
+    addLiveEdge(dependency, node);
   }
 }
 
 function deactivate(node: Node<unknown>): void {
   if (!node.live) return;
   node.live = false;
+  livenessRevision += 1;
 
   if (node.kind === "computed") {
+    node.marked = false;
+    node.validatedWhileLive = false;
+
     for (const dependency of node.dependencies) {
       if (dependency !== node) removeLiveEdge(dependency, node);
+      if (node.live) return;
     }
-
-    node.marked = false;
   }
 
   invokeLifecycle(node, node.unwatchedCallback);
@@ -417,9 +437,7 @@ function replaceDependencies(node: ComputedNode<unknown>, next: Node<unknown>[])
     if (!incoming.has(dependency) && dependency !== node) removeLiveEdge(dependency, node);
   }
 
-  for (const dependency of next) {
-    if (!previous.has(dependency) && dependency !== node) addLiveEdge(dependency, node);
-  }
+  attachDependencies(node);
 }
 
 function throwOrAggregate(errors: readonly unknown[]): never | void {
@@ -499,6 +517,9 @@ function adoptedBaselineCurrent(baseline: AdoptedBaseline): boolean {
 }
 
 function ensureFreshComputed<T>(node: ComputedNode<T>): void {
+  // A nested hook can write before the rest of the dependency edges exist.
+  const epoch = livenessRevision;
+
   if (node.computing) throw cycleFault(node as ComputedNode<unknown>);
 
   if (node.adoptedBaseline !== undefined) {
@@ -509,20 +530,26 @@ function ensureFreshComputed<T>(node: ComputedNode<T>): void {
     }
 
     node.adoptedBaseline = undefined;
-    recompute(node);
+    recompute(node, epoch);
     if (node.hasError) throw node.error;
     return;
   }
 
   if (node.hasRun) {
     if (node.live) {
-      if (!node.marked && propagation.pendingSeeds.size === 0) {
+      if (
+        activationDepth === 0 &&
+        node.validatedWhileLive &&
+        !node.marked &&
+        propagation.pendingSeeds.size === 0
+      ) {
         if (node.hasError) throw node.error;
         return;
       }
 
       if (!dependencyChanged(node as ComputedNode<unknown>)) {
         node.marked = false;
+        node.validatedWhileLive = node.live && activationDepth === 0 && epoch === livenessRevision;
         if (node.hasError) throw node.error;
         return;
       }
@@ -532,11 +559,11 @@ function ensureFreshComputed<T>(node: ComputedNode<T>): void {
     }
   }
 
-  recompute(node);
+  recompute(node, epoch);
   if (node.hasError) throw node.error;
 }
 
-function recompute<T>(node: ComputedNode<T>): void {
+function recompute<T>(node: ComputedNode<T>, epoch: number): void {
   const frame: ComputationFrame = {
     owner: node as ComputedNode<unknown>,
     dependencies: [],
@@ -592,6 +619,7 @@ function recompute<T>(node: ComputedNode<T>): void {
   if (node.explicitGraphId === undefined) node.graphId = frame.graphId;
   node.hasRun = true;
   node.marked = false;
+  node.validatedWhileLive = node.live && activationDepth === 0 && epoch === livenessRevision;
 
   if (!succeeded || thrown != null) {
     // A failed equality comparison is different from a failed computation:
@@ -1520,7 +1548,11 @@ function prepareReactivePublication(
         node.dependents = dependents;
         node.liveDependentRefs = refs;
         node.live = live;
-        if (!live && node.kind === "computed") node.marked = false;
+
+        if (!live && node.kind === "computed") {
+          node.marked = false;
+          node.validatedWhileLive = false;
+        }
       }
     },
     notify(): void {
@@ -1754,6 +1786,7 @@ export function initializeComputedNode<T>(
     error: undefined,
     computing: false,
     marked: false,
+    validatedWhileLive: false,
   };
 
   nodeByReadable.set(api, node as Node<unknown>);

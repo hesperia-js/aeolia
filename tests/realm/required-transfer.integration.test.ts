@@ -533,6 +533,105 @@ test("scoped transfer rejects excluded dependencies and stale claims", async () 
   }
 });
 
+test("keeps an adopted Query derivation cold on the first status read and follows its refresh", async () => {
+  let calls = 0;
+  const next = Promise.withResolvers<number>();
+  const query = createQuery<void, number, "stock">({
+    name: "stock",
+    key: () => "stock",
+    fetch: () => (++calls === 1 ? Promise.resolve(7) : next.promise),
+  });
+  const contract = defineContract({ namespace: "query-status", operations: { query } });
+  const server = createGraph({ contract });
+  const browser = createGraph({ contract });
+  const codec: RequiredTransferCodec = {
+    encodeValue(value) {
+      if (value === undefined) return { absentRepresentation: true };
+      if (typeof value === "number" || typeof value === "string") return value;
+      throw new TypeError("Unexpected captured value");
+    },
+    decodeValue: (value) =>
+      value !== null && typeof value === "object" && "absentRepresentation" in value
+        ? undefined
+        : value,
+    encodeFailure: (value) => String(value),
+    decodeFailure: (value) => new Error(String(value)),
+  };
+
+  try {
+    const actual = server.api.query(undefined);
+
+    assert.equal(await actual.ready, 7);
+    const summary = computed(() => actual.status.get() + ":" + actual.value.get());
+
+    assert.equal(summary.get(), "ready:7");
+    const capture = prepareRequiredTransferCapture({
+      graphs: [server],
+      codec,
+      roots: [{ source: summary, construction: captureReactiveConstruction(summary) }],
+    });
+    const sent = capture.seal();
+
+    assert.ok(sent);
+    sent.publish();
+    sent.notifications.deliver();
+    const image: EncodedRequiredTransfer = JSON.parse(JSON.stringify(capture.image));
+    const claim = preparePassiveTransferClaim<void, number, never>(
+      browser,
+      browser.api.query,
+      undefined,
+    );
+    let reads = 0;
+    const restored = computed(() => {
+      reads++;
+      return claim.store.status.get() + ":" + claim.store.value.get();
+    });
+    const mapping = capture.sources.find((row) => row.readable === summary);
+
+    assert.ok(mapping);
+    assert.equal(image.callers.length, 1);
+    assert.equal(image.stores.length, 1);
+    const adoption = prepareRequiredTransferAdoption(image, {
+      graphs: [browser],
+      codec,
+      sources: [...image.stores, ...image.callers].map(({ slot }) => ({ slot, claim })),
+      reactive: [
+        {
+          slot: mapping.slot,
+          target: restored,
+          construction: captureReactiveConstruction(restored),
+        },
+      ],
+      mappedStateWrites: [],
+    });
+
+    assert.throws(() => claim.store.status.get(), /dormant/);
+    const received = adoption.seal();
+
+    assert.ok(received);
+    received.publish();
+    received.notifications.deliver();
+    await adoption.retired;
+    assert.equal(claim.store.status.get(), "ready");
+    assert.equal(claim.store.value.get(), 7);
+    assert.equal(restored.get(), "ready:7");
+    assert.equal(reads, 0);
+    assert.equal(calls, 1);
+    const refreshing = claim.store.revalidate();
+
+    assert.equal(restored.get(), "revalidating:7");
+    next.resolve(8);
+    await refreshing;
+    assert.equal(restored.get(), "ready:8");
+    assert.equal(calls, 2);
+    assert.equal(reads, 2);
+  } finally {
+    next.resolve(8);
+    browser.dispose();
+    server.dispose();
+  }
+});
+
 test("adopts required query caches with local precedence and ordered publication", async () => {
   let fetches = 0;
   const fetch = async () => {

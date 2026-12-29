@@ -185,6 +185,214 @@ describe("canonical Signals surface", () => {
       expect(runs).toBe(2);
     });
 
+    it("validates a detached value lazily when the first watcher arrives", () => {
+      const source = new Signal.State(1);
+      let runs = 0;
+      const value = new Signal.Computed(() => {
+        runs += 1;
+        return source.get() * 2;
+      });
+      let notifications = 0;
+      const watcher = new Signal.subtle.Watcher(() => {
+        notifications += 1;
+      });
+
+      expect(value.get()).toBe(2);
+      source.set(2);
+      watcher.watch(value);
+      expect(runs).toBe(1);
+      expect(notifications).toBe(0);
+      expect(watcher.getPending()).toStrictEqual([]);
+      expect(value.peek()).toBe(4);
+      expect(value.get()).toBe(4);
+      expect(runs).toBe(2);
+      watcher.unwatch(value);
+      source.set(3);
+      watcher.watch(value);
+      expect(value.get()).toBe(6);
+      expect(runs).toBe(3);
+      expect(notifications).toBe(0);
+      watcher.unwatch(value);
+    });
+
+    it("rechecks a value read before its watched hook writes the source", () => {
+      const source = new Signal.State(1);
+      const seen: number[] = [];
+      const value = new Signal.Computed(() => source.get() * 2, {
+        [Signal.subtle.watched](): void {
+          seen.push(value.get());
+          source.set(2);
+          seen.push(value.get());
+        },
+      });
+      const watcher = new Signal.subtle.Watcher(() => undefined);
+
+      expect(value.get()).toBe(2);
+      watcher.watch(value);
+      expect(seen).toStrictEqual([2, 4]);
+      expect(value.get()).toBe(4);
+      expect(value.get()).toBe(4);
+      watcher.unwatch(value);
+    });
+
+    it("rechecks a later input written while the first input becomes watched", () => {
+      const later = new Signal.State(2);
+      const seen: number[] = [];
+      const first = new Signal.State(1, {
+        [Signal.subtle.watched](): void {
+          seen.push(sum.get());
+          later.set(4);
+        },
+      });
+      const sum = new Signal.Computed(() => first.get() + later.get());
+      const watcher = new Signal.subtle.Watcher(() => undefined);
+
+      expect(sum.get()).toBe(3);
+      watcher.watch(sum);
+      expect(seen).toStrictEqual([3]);
+      expect(sum.get()).toBe(5);
+      watcher.unwatch(sum);
+    });
+
+    it("stops attaching the new branch when a hook removes the last watcher", () => {
+      const switchBranch = new Signal.State(false);
+      const tail = new Signal.State(10);
+      const watcher = new Signal.subtle.Watcher(() => undefined);
+      const right = new Signal.State(2, {
+        [Signal.subtle.watched](): void {
+          watcher.unwatch(value);
+        },
+      });
+      const value = new Signal.Computed(() => (switchBranch.get() ? right.get() + tail.get() : 1));
+
+      expect(value.get()).toBe(1);
+      switchBranch.set(true);
+      watcher.watch(value);
+      expect(value.get()).toBe(12);
+      expect(Signal.subtle.hasSinks(value)).toBe(false);
+      expect(Signal.subtle.hasSinks(right)).toBe(false);
+      expect(Signal.subtle.hasSinks(tail)).toBe(false);
+    });
+
+    it("rechecks an equal child after its new input changes during attachment", () => {
+      const switchBranch = new Signal.State(false);
+      const right = new Signal.State(1, {
+        [Signal.subtle.watched](): void {
+          right.set(2);
+        },
+      });
+      const inner = new Signal.Computed(() => (switchBranch.get() ? right.get() : 1));
+      const outer = new Signal.Computed(() => inner.get());
+      const watcher = new Signal.subtle.Watcher(() => undefined);
+
+      expect(outer.get()).toBe(1);
+      watcher.watch(outer);
+      switchBranch.set(true);
+      expect(outer.get()).toBe(1);
+      expect(outer.get()).toBe(2);
+      watcher.unwatch(outer);
+    });
+
+    it("keeps later inputs connected when an unwatched hook restores a watcher", () => {
+      const original = new Signal.subtle.Watcher(() => undefined);
+      const replacement = new Signal.subtle.Watcher(() => undefined);
+      let restore = true;
+      const first = new Signal.State(1, {
+        [Signal.subtle.unwatched](): void {
+          if (!restore) return;
+          restore = false;
+          first.set(3);
+          replacement.watch(value);
+        },
+      });
+      const tail = new Signal.State(2);
+      const value = new Signal.Computed(() => first.get() + tail.get());
+
+      expect(value.get()).toBe(3);
+      original.watch(value);
+      expect(value.get()).toBe(3);
+      original.unwatch(value);
+      expect(Signal.subtle.hasSinks(tail)).toBe(true);
+      expect(value.get()).toBe(5);
+      tail.set(4);
+      expect(value.get()).toBe(7);
+      replacement.unwatch(value);
+      expect(Signal.subtle.hasSinks(first)).toBe(false);
+      expect(Signal.subtle.hasSinks(tail)).toBe(false);
+    });
+
+    it("checks detached ancestors while keeping equal intermediate values quiet", () => {
+      const source = new Signal.State(1);
+      let innerRuns = 0;
+      let outerRuns = 0;
+      const inner = new Signal.Computed(() => {
+        innerRuns += 1;
+        return source.get() % 2;
+      });
+      const outer = new Signal.Computed(() => {
+        outerRuns += 1;
+        return inner.get() + 10;
+      });
+      const watcher = new Signal.subtle.Watcher(() => undefined);
+
+      expect(outer.get()).toBe(11);
+      source.set(3);
+      watcher.watch(outer);
+      expect([innerRuns, outerRuns]).toStrictEqual([1, 1]);
+      expect(outer.get()).toBe(11);
+      expect([innerRuns, outerRuns]).toStrictEqual([2, 1]);
+      watcher.unwatch(outer);
+      source.set(4);
+      watcher.watch(outer);
+      expect(outer.get()).toBe(10);
+      expect([innerRuns, outerRuns]).toStrictEqual([3, 2]);
+      watcher.unwatch(outer);
+    });
+
+    it("reports a real write before the first validation pull", () => {
+      const source = new Signal.State(1);
+      const value = new Signal.Computed(() => source.get() * 2);
+      let notifications = 0;
+      const watcher = new Signal.subtle.Watcher(() => {
+        notifications += 1;
+      });
+
+      expect(value.get()).toBe(2);
+      source.set(2);
+      watcher.watch(value);
+      expect(notifications).toBe(0);
+      source.set(3);
+      source.set(4);
+      expect(notifications).toBe(1);
+      expect(watcher.getPending()).toStrictEqual([value]);
+      expect(value.get()).toBe(8);
+      watcher.unwatch(value);
+    });
+
+    it("rechecks a cached failure after its detached source recovers", () => {
+      const source = new Signal.State(0);
+      const failure = new Error("not ready");
+      let runs = 0;
+      const value = new Signal.Computed(() => {
+        runs += 1;
+        if (source.get() === 0) throw failure;
+        return source.get();
+      });
+      const watcher = new Signal.subtle.Watcher(() => undefined);
+
+      expect(thrownBy(() => value.get())).toBe(failure);
+      watcher.watch(value);
+      expect(thrownBy(() => value.get())).toBe(failure);
+      expect(runs).toBe(1);
+      watcher.unwatch(value);
+      source.set(2);
+      watcher.watch(value);
+      expect(runs).toBe(1);
+      expect(value.get()).toBe(2);
+      expect(runs).toBe(2);
+      watcher.unwatch(value);
+    });
+
     it("keeps a live computation failure cached until a dependency invalidates it", () => {
       const source = new Signal.State(0);
       const failure = new Error("not ready");
@@ -540,6 +748,115 @@ describe("canonical Signals surface", () => {
       expect(events).toEqual(["watched", "unwatched"]);
       expect(watchedReceiver.value).toBe(state);
       expect(unwatchedReceiver.value).toBe(state);
+    });
+
+    it("retires the selected dependency after a watched hook reads a changed branch", () => {
+      const chooseLeft = new Signal.State(true);
+      const left = new Signal.State(1);
+      const events: string[] = [];
+      const right = new Signal.State(2, {
+        [Signal.subtle.watched]() {
+          events.push("attached");
+        },
+        [Signal.subtle.unwatched]() {
+          events.push("released");
+        },
+      });
+      const reads: number[] = [];
+      const value = new Signal.Computed(() => (chooseLeft.get() ? left.get() : right.get()), {
+        [Signal.subtle.watched](): void {
+          reads.push(value.get());
+        },
+      });
+      const watcher = new Signal.subtle.Watcher(() => {
+        events.push("changed");
+      });
+
+      expect(value.get()).toBe(1);
+      chooseLeft.set(false);
+      watcher.watch(value);
+      expect(reads).toStrictEqual([2]);
+      expect(events).toStrictEqual(["attached"]);
+      expect(Signal.subtle.hasSinks(left)).toBe(false);
+      expect(Signal.subtle.introspectSinks(right)).toStrictEqual([value]);
+      right.set(3);
+      expect(events).toStrictEqual(["attached", "changed"]);
+      expect(value.get()).toBe(3);
+      watcher.unwatch(value);
+      expect(events).toStrictEqual(["attached", "changed", "released"]);
+      expect(Signal.subtle.hasSinks(chooseLeft)).toBe(false);
+      expect(Signal.subtle.hasSinks(right)).toBe(false);
+      right.set(4);
+      watcher.watch(value);
+      expect(reads).toStrictEqual([2, 4]);
+      watcher.unwatch(value);
+      expect(events).toStrictEqual(["attached", "changed", "released", "attached", "released"]);
+    });
+
+    it("releases a dependency first read by the activation hook", () => {
+      const source = new Signal.State(5);
+      const reads: number[] = [];
+      const value = new Signal.Computed(() => source.get(), {
+        [Signal.subtle.watched](): void {
+          reads.push(value.get());
+        },
+      });
+      const watcher = new Signal.subtle.Watcher(() => undefined);
+
+      watcher.watch(value);
+      expect(reads).toStrictEqual([5]);
+      expect(Signal.subtle.introspectSinks(source)).toStrictEqual([value]);
+      watcher.unwatch(value);
+      expect(Signal.subtle.hasSinks(source)).toBe(false);
+    });
+
+    it("skips obsolete inputs when a source hook pulls a detached branch", () => {
+      const reads: number[] = [];
+      const chooseLeft = new Signal.State(true, {
+        [Signal.subtle.watched](): void {
+          reads.push(value.get());
+        },
+      });
+      const left = new Signal.State(1);
+      const right = new Signal.State(2);
+      const offset = new Signal.State(10);
+      const value = new Signal.Computed(() => {
+        const selected = chooseLeft.get() ? left.get() : right.get();
+
+        return selected + offset.get();
+      });
+      const watcher = new Signal.subtle.Watcher(() => undefined);
+
+      expect(value.get()).toBe(11);
+      chooseLeft.set(false);
+      watcher.watch(value);
+      expect(reads).toStrictEqual([12]);
+      expect(Signal.subtle.hasSinks(left)).toBe(false);
+      expect(Signal.subtle.hasSinks(right)).toBe(true);
+      expect(Signal.subtle.hasSinks(offset)).toBe(true);
+      offset.set(20);
+      expect(value.get()).toBe(22);
+      watcher.unwatch(value);
+      expect(Signal.subtle.hasSinks(chooseLeft)).toBe(false);
+      expect(Signal.subtle.hasSinks(right)).toBe(false);
+      expect(Signal.subtle.hasSinks(offset)).toBe(false);
+    });
+
+    it("stops attaching inputs when a source hook removes the last watcher", () => {
+      const watcher = new Signal.subtle.Watcher(() => undefined);
+      const first = new Signal.State(1, {
+        [Signal.subtle.watched](): void {
+          watcher.unwatch(value);
+        },
+      });
+      const second = new Signal.State(2);
+      const value = new Signal.Computed(() => first.get() + second.get());
+
+      expect(value.get()).toBe(3);
+      watcher.watch(value);
+      expect(Signal.subtle.hasSinks(value)).toBe(false);
+      expect(Signal.subtle.hasSinks(first)).toBe(false);
+      expect(Signal.subtle.hasSinks(second)).toBe(false);
     });
 
     it("fires lifecycle hooks for a Computed and binds them to that instance", () => {
