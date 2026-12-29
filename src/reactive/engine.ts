@@ -824,7 +824,7 @@ function markFrom(
       // remains dirty must not generate another proposal notification. State
       // signals have no dirty state of their own and notify per write.
       if (current.kind === "signal" || becameMarked) {
-        markCanonicalPending(watcher, current);
+        if (becameMarked) markCanonicalPending(watcher, current);
         canonical.add(watcher);
       }
     }
@@ -2050,7 +2050,6 @@ export function watcherWatch(watcher: Watcher, signals: Signal<unknown>[]): void
 
     if (signals.length === 0) {
       state.armed = true;
-      for (const node of state.sources) attachCanonicalSource(watcher, node);
       return;
     }
 
