@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import { createGraph, createStore } from "../../src/index.ts";
 import { Fault } from "../../src/fault.ts";
 import {
+  __internal,
   Signal,
   afterPropagation,
   createObserver,
@@ -540,6 +541,349 @@ describe("Aeolia value subscriptions", () => {
     expect(loopCalls).toBe(9);
     expect(loop.peek()).toBe(9);
   });
+
+  for (const register of [watch, subscribe]) {
+    it("keeps queued " + register.name + " callbacks valid across compaction", () => {
+      const source = signal(0);
+      const calls: number[] = [];
+      const stops: Array<() => void> = [];
+      let delivering = false;
+      let retire = false;
+      let removed: number[] = [];
+
+      for (let index = 0; index < 8; index++) {
+        stops.push(
+          register(source, () => {
+            if (!delivering) return;
+            calls.push(index);
+
+            if (retire) {
+              retire = false;
+              removed = stops
+                .map((_, candidate) => candidate)
+                .filter((candidate) => candidate !== index)
+                .slice(0, 4);
+              for (const candidate of removed) stops[candidate]!();
+            }
+          }),
+        );
+      }
+
+      try {
+        delivering = true;
+        source.set(1);
+        const baseline = [...calls];
+
+        expect(baseline).toHaveLength(8);
+        expect(new Set(baseline).size).toBe(8);
+
+        calls.length = 0;
+        retire = true;
+        source.set(2);
+
+        expect(removed).toHaveLength(4);
+        const survivors = baseline.filter((index) => !removed.includes(index));
+
+        expect(calls).toStrictEqual(survivors);
+        calls.length = 0;
+        source.set(3);
+        expect(calls).toStrictEqual(survivors);
+
+        for (const stop of stops) stop();
+        calls.length = 0;
+        source.set(4);
+        expect(calls).toStrictEqual([]);
+      } finally {
+        for (const stop of stops) stop();
+      }
+    });
+
+    it(
+      "preserves surviving " + register.name + " registrations across repeated replacement",
+      () => {
+        const source = signal(0);
+        const calls: string[] = [];
+        let delivering = false;
+        const record = (name: string) => {
+          if (delivering) calls.push(name);
+        };
+        const repeated = () => record("repeated");
+        const first = register(source, () => record("first"));
+        const group = Array.from({ length: 512 }, (_, index) =>
+          register(source, () => record("group:" + index)),
+        );
+        const second = register(source, () => record("second"));
+        const stopRepeated = register(source, repeated);
+        const last = register(source, () => record("last"));
+        let replacement = register(source, repeated);
+
+        try {
+          for (const stop of group) stop();
+          delivering = true;
+          source.set(1);
+          const baseline = [...calls];
+
+          expect(baseline.filter((name) => name === "repeated")).toHaveLength(2);
+          expect(baseline.filter((name) => name !== "repeated")).toHaveLength(3);
+
+          const stable = baseline.filter((name) => name !== "repeated");
+
+          stopRepeated();
+
+          for (let value = 2; value <= 20; value++) {
+            replacement();
+            delivering = false;
+            replacement = register(source, repeated);
+            delivering = true;
+            calls.length = 0;
+            source.set(value);
+
+            expect(calls.filter((name) => name === "repeated")).toHaveLength(1);
+            expect(calls.filter((name) => name !== "repeated")).toStrictEqual(stable);
+          }
+
+          replacement();
+          stopRepeated();
+          first();
+          second();
+          last();
+          calls.length = 0;
+          source.set(21);
+          expect(calls).toStrictEqual([]);
+        } finally {
+          replacement();
+          stopRepeated();
+          first();
+          second();
+          last();
+          for (const stop of group) stop();
+        }
+      },
+    );
+  }
+
+  it("retains the deferred current subscription and unread tail across compaction", () => {
+    const side = signal(0);
+    const stops: Array<() => void> = [];
+    const values: number[][] = Array.from({ length: 8 }, () => []);
+    let compared = false;
+    let removed: number[] = [];
+    const source = signal(0, {
+      equals(previous, next) {
+        if (!compared && previous === 1 && next === 3) {
+          compared = true;
+          removed = stops.map((_, index) => index).filter((index) => index % 2 === 1);
+          for (const index of removed) stops[index]!();
+          side.set(1);
+        }
+
+        return Object.is(previous, next);
+      },
+    });
+    const sideValues: number[] = [];
+
+    for (const observed of values) stops.push(subscribe(source, (value) => observed.push(value)));
+    const stopSide = subscribe(side, (value) => sideValues.push(value));
+
+    try {
+      source.set(1);
+      for (const observed of values) expect(observed).toStrictEqual([0, 1]);
+
+      batch(() => {
+        source.set(2);
+        source.set(3);
+      });
+
+      expect(compared).toBe(true);
+      expect(removed).toHaveLength(4);
+      expect(sideValues).toStrictEqual([0, 1]);
+
+      for (const [index, observed] of values.entries()) {
+        expect(observed).toStrictEqual(removed.includes(index) ? [0, 1] : [0, 1, 3]);
+      }
+
+      source.set(4);
+
+      for (const [index, observed] of values.entries()) {
+        expect(observed).toStrictEqual(removed.includes(index) ? [0, 1] : [0, 1, 3, 4]);
+      }
+    } finally {
+      stopSide();
+      for (const stop of stops) stop();
+    }
+  });
+
+  it("drains nested writes and remaining listeners after retirement and a callback error", () => {
+    const source = signal(0);
+    const failure = new Error("nested delivery");
+    const values: number[][] = Array.from({ length: 8 }, () => []);
+    const stops: Array<() => void> = [];
+    let writer: number | undefined;
+    let removed: number[] = [];
+
+    for (const [index, observed] of values.entries()) {
+      stops.push(
+        subscribe(source, (value) => {
+          observed.push(value);
+
+          if (value === 2 && writer === undefined) {
+            writer = index;
+            removed = stops
+              .map((_, candidate) => candidate)
+              .filter((candidate) => candidate !== index)
+              .slice(0, 4);
+            for (const candidate of removed) stops[candidate]!();
+            source.set(3);
+            throw failure;
+          }
+        }),
+      );
+    }
+
+    try {
+      source.set(1);
+      for (const observed of values) expect(observed).toStrictEqual([0, 1]);
+
+      let caught: unknown;
+
+      try {
+        source.set(2);
+      } catch (error) {
+        caught = error;
+      }
+
+      expect(caught).toBe(failure);
+      expect(writer).toBeDefined();
+      expect(removed).toHaveLength(4);
+      expect(removed).not.toContain(writer);
+      expect(values[writer!]).toStrictEqual([0, 1, 2, 3]);
+
+      for (const [index, observed] of values.entries()) {
+        if (removed.includes(index)) {
+          expect(observed).toStrictEqual([0, 1]);
+        } else {
+          expect(observed[0]).toBe(0);
+          expect(observed[1]).toBe(1);
+          expect(observed.at(-1)).toBe(3);
+          expect(observed.filter((value) => value === 3)).toHaveLength(1);
+        }
+      }
+
+      source.set(4);
+
+      for (const [index, observed] of values.entries()) {
+        if (removed.includes(index)) expect(observed).toStrictEqual([0, 1]);
+        else expect(observed.at(-1)).toBe(4);
+      }
+    } finally {
+      for (const stop of stops) stop();
+    }
+  });
+
+  it("rolls back a failed watched hook before accepting a replacement", () => {
+    const lifecycle: string[] = [];
+    const failure = new Error("watched setup");
+    let fail = true;
+    const source = signal(0, {
+      [Signal.subtle.watched]() {
+        lifecycle.push("watched");
+        if (fail) throw failure;
+      },
+      [Signal.subtle.unwatched]() {
+        lifecycle.push("unwatched");
+      },
+    });
+
+    expect(() => subscribe(source, () => {})).toThrow(failure);
+    expect(lifecycle).toStrictEqual(["watched", "unwatched"]);
+
+    fail = false;
+    const values: number[] = [];
+    const stop = subscribe(source, (value) => values.push(value));
+
+    try {
+      source.set(1);
+      expect(values).toStrictEqual([0, 1]);
+      expect(lifecycle).toStrictEqual(["watched", "unwatched", "watched"]);
+    } finally {
+      stop();
+      stop();
+    }
+
+    expect(lifecycle).toStrictEqual(["watched", "unwatched", "watched", "unwatched"]);
+  });
+
+  it.each([false, true])(
+    "retires the old subscription snapshot while preserving a reentrant replacement (throw: %s)",
+    (throwOnRetirement) => {
+      const failure = new Error("retirement hook");
+      const lifecycle: string[] = [];
+      const oldValues: number[][] = Array.from({ length: 4 }, () => []);
+      const replacementValues: number[] = [];
+      const replacements: Array<() => void> = [];
+      let reopen = true;
+      let source!: WritableSignal<number>;
+
+      source = signal(0, {
+        [Signal.subtle.watched]() {
+          lifecycle.push("watched");
+        },
+        [Signal.subtle.unwatched]() {
+          lifecycle.push("unwatched");
+
+          if (reopen) {
+            reopen = false;
+            replacements.push(subscribe(source, (value) => replacementValues.push(value)));
+            if (throwOnRetirement) throw failure;
+          }
+        },
+      });
+
+      const stops = oldValues.map((values) => subscribe(source, (value) => values.push(value)));
+
+      try {
+        source.set(1);
+        for (const values of oldValues) expect(values).toStrictEqual([0, 1]);
+        expect(lifecycle).toStrictEqual(["watched"]);
+
+        let caught: unknown;
+
+        try {
+          __internal.retireSubscriptions(source);
+        } catch (error) {
+          caught = error;
+        }
+
+        expect(caught).toBe(throwOnRetirement ? failure : undefined);
+        expect(replacements).toHaveLength(1);
+        expect(replacementValues).toStrictEqual([1]);
+        expect(lifecycle).toStrictEqual(["watched", "unwatched", "watched"]);
+
+        source.set(2);
+        for (const values of oldValues) expect(values).toStrictEqual([0, 1]);
+        expect(replacementValues).toStrictEqual([1, 2]);
+
+        for (const stop of stops) {
+          stop();
+          stop();
+        }
+
+        source.set(3);
+        for (const values of oldValues) expect(values).toStrictEqual([0, 1]);
+        expect(replacementValues).toStrictEqual([1, 2, 3]);
+        expect(lifecycle).toStrictEqual(["watched", "unwatched", "watched"]);
+
+        for (const stop of replacements) stop();
+        for (const stop of replacements) stop();
+        source.set(4);
+        expect(replacementValues).toStrictEqual([1, 2, 3]);
+        expect(lifecycle).toStrictEqual(["watched", "unwatched", "watched", "unwatched"]);
+      } finally {
+        for (const stop of stops) stop();
+        for (const stop of replacements) stop();
+      }
+    },
+  );
 
   it("runs every subscriber and aggregates later callback failures", () => {
     const source = signal(0);
