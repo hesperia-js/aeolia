@@ -997,6 +997,78 @@ describe("canonical Signals surface", () => {
       expect(notifications).toBe(2);
     });
 
+    it("rearms only retained sources after a watched hook detaches a source and throws", () => {
+      const removed = new Signal.State(0);
+      const other = new Signal.State(0);
+      const failure = new Error("activation failed");
+      let activations = 0;
+      let notifications = 0;
+      const watcher = new Signal.subtle.Watcher(() => {
+        notifications += 1;
+        watcher.watch();
+      });
+      const retained = new Signal.State(0, {
+        [Signal.subtle.watched]: () => {
+          activations += 1;
+          watcher.unwatch(removed);
+          watcher.watch();
+          throw failure;
+        },
+      });
+
+      expect(() => watcher.watch(removed, retained, other)).toThrow(failure);
+      expect(Signal.subtle.introspectSources(watcher)).toStrictEqual([retained, other]);
+
+      retained.set(1);
+      removed.set(1);
+      other.set(1);
+      retained.set(2);
+      expect(notifications).toBe(3);
+      expect(activations).toBe(1);
+
+      watcher.unwatch(retained, other);
+      watcher.watch();
+      retained.set(3);
+      other.set(2);
+      expect(notifications).toBe(3);
+    });
+
+    it("keeps a reattached source live when its original activation throws", () => {
+      const failure = new Error("first activation");
+      const samples: Array<readonly unknown[]> = [];
+      const watcher = new Signal.subtle.Watcher(() => {
+        samples.push(watcher.getPending());
+        watcher.watch();
+      });
+      let activations = 0;
+      const source = new Signal.State(1, {
+        [Signal.subtle.watched](): void {
+          if (++activations !== 1) return;
+
+          watcher.unwatch(source);
+          watcher.watch(source);
+          watcher.watch();
+          throw failure;
+        },
+      });
+      const doubled = new Signal.Computed(() => source.get() * 2);
+
+      expect(doubled.get()).toBe(2);
+      expect(() => watcher.watch(source, doubled)).toThrow(failure);
+      expect(activations).toBe(2);
+      expect(Signal.subtle.introspectSources(watcher)).toStrictEqual([source, doubled]);
+
+      source.set(2);
+      source.set(3);
+      expect(samples).toStrictEqual([[doubled], [doubled]]);
+      expect(doubled.get()).toBe(6);
+      expect(watcher.getPending()).toStrictEqual([]);
+
+      watcher.unwatch(source, doubled);
+      source.set(4);
+      expect(samples).toHaveLength(2);
+    });
+
     it("unwatches a signal and treats repeated valid unwatch calls as no-ops", () => {
       const state = new Signal.State(0);
       let notifications = 0;
@@ -1023,6 +1095,28 @@ describe("canonical Signals surface", () => {
       expect(() => watcher.unwatch(state, {} as never)).toThrow(TypeError);
       expect(Signal.subtle.introspectSources(watcher)).toEqual([state]);
       expect(Signal.subtle.hasSinks(state)).toBe(true);
+    });
+
+    it("notifies for state writes while only dirty computed sources appear as pending", () => {
+      const source = new Signal.State(1);
+      const direct = new Signal.State(0);
+      const value = new Signal.Computed(() => source.get() * 2);
+      const pending: Array<readonly unknown[]> = [];
+      const watcher = new Signal.subtle.Watcher(() => {
+        pending.push(watcher.getPending());
+      });
+
+      expect(value.get()).toBe(2);
+      watcher.watch(source, value, direct);
+      direct.set(1);
+      watcher.watch(source);
+      source.set(2);
+      watcher.watch(direct);
+      direct.set(2);
+      expect(value.get()).toBe(4);
+      expect(watcher.getPending()).toEqual([]);
+      expect(pending).toEqual([[], [value], [value]]);
+      watcher.unwatch(source, value, direct);
     });
 
     it("keeps notifying all watchers and aggregates notify failures", () => {
