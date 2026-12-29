@@ -13,6 +13,131 @@ function thrownBy(run: () => unknown): unknown {
 
 describe("canonical Signals surface", () => {
   describe("constructor inputs", () => {
+    it("uses each inherited option once across construction, writes and liveness changes", () => {
+      for (const kind of ["state", "computed"]) {
+        const reads: string[] = [];
+        const hooks: unknown[] = [];
+        const comparisons: unknown[] = [];
+
+        class Options {
+          get equals() {
+            reads.push("equals");
+
+            return function (this: unknown, left: number, right: number) {
+              comparisons.push(this);
+
+              return left === right;
+            };
+          }
+
+          get label() {
+            reads.push("label");
+
+            return kind;
+          }
+
+          get [Signal.subtle.watched]() {
+            reads.push("watched");
+
+            return function (this: unknown) {
+              hooks.push(["watched", this]);
+            };
+          }
+
+          get [Signal.subtle.unwatched]() {
+            reads.push("unwatched");
+
+            return function (this: unknown) {
+              hooks.push(["unwatched", this]);
+            };
+          }
+        }
+
+        const input = new Signal.State<number>(1);
+        const options = new Options();
+        const node =
+          kind === "state"
+            ? new Signal.State<number>(1, options)
+            : new Signal.Computed(() => input.get(), options);
+        const writer = node instanceof Signal.State ? node : input;
+        const watcher = new Signal.subtle.Watcher(() => undefined);
+        const expected = ["equals", "label", "watched", "unwatched"];
+
+        expect(reads).toStrictEqual(expected);
+        expect(node.get()).toBe(1);
+        watcher.watch(node);
+        writer.set(2);
+        expect(node.get()).toBe(2);
+        watcher.unwatch(node);
+        watcher.watch(node);
+        watcher.unwatch(node);
+
+        expect(comparisons).toHaveLength(1);
+        expect(comparisons[0]).toBe(node);
+        expect(hooks).toStrictEqual([
+          ["watched", node],
+          ["unwatched", node],
+          ["watched", node],
+          ["unwatched", node],
+        ]);
+        expect(reads).toStrictEqual(expected);
+      }
+    });
+
+    it("installs the comparator it validated even when a later getter changes it", () => {
+      let compare = Object.is;
+      const state = new Signal.State<number>(1, {
+        get equals() {
+          return compare;
+        },
+        get label() {
+          compare = () => true;
+
+          return "counter";
+        },
+      });
+
+      state.set(2);
+      expect(state.get()).toBe(2);
+    });
+
+    it("stops at the first invalid option and propagates getter errors", () => {
+      const order = ["equals", "label", Signal.subtle.watched, Signal.subtle.unwatched];
+      const failure = new Error("getter failed");
+
+      for (const [index, key] of order.entries()) {
+        const reads: PropertyKey[] = [];
+        const options = new Proxy(
+          {},
+          {
+            get(_, field) {
+              reads.push(field);
+              if (field === key) return null;
+              if (reads.length > index + 1) throw failure;
+
+              return undefined;
+            },
+          },
+        );
+
+        expect(() => new Signal.State(0, options)).toThrow(TypeError);
+        expect(reads).toStrictEqual(order.slice(0, index + 1));
+        reads.length = 0;
+        expect(() => new Signal.Computed(() => 0, options)).toThrow(TypeError);
+        expect(reads).toStrictEqual(order.slice(0, index + 1));
+      }
+
+      const options = {
+        get equals(): never {
+          throw failure;
+        },
+      };
+
+      expect(thrownBy(() => new Signal.State(0, options))).toBe(failure);
+      expect(thrownBy(() => new Signal.Computed(() => 0, options))).toBe(failure);
+      expect(() => new Signal.Computed(null as never, options)).toThrow(TypeError);
+    });
+
     it("rejects malformed Signal options before creating a signal", () => {
       const invalidOptions = [
         null,

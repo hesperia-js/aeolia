@@ -12,7 +12,6 @@ import type {
   Signal,
   LifecycleCallback,
 } from "./types.ts";
-import { isSignalOptions } from "./types.ts";
 import type { Watcher } from "./classes.ts";
 import type { Observer } from "./types.ts";
 
@@ -1913,19 +1912,40 @@ function initializeNodeBase<T, K extends Node<T>["kind"]>(
   kind: K,
   options: SignalOptions<T>,
 ): NodeBase<T> & { readonly kind: K } {
-  if (!isSignalOptions(options)) throw new TypeError("Signal options are invalid");
+  const invalid = "Signal options are invalid";
+
+  if (!isObject(options) || typeof options === "function" || Array.isArray(options))
+    throw new TypeError(invalid);
+
+  const equals = options.equals;
+
+  if (equals !== undefined && typeof equals !== "function") throw new TypeError(invalid);
+
+  const label = options.label;
+
+  if (label !== undefined && typeof label !== "string") throw new TypeError(invalid);
+
+  const watchedCallback = options[watched];
+
+  if (watchedCallback !== undefined && typeof watchedCallback !== "function")
+    throw new TypeError(invalid);
+
+  const unwatchedCallback = options[unwatched];
+
+  if (unwatchedCallback !== undefined && typeof unwatchedCallback !== "function")
+    throw new TypeError(invalid);
 
   return {
     kind,
-    name: options.label ?? `#${anonymousReadableId++}`,
+    name: label ?? `#${anonymousReadableId++}`,
     api,
-    equals: options.equals ?? Object.is,
+    equals: equals ?? Object.is,
     dependents: new Map(),
     watchers: [],
     canonicalWatchers: new Set(),
     observers: new Set(),
-    watchedCallback: options[watched],
-    unwatchedCallback: options[unwatched],
+    watchedCallback,
+    unwatchedCallback,
     livenessObservers: new Set(),
     readObservers: new Set(),
     token: 0,
