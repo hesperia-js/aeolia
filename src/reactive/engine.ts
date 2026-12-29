@@ -130,6 +130,7 @@ interface WatcherState {
   readonly notifyCallback: () => void;
   readonly sources: Set<Node<unknown>>;
   readonly pending: Set<Node<unknown>>;
+  singlePending: ComputedNode<unknown> | undefined | "scan";
   armed: boolean;
 }
 
@@ -2012,7 +2013,13 @@ function observerState(observer: Observer): ObserverState {
 }
 
 function markCanonicalPending(watcher: Watcher, source: Node<unknown>): void {
-  watcherState(watcher).pending.add(source);
+  const state = watcherState(watcher);
+
+  state.pending.add(source);
+  if (source.kind !== "computed" || state.singlePending === "scan") return;
+  const previous = state.singlePending;
+
+  state.singlePending = previous?.marked && previous !== source ? "scan" : source;
 }
 
 function notifyCanonicalWatcher(watcher: Watcher): void {
@@ -2051,6 +2058,7 @@ export function initializeWatcher(watcher: Watcher, notify: (this: Watcher) => v
     notifyCallback: notify,
     sources: new Set(),
     pending: new Set(),
+    singlePending: undefined,
     armed: true,
   };
 
@@ -2098,6 +2106,7 @@ export function watcherUnwatch(watcher: Watcher, signals: Signal<unknown>[]): vo
     for (const node of nodes) {
       if (!state.sources.delete(node)) continue;
       state.pending.delete(node);
+      if (state.singlePending === node) state.singlePending = undefined;
       detachCanonicalSource(watcher, node);
     }
   });
@@ -2107,9 +2116,17 @@ export function watcherUnwatch(watcher: Watcher, signals: Signal<unknown>[]): vo
 export function watcherGetPending(watcher: Watcher): Signal<unknown>[] {
   const state = watcherState(watcher);
 
-  return [...state.pending]
-    .filter((node) => state.sources.has(node) && node.kind === "computed" && node.marked)
-    .map((node) => node.api as Signal<unknown>);
+  if (state.singlePending !== "scan") {
+    return state.singlePending?.marked ? [state.singlePending.api as Signal<unknown>] : [];
+  }
+
+  const pending = [...state.pending].filter(
+    (node): node is ComputedNode<unknown> =>
+      state.sources.has(node) && node.kind === "computed" && node.marked,
+  );
+
+  if (pending.length <= 1) state.singlePending = pending[0];
+  return pending.map((node) => node.api as Signal<unknown>);
 }
 
 /** Register the state for a framework-controlled observer. */
@@ -2579,6 +2596,7 @@ export const __internal = Object.freeze({
       if (node.kind === "computed" && !current()) {
         node.hasRun = false;
         node.marked = true;
+        for (const watcher of node.canonicalWatchers) watcherState(watcher).singlePending = "scan";
         node.adoptedBaseline = undefined;
       }
     }
