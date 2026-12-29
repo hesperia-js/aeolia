@@ -68,8 +68,8 @@ a query refreshed by a mutation, reset through a preserved handle, and
 disposal of pending work. Chromium loads the installed JavaScript through an
 import map without rebundling it.
 
-The page handoff restores a Query and two Channels that share a key. One
-Channel keeps a committed local `undefined` and the other receives the server
+A transfer restores a Query and two scoped Streams that share a key. One
+Stream keeps a committed local `undefined` and the other receives the transferred
 value. An unopened address stays empty until the first local message arrives.
 Closing that session must leave the other values intact.
 

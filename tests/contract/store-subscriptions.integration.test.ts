@@ -12,11 +12,275 @@ import {
   snapshot,
   subscribe,
 } from "../../src/index.ts";
+import { createStreamScope } from "../../src/contract/index.ts";
+import { __internal as reactive } from "../../src/reactive.ts";
+import { subscribe as subscribeReactive } from "../../src/reactive/index.ts";
 import { testBackend } from "../../src/testing.ts";
+
+for (const end of ["scope", "dispose", "abort"] as const) {
+  for (const mode of ["store", "facets"] as const) {
+    test(`retiring a scoped Stream detaches its ${mode} listeners (${end})`, async () => {
+      const backend = testBackend();
+      const sensor = createStream({
+        name: "sensor",
+        key: () => "inlet",
+        open: backend.stream<void, number>("sensor"),
+      });
+      const controller = new AbortController();
+      const faults: unknown[] = [];
+      const graph = createGraph({
+        contract: { namespace: "sensors", operations: { sensor } },
+        abortSignal: controller.signal,
+        onUnobservedFault: (fault) => faults.push(fault),
+      });
+      const scope = createStreamScope(graph);
+      const other = createStreamScope(graph);
+      const { store } = scope.bind(sensor, graph.api.sensor).prepare(undefined);
+      const sibling = other.bind(sensor, graph.api.sensor).prepare(undefined).store;
+      const observations: unknown[] = [];
+      const separate: unknown[] = [];
+      const record = (value: unknown) => observations.push(value);
+      const facets = [store.value, store.available, store.status, store.pending, store.error];
+
+      store.set(1);
+      sibling.set(3);
+      const stops =
+        mode === "store"
+          ? [subscribe(store, record)]
+          : [
+              subscribe(store.value, record),
+              subscribe(store.available, record),
+              subscribe(store.status, record),
+              subscribe(store.pending, record),
+              subscribe(store.error, record),
+            ];
+      const stopSibling = subscribe(sibling, (value) => separate.push(value));
+
+      try {
+        expect(observations).toEqual(mode === "store" ? [1] : [1, true, "empty", false, undefined]);
+        store.set(2);
+        expect(observations.at(-1)).toBe(2);
+        expect(reactive.isLive(store.value)).toBe(true);
+        const before = observations.slice();
+
+        if (end === "scope") {
+          await scope.retire();
+          expect(graph.active).toBe(true);
+          sibling.set(4);
+          expect(separate).toEqual([3, 4]);
+        } else {
+          if (end === "abort") controller.abort();
+          else graph.dispose();
+
+          expect(graph.active).toBe(false);
+          await graph.retire();
+          expect(separate).toEqual([3]);
+        }
+
+        for (const facet of facets) expect(reactive.isLive(facet)).toBe(false);
+        expect(observations).toEqual(before);
+        expect(faults).toEqual([]);
+        expect(() => store.set(5)).toThrow();
+      } finally {
+        for (const stop of stops) {
+          stop();
+          stop();
+        }
+
+        stopSibling();
+        await graph.retire();
+      }
+    });
+  }
+}
 
 async function flush() {
   for (let turn = 0; turn < 5; turn++) await Promise.resolve();
 }
+
+for (const action of ["open", "dispose", "abort"] as const) {
+  test(`a first subscription respects graph lifetime during prediction replay (${action})`, async () => {
+    const provider = Promise.withResolvers<void>();
+    const controller = new AbortController();
+    const query = createQuery({ name: "get", key: () => "item", fetch: async () => 11 });
+    let atReplay: (() => void) | undefined;
+    const mutation = createMutation({
+      name: "set",
+      run: (_input: number) => provider.promise,
+      affects: [
+        affects(query, {
+          select: (_input: number) => undefined,
+          on: "revalidate",
+          optimistic: (_current, value) => {
+            atReplay?.();
+            return value;
+          },
+        }),
+      ],
+    });
+    const graph = createGraph({
+      contract: { namespace: "subscription", operations: { query, mutation } },
+      abortSignal: controller.signal,
+    });
+    const store = graph.api.query(undefined);
+
+    expect(await store.ready).toBe(11);
+    const pending = graph.api.mutation(27);
+    const seen: unknown[] = [];
+    let replayed = false;
+
+    atReplay = () => {
+      atReplay = undefined;
+      replayed = true;
+      if (action === "abort") controller.abort();
+      if (action === "dispose") graph.dispose();
+    };
+    const listen = () => subscribe(store.value, (value) => seen.push([value, graph.active]));
+
+    try {
+      if (action === "open") {
+        const stop = listen();
+
+        expect(seen).toEqual([[27, true]]);
+        stop();
+        stop();
+      } else {
+        expect(listen).toThrow("disposed");
+        expect(graph.active).toBe(false);
+        expect(listen).toThrow("disposed");
+        expect(seen).toEqual([]);
+      }
+
+      expect(replayed).toBe(true);
+    } finally {
+      provider.resolve();
+      await pending;
+      await graph.retire();
+    }
+  });
+}
+
+test("graph retirement detaches active Store and Query subscriptions before invalidation", async () => {
+  const query = createQuery({
+    name: "sample",
+    key: (key: string) => key,
+    fetch: async (key: string) => key.length,
+  });
+  const faults: unknown[] = [];
+  const graph = createGraph({
+    contract: { namespace: "retirement", operations: { query } },
+    onUnobservedFault: (fault) => faults.push(fault),
+  });
+  const left = graph.api.query("left");
+  const right = graph.api.query("right");
+  const extra = graph.at("extra");
+
+  extra.set(21);
+  expect(await Promise.all([left.ready, right.ready])).toEqual([4, 5]);
+  const values: unknown[] = [];
+  const stops = [
+    subscribe(left.value, (value) => values.push([value, right.value.get()])),
+    subscribeReactive(right.value, (value) => values.push(value)),
+    subscribe(extra.value, (value) => values.push(value)),
+    subscribe(left, (value) => values.push(value)),
+    subscribe(left.available, (value) => values.push(value)),
+    subscribe(left.status, (value) => values.push(value)),
+    subscribe(left.pending, (value) => values.push(value)),
+    subscribe(left.error, (value) => values.push(value)),
+  ];
+
+  try {
+    expect(values).toEqual([[4, 5], 5, 21, 4, true, "ready", false, undefined]);
+    extra.set(22);
+    expect(values.at(-1)).toBe(22);
+    const before = values.slice();
+
+    await graph.retire();
+    expect(values).toEqual(before);
+    expect(faults).toEqual([]);
+    expect(() => left.value.get()).toThrow("disposed");
+    expect(() => extra.set(23)).toThrow("disposed");
+  } finally {
+    for (const stop of stops) {
+      stop();
+      stop();
+    }
+
+    await graph.retire();
+  }
+});
+
+test("dispose cancels a pending Query with live subscriptions and joins its provider", async () => {
+  const backend = testBackend();
+  const query = createQuery({
+    name: "held",
+    key: () => "held",
+    fetch: backend.respond<void, number>("held"),
+  });
+  const graph = createGraph({ contract: { namespace: "held", operations: { query } } });
+  const store = graph.api.query();
+  const call = backend.calls[0]!;
+  const values: unknown[] = [];
+  const stop = subscribe(store.value, (value) => values.push(value));
+  let released = false;
+  const stopProgress = subscribe(store.progress, (value) => values.push(value.status));
+
+  try {
+    expect(values).toHaveLength(2);
+    expect(call.aborted).toBe(false);
+    const before = values.slice();
+
+    graph.dispose();
+    expect(call.aborted).toBe(true);
+    const retired = graph.retire();
+    let joined = false;
+
+    void retired.then(() => {
+      joined = true;
+    });
+    await flush();
+    expect(joined).toBe(false);
+    backend.resolve(call, 42);
+    released = true;
+    await retired;
+    expect(joined).toBe(true);
+    expect(values).toEqual(before);
+    expect(() => store.progress.get()).toThrow("disposed");
+  } finally {
+    stop();
+    stopProgress();
+    if (!released) backend.resolve(call, 42);
+    await graph.retire();
+  }
+});
+
+test("reset keeps active subscriptions and retirement inside delivery stops siblings", async () => {
+  const graph = createGraph({ contract: { namespace: "counts", operations: {} } });
+  const store = graph.at("count");
+  const first: unknown[] = [];
+  const second: unknown[] = [];
+  const stop = subscribe(store.value, (value) => {
+    first.push(value);
+    if (value === 3) graph.dispose();
+  });
+  const stopSibling = subscribeReactive(store.value, (value) => second.push(value));
+
+  try {
+    store.set(1);
+    await graph.reset();
+    store.set(2);
+    expect(first).toEqual([undefined, 1, undefined, 2]);
+    expect(second).toEqual(first);
+    store.set(3);
+    expect(first.at(-1)).toBe(3);
+    expect(second.at(-1)).toBe(2);
+    await graph.retire();
+  } finally {
+    stop();
+    stopSibling();
+    await graph.retire();
+  }
+});
 
 test("query lifetime observes idle collection without retaining the query", async () => {
   jest.useFakeTimers();

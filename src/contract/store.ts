@@ -55,6 +55,7 @@ export function observeStoreReadable<T>(
 ): void {
   const state = runtime.graph.__runtime;
 
+  reactiveInternal.bindSubscriptionScope(readable, state.subscriptionScope);
   runtime.readStops.push(
     reactiveInternal.onActualRead(readable, () => {
       assertStoreOpen(runtime);
@@ -82,7 +83,8 @@ export function observeStoreReadable<T>(
         )
           runtime.onReadableActivation?.();
 
-        if (observation.armsFreshness === true) armStoreTimer(runtime);
+        if (observation.armsFreshness === true && !runtime.disposed && !state.disposed)
+          armStoreTimer(runtime);
       }
 
       updateCollectionCandidate(runtime);
@@ -112,6 +114,7 @@ export function subscribeStore<T>(
     },
   );
 
+  reactiveInternal.bindSubscriptionScope(presentValue, runtime.graph.__runtime.subscriptionScope);
   return subscribe(presentValue, (value) => {
     if (value !== STORE_ABSENT) observer(value as T);
   });
@@ -138,7 +141,7 @@ export function directWrite<T>(runtime: StoreRuntime<T>, value: T): void {
       recordLanding(runtime, value);
     }
   } finally {
-    armStoreTimer(runtime);
+    if (!runtime.disposed && !runtime.graph.__runtime.disposed) armStoreTimer(runtime);
   }
 }
 

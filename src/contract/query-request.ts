@@ -103,7 +103,7 @@ export function settleQuerySuccess<T>(
   try {
     reactiveInternal.batch(() => {
       retirePredictions(runtime, request.predictionIds);
-      recordLanding(runtime, value, request.generation);
+      recordLanding(runtime, value, request.generation, request.retainCommitted === true);
     });
   } catch (error) {
     if (!runtime.disposed && request.resetEpoch === state.resetEpoch)
@@ -424,6 +424,7 @@ export function startQueryRequest<T>(
     try {
       const options = {
         abortSignal: controller.signal,
+        execution: request.progressIdentity,
         graph: state.graph.id,
         key: runtime.key,
         reportProgress: (value: unknown) => reportQueryProgress(runtime, request, value),

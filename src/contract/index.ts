@@ -104,3 +104,7 @@ export type {
   StreamStore,
   ValueOptions,
 } from "./types.ts";
+
+export { refreshPreparedQuery } from "./private-force.ts";
+export { querySuccessToken, trackQuerySuccess } from "../reactive/private-pull.ts";
+export { prepareMutationPrediction, predictionEditReceipt } from "./prediction-edit.ts";

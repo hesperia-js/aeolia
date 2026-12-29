@@ -194,9 +194,8 @@ require a freshness timer; they supersede any request started before mutation
 success so that an earlier response cannot overwrite the mutation's result.
 
 If an invalidated value becomes observed later, Aeolia schedules a refresh even
-without `revalidateAfterMs`. This lets a cached page resume observation and
-receive changes made while it was inactive. The last committed value remains
-available until the refresh settles. Multiple returning observers share one
+without `revalidateAfterMs`. Observers can read the last committed value
+until the refresh settles. Multiple returning observers share one
 request, and if they all leave before dispatch, no request starts. Returning
 observers do not refresh an already fresh value or bypass query recovery limits.
 
@@ -317,50 +316,41 @@ A `closed` or `invalidated` notice ends the wait. A `failed` notice carries
 the original cause, including falsy values. Watching does not start or retain a
 Stream. Unsubscribing removes only that observation.
 
-### Restoring a page with scoped Streams
+### Transferring scoped Stream values
 
-When a server renders a page that reads a scoped Stream, use
-`prepareRequiredTransferCapture` with the page's actual roots. Supply
-`streamBindings` on both capture and adoption. Each item pairs a stable
-`reference` string with a binding from the local Graph. Names are unique
-within that Graph. Choose the same Graph order on the server and browser,
-even when two Graphs have the same contract namespace.
+Supply `streamBindings` to both `prepareRequiredTransferCapture` and
+`prepareRequiredTransferAdoption`. Each entry pairs a local binding with a
+stable `reference` unique within its Graph. For example, two separate bindings
+can both use the key `room/7`. Give them distinct references. List the Graphs
+in the same order at both ends, even if they share a contract namespace.
 
-For a Channel that has no running session, supply the original keys on the
+To select a key without preparing a session, pass the original key on the
 capture entry, for example `{ binding, reference: "support", keys: ["room/7"] }`.
 Capture reads the last committed value or records its absence. It leaves a
-waiting import in place and never calls the key function or opens the source.
-A new reservation for a selected binding and key invalidates the capture,
-even if the reservation is discarded before sealing. Reservations for
-unrelated addresses leave the capture valid. Call `discard()` on any capture
-you abandon, including one that fails to seal. This releases the checks
-for its selected addresses. Use the receiver's own binding and the saved
-key for adoption.
+waiting adoption in place and never calls the key function or opens the source.
+A reservation for a selected binding and key invalidates the capture,
+even if discarded before sealing. Reservations for other addresses leave
+the capture valid. Call `discard()` on abandoned captures and failed seals.
 
-For example, Support and Sales may both use the key `room/7`. Give the
-bindings separate names. On the browser, match the incoming Graph and
-name to the binding for the intended component before calling
-`binding.prepareAdoption(key)`. Pass that claim and the row's slot in
-`sources`. Never derive permission to open a connection from page data.
+Capture uses version 3 for scoped Streams and version 1 or 2 otherwise.
+Version 3 can include ordinary Stores and positioned checkpoints. It records
+the last committed value and its age, or records that no value exists.
+An excluded committed value or a dependency on scoped projection history
+prevents capture. Choose a codec and transport that preserve a committed
+`undefined` separately from absence.
 
-Capture writes version 3 when the page depends on a scoped Stream. Other
-pages still use versions 1 or 2. Version 3 can include ordinary Stores
-and positioned checkpoints. It carries the last committed value and its
-known age, or records that no value exists. An excluded committed value
-or a dependency on a scoped projection's message history prevents capture.
-A saved value of `undefined` requires a representation that survives the
-chosen codec and transport.
+On the receiving Graph, call `binding.prepareAdoption(key)` on the matching
+local binding. Pair the claim with the row's slot in `sources`. A committed
+local value, including `undefined`, takes precedence. A prepared or active
+session without a value stays empty. Adoption checks the address and row,
+skips decoding any value it will discard and recomputes dependent caches
+against the retained state.
 
-A local value takes precedence. The browser verifies the address and row
-but skips decoding a value it will discard. It recomputes dependent caches
-against the retained state. Publish the sealed result synchronously and
-deliver its notifications after publishing. If preparation throws, discard
-the claims you supplied. If sealing fails, discard the publication. Wait
-for retirement in both cases.
-
-This page transfer does not start a Stream or carry a connection. The
-separate `snapshot(graph)` and `adopt(graph, data)` helpers continue to
-use the ordinary Store index.
+Publish the sealed result synchronously, then deliver its notifications.
+If preparation throws, discard the supplied claims. If sealing fails, discard
+the prepared adoption. Await retirement in either case. Adoption does
+not open a source or transfer a connection. The separate `snapshot(graph)`
+and `adopt(graph, data)` helpers use the ordinary Store index.
 
 ## Cancelling pending work
 

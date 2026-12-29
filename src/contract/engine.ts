@@ -413,6 +413,16 @@ function notifyGraphDisposal(state: GraphRuntimeState<any>): void {
 function* disposalSteps<C extends Contract>(
   state: GraphRuntimeState<C>,
 ): Generator<() => void, void, void> {
+  for (const readable of state.subscriptionScope.readables) {
+    yield () => {
+      try {
+        physicalCleanup(state.retirement, () => reactiveInternal.retireSubscriptions(readable));
+      } catch (error) {
+        reportContinuationError(state, error);
+      }
+    };
+  }
+
   if (state.disposalObservers !== undefined) yield () => notifyGraphDisposal(state);
 
   yield () => discardPendingStoreClaims(state);
@@ -508,6 +518,7 @@ function disposeGraph<C extends Contract>(
       progress = { steps: disposalSteps(state), active: false, complete: false };
       state.disposal = progress;
       state.disposed = true;
+      state.subscriptionScope.closed = true;
     }
 
     progress.active = true;
@@ -602,6 +613,7 @@ export function createGraph<C extends Contract>(options: GraphOptions<C>): Graph
       : { onUnobservedFault: options.onUnobservedFault }),
     stores: new Map(),
     scopedStores: new Set(),
+    subscriptionScope: { closed: false, readables: new Set() },
     declaredStores: new Map(),
     faultObservers: new Set(),
     activeControllers: new Set(),

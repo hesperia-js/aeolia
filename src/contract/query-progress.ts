@@ -544,6 +544,7 @@ export function queryProgressReadable<T, P>(
       graphId: state.graph.id,
       reportFault: (fault) => graphFault(state, fault),
     });
+    reactiveInternal.bindSubscriptionScope(readable, state.subscriptionScope);
     runtime.queryProgressReadable = readable;
   }
 

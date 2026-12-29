@@ -29,6 +29,13 @@ from `aeolia/reactive`. Both entry points use the same constructors, symbols,
 and runtime registries, so signals created through either import work together.
 The reactive entry point does not expose contract graph internals.
 
+Import `batch` from `aeolia/reactive` to group synchronous signal writes.
+Reads inside the callback see the current values. Existing subscribers see
+the result after the outermost callback finishes. An exception leaves
+completed writes in place. Nested calls share the outer delivery point.
+The callback's return value passes through unchanged. With an async
+callback the scope ends as soon as it returns its promise.
+
 ```ts
 import { computed, signal, subscribe } from "aeolia";
 

@@ -10,6 +10,7 @@ export {
   withoutWrites,
   watch,
 } from "./api.ts";
+export { batch } from "./engine.ts";
 export type {
   Computed,
   ComputedOptions,

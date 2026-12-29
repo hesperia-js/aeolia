@@ -122,6 +122,7 @@ export interface ScopedStreamSession<T> {
 
 interface ScopeRecord {
   readonly state: GraphRuntimeState<any>;
+  readonly subscriptionScope: GraphRuntimeState<any>["subscriptionScope"];
   readonly retirement: ReturnType<typeof prepareResourceRetirement>;
   readonly bindings: Map<object, BindingRecord>;
   readonly addresses: Set<ScopedAddress>;
@@ -134,7 +135,7 @@ interface BindingRecord {
   readonly member: object;
   readonly binding: ScopedStreamBinding<unknown, unknown>;
   readonly addresses: Map<StoreKey, ScopedAddress>;
-  readonly pageReads: Map<StoreKey, { count: number }>;
+  readonly addressReads: Map<StoreKey, { count: number }>;
 }
 
 interface ScopedAddress {
@@ -197,7 +198,7 @@ function addressFor(binding: BindingRecord, key: StoreKey): ScopedAddress {
   for (const stop of runtime.livenessStops.splice(0)) stop();
   for (const stop of runtime.readStops.splice(0)) stop();
 
-  binding.pageReads.delete(key);
+  binding.addressReads.delete(key);
   binding.addresses.set(key, address);
   scope.addresses.add(address);
   runtime.scopedValueRevision = 0;
@@ -282,6 +283,7 @@ function makeScopedView(
       graphId: scope.state.graph.id,
       reportFault: (fault) => graphFault(scope.state, fault),
     });
+    reactive.bindSubscriptionScope(result, scope.subscriptionScope);
     reactive.onActualRead(result, () => {
       assertReadable();
       if (isCurrent()) touch(runtime);
@@ -337,6 +339,7 @@ function makeScopedView(
         { equals: () => false },
       );
 
+      reactive.bindSubscriptionScope(presentValue, scope.subscriptionScope);
       return subscribe(presentValue, (item) => {
         if (item !== STORE_ABSENT) observer(item);
       });
@@ -592,12 +595,12 @@ export function readScopedStreamAddress(runtime: StoreRuntime<unknown>) {
 
 // A temporary reservation can disappear before seal. Remember only the
 // addresses selected by outstanding captures, without allocating a Store.
-function watchPageAddress(
+function watchAddress(
   record: BindingRecord,
   key: StoreKey,
   releases: (() => void)[],
 ): () => boolean {
-  const reads = record.pageReads;
+  const reads = record.addressReads;
   const witness = reads.get(key) ?? { count: 0 };
 
   if (witness.count === 0) reads.set(key, witness);
@@ -610,49 +613,52 @@ function watchPageAddress(
   return () => reads.get(key) === witness;
 }
 
-/**
- * Read an existing address or witness its absence for this page. Looking up
- * the address must never allocate a Store or consume a waiting adoption.
- * @internal
- */
-export function readScopedPageAddress(binding: object, key: string, releases: (() => void)[]) {
-  const record = scopedBindings.get(binding);
-
-  if (!record) throw new TypeError("Page capture requires a genuine Stream binding");
-
+function observeAddress(record: BindingRecord, key: StoreKey, releases: (() => void)[]) {
   const { scope } = record;
-
-  assertScopeOpen(scope);
   const epoch = scope.state.resetEpoch;
-  const selected = storeKey(key);
-  const address = record.addresses.get(selected);
+  const address = record.addresses.get(key);
   const existing = address && readScopedStreamAddress(address.runtime);
-  const unchanged = watchPageAddress(record, selected, releases);
+  const unchanged = watchAddress(record, key, releases);
   const current = () =>
     scope.open &&
     !scope.state.disposed &&
     scope.state.resetEpoch === epoch &&
     unchanged() &&
-    record.addresses.get(selected) === address &&
+    record.addresses.get(key) === address &&
     (!address || (!address.pending && existing?.current() === true));
+
+  return { address, existing, current };
+}
+
+/**
+ * Observe a binding and key without allocating a Store or consuming a waiting adoption.
+ * @internal
+ */
+export function readScopedStreamKey(binding: object, key: string, releases: (() => void)[]) {
+  const record = scopedBindings.get(binding);
+
+  if (!record) throw new TypeError("Scoped capture requires a genuine Stream binding");
+
+  assertScopeOpen(record.scope);
+  const { address, current } = observeAddress(record, storeKey(key), releases);
 
   if (!current()) throw new TypeError("The scoped Stream address is changing");
 
-  return { graph: scope.state.graph, runtime: address?.runtime, current };
+  return { graph: record.scope.state.graph, runtime: address?.runtime, current };
 }
 
-/** Read a fixed view's actual address without letting old views select a successor. */
+/** A fixed view can only witness the address and session that issued it. */
 export function readScopedStreamStore(store: object, releases: (() => void)[]) {
   const row = scopedViews.get(store);
 
   if (row === undefined) return undefined;
-  const address = readScopedStreamAddress(row.address.runtime)!;
-  const unchanged = watchPageAddress(row.address.binding, address.runtime.key, releases);
 
-  return {
-    ...address,
-    current: () => !row.address.pending && unchanged() && row.current() && address.current(),
-  };
+  const { binding, runtime } = row.address;
+  const { address, existing, current } = observeAddress(binding, runtime.key, releases);
+
+  if (address !== row.address || !existing) return undefined;
+
+  return { ...existing, current: () => row.current() && current() };
 }
 
 /** Reserve a scoped address without replacing an existing local commitment. */
@@ -728,7 +734,7 @@ export function reserveScopedStreamStore(binding: object, key: StoreKey) {
     runtime.lifecycle,
   ]);
 
-  record.pageReads.delete(key);
+  record.addressReads.delete(key);
   address.pending = token;
   const work = beginPhysicalWork(scope.retirement.owner, "acquisition");
   const current = (): boolean =>
@@ -762,6 +768,7 @@ export function reserveScopedStreamStore(binding: object, key: StoreKey) {
 
   return {
     state: scope.state,
+    subscriptionScope: scope.subscriptionScope,
     binding: record.binding,
     runtime,
     current,
@@ -833,6 +840,7 @@ export function createStreamScope(graph: Graph): StreamScope {
 
   const scope: ScopeRecord = {
     state,
+    subscriptionScope: { closed: false, readables: new Set() },
     retirement: prepareResourceRetirement(state.retirement),
     bindings: new Map(),
     addresses: new Set(),
@@ -845,6 +853,7 @@ export function createStreamScope(graph: Graph): StreamScope {
 
     if (!scope.open) return retirement.retired;
     scope.open = false;
+    scope.subscriptionScope.closed = true;
     const cleanup = (action: () => void): void => {
       try {
         physicalCleanup(retirement.owner, action);
@@ -855,6 +864,10 @@ export function createStreamScope(graph: Graph): StreamScope {
 
     try {
       cleanup(removeDisposal);
+
+      for (const readable of scope.subscriptionScope.readables)
+        cleanup(() => reactive.retireSubscriptions(readable));
+
       cleanup(() => active.set(false));
 
       for (const address of scope.addresses) {
@@ -866,7 +879,7 @@ export function createStreamScope(graph: Graph): StreamScope {
 
       for (const binding of scope.bindings.values()) {
         binding.addresses.clear();
-        binding.pageReads.clear();
+        binding.addressReads.clear();
       }
 
       scope.bindings.clear();
@@ -906,7 +919,7 @@ export function createStreamScope(graph: Graph): StreamScope {
         member,
         binding,
         addresses: new Map(),
-        pageReads: new Map(),
+        addressReads: new Map(),
       };
 
       scope.bindings.set(member, record);

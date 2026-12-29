@@ -1,3 +1,4 @@
+import { bindPullRecorder } from "./private-pull.ts";
 import { Fault } from "../fault.ts";
 import type { Unsubscribe } from "../fault.ts";
 import { isObject, isPromiseLike } from "../utils.ts";
@@ -51,6 +52,7 @@ interface NodeBase<T> {
   dependents: Map<ComputedNode<unknown>, number>;
   readonly watchers: WatchRecord[];
   subscriptions?: SubscriptionRecord[];
+  subscriptionScope?: { readonly closed: boolean; readonly readables: Set<Readable<unknown>> };
   readonly canonicalWatchers: Set<Watcher>;
   readonly observers: Set<ObserverState>;
   readonly watchedCallback?: LifecycleCallback<T>;
@@ -86,12 +88,15 @@ interface ComputedNode<T> extends NodeBase<T> {
   error?: unknown;
   computing: boolean;
   marked: boolean;
+  validatedWhileLive: boolean;
   adoptedBaseline?: AdoptedBaseline;
 }
 
 type Node<T> = SignalNode<T> | ComputedNode<T>;
 
 interface AdoptedBaseline {
+  readonly leading?: SignalNode<unknown>;
+  readonly leadingToken?: number;
   readonly revisions: readonly DependencyRevision[];
   readonly semanticCurrent?: () => boolean;
 }
@@ -135,6 +140,8 @@ let trackingSuppressed = 0;
 let stateEqualityDepth = 0;
 let predictionReadRefusalDepth = 0;
 let stalenessWalkDepth = 0;
+let activationDepth = 0;
+let livenessRevision = 0;
 let terminalReadDepth = 0;
 let activeWalk: Set<Node<unknown>> | undefined;
 let helperNotificationDepth = 0;
@@ -380,25 +387,42 @@ function notifyLiveness(node: Node<unknown>, live: boolean): void {
 function activate(node: Node<unknown>): void {
   if (node.live) return;
   node.live = true;
-  invokeLifecycle(node, node.watchedCallback);
-  notifyLiveness(node, true);
-  if (node.kind !== "computed") return;
+  livenessRevision += 1;
+  activationDepth += 1;
 
-  for (const dependency of node.dependencies) {
-    if (dependency !== node) addLiveEdge(dependency, node);
+  try {
+    invokeLifecycle(node, node.watchedCallback);
+    notifyLiveness(node, true);
+    if (node.kind === "computed") attachDependencies(node);
+  } finally {
+    activationDepth -= 1;
+  }
+}
+
+function attachDependencies(node: ComputedNode<unknown>): void {
+  const dependencies = node.dependencies;
+
+  for (const dependency of dependencies) {
+    if (!node.live) return;
+    if (dependency === node || dependency.dependents.has(node)) continue;
+    if (node.dependencies !== dependencies && !node.dependencies.includes(dependency)) continue;
+    addLiveEdge(dependency, node);
   }
 }
 
 function deactivate(node: Node<unknown>): void {
   if (!node.live) return;
   node.live = false;
+  livenessRevision += 1;
 
   if (node.kind === "computed") {
+    node.marked = false;
+    node.validatedWhileLive = false;
+
     for (const dependency of node.dependencies) {
       if (dependency !== node) removeLiveEdge(dependency, node);
+      if (node.live) return;
     }
-
-    node.marked = false;
   }
 
   invokeLifecycle(node, node.unwatchedCallback);
@@ -409,6 +433,7 @@ function replaceDependencies(node: ComputedNode<unknown>, next: Node<unknown>[])
   const previous = new Set(node.dependencies);
   const incoming = new Set(next);
 
+  checkNewEdges(node, next);
   node.dependencies = next;
   node.dependencyTokens = new Map(next.map((dependency) => [dependency, dependency.token]));
   if (!node.live) return;
@@ -417,9 +442,7 @@ function replaceDependencies(node: ComputedNode<unknown>, next: Node<unknown>[])
     if (!incoming.has(dependency) && dependency !== node) removeLiveEdge(dependency, node);
   }
 
-  for (const dependency of next) {
-    if (!previous.has(dependency) && dependency !== node) addLiveEdge(dependency, node);
-  }
+  attachDependencies(node);
 }
 
 function throwOrAggregate(errors: readonly unknown[]): never | void {
@@ -489,40 +512,129 @@ function dependencyChanged(node: ComputedNode<unknown>): boolean {
 function adoptedBaselineCurrent(baseline: AdoptedBaseline): boolean {
   return (
     baseline.semanticCurrent?.() !== false &&
+    (baseline.leading === undefined || baseline.leading.token === baseline.leadingToken) &&
     baseline.revisions.every(
       ({ node, token, sources }) =>
-        node.token === token &&
-        (node.kind === "signal" ||
-          (node.dependencies === sources && node.adoptedBaseline?.semanticCurrent?.() !== false)),
+        node === baseline.leading ||
+        (node.token === token &&
+          (node.kind === "signal" ||
+            (node.dependencies === sources &&
+              node.adoptedBaseline?.semanticCurrent?.() !== false))),
     )
   );
 }
 
+// A pull guard is recorded independently of the graph's liveness edges.
+type PullCheck = () => boolean;
+const checksByFrame = new WeakMap<ComputationFrame, PullCheck[]>();
+const checksByOwner = new WeakMap<ComputedNode<unknown>, PullCheck[]>();
+let hasPullReaders = false;
+let pathsWithoutChecks = new WeakSet<ComputedNode<unknown>>();
+
+function forgetUncheckedPath(node: ComputedNode<unknown>): void {
+  if (pathsWithoutChecks.has(node)) pathsWithoutChecks = new WeakSet();
+}
+
+function checkNewEdges(node: ComputedNode<unknown>, next: readonly Node<unknown>[]): void {
+  if (!hasPullReaders || !pathsWithoutChecks.has(node)) return;
+
+  for (let index = 0; index < next.length; index++) {
+    const source = next[index]!;
+
+    if (source.kind === "computed" && !pathsWithoutChecks.has(source)) {
+      pathsWithoutChecks = new WeakSet();
+
+      return;
+    }
+  }
+}
+
+bindPullRecorder((check) => {
+  const frame = trackingStack[trackingStack.length - 1];
+
+  if (!frame || !("kind" in frame.owner) || trackingSuppressed !== 0) return false;
+  let checks = checksByFrame.get(frame);
+
+  if (!checks) checksByFrame.set(frame, (checks = []));
+  checks.push(check);
+  return true;
+});
+
+function stalePull(node: ComputedNode<unknown>): boolean {
+  return checksByOwner.get(node)?.some((current) => !current()) === true;
+}
+
+// Inspect existing edges only. Never establish an observer or a progress dependency.
+function stalePullBelow(root: ComputedNode<unknown>): boolean {
+  if (!hasPullReaders || pathsWithoutChecks.has(root)) return false;
+
+  const todo = [root];
+  const seen = new Set<ComputedNode<unknown>>();
+  let found = false;
+
+  while (todo.length > 0) {
+    const node = todo.pop()!;
+
+    if (seen.has(node) || pathsWithoutChecks.has(node)) continue;
+
+    seen.add(node);
+
+    if (checksByOwner.has(node)) {
+      found = true;
+
+      if (stalePull(node)) return true;
+    }
+
+    for (const dependency of node.dependencies)
+      if (dependency.kind === "computed") todo.push(dependency);
+  }
+
+  if (!found) {
+    for (const node of seen) pathsWithoutChecks.add(node);
+  }
+
+  return false;
+}
+
 function ensureFreshComputed<T>(node: ComputedNode<T>): void {
+  // A nested hook can write before the rest of the dependency edges exist.
+  const epoch = livenessRevision;
+
   if (node.computing) throw cycleFault(node as ComputedNode<unknown>);
 
+  const sampled = node as ComputedNode<unknown>;
+  const requiresPull = (node.live || node.adoptedBaseline !== undefined) && stalePullBelow(sampled);
+
   if (node.adoptedBaseline !== undefined) {
-    if (adoptedBaselineCurrent(node.adoptedBaseline)) {
+    if (!requiresPull && adoptedBaselineCurrent(node.adoptedBaseline)) {
       node.marked = false;
       if (node.hasError) throw node.error;
       return;
     }
 
     node.adoptedBaseline = undefined;
-    recompute(node);
+    recompute(node, epoch);
     if (node.hasError) throw node.error;
     return;
   }
 
-  if (node.hasRun) {
+  if (node.hasRun && !stalePull(sampled)) {
     if (node.live) {
-      if (!node.marked && propagation.pendingSeeds.size === 0) {
+      if (
+        activationDepth === 0 &&
+        !requiresPull &&
+        node.validatedWhileLive &&
+        !node.marked &&
+        propagation.batchSeeds.size === 0 &&
+        propagation.pendingSeeds.size === 0
+      ) {
         if (node.hasError) throw node.error;
         return;
       }
 
       if (!dependencyChanged(node as ComputedNode<unknown>)) {
         node.marked = false;
+        node.validatedWhileLive = node.live && activationDepth === 0 && epoch === livenessRevision;
         if (node.hasError) throw node.error;
         return;
       }
@@ -532,11 +644,11 @@ function ensureFreshComputed<T>(node: ComputedNode<T>): void {
     }
   }
 
-  recompute(node);
+  recompute(node, epoch);
   if (node.hasError) throw node.error;
 }
 
-function recompute<T>(node: ComputedNode<T>): void {
+function recompute<T>(node: ComputedNode<T>, epoch: number): void {
   const frame: ComputationFrame = {
     owner: node as ComputedNode<unknown>,
     dependencies: [],
@@ -587,11 +699,22 @@ function recompute<T>(node: ComputedNode<T>): void {
 
   orderDependencies(frame);
   replaceDependencies(node as ComputedNode<unknown>, frame.dependencies);
+  const checks = checksByFrame.get(frame);
+
+  if (checks) {
+    hasPullReaders = true;
+    forgetUncheckedPath(node as ComputedNode<unknown>);
+    checksByOwner.set(node as ComputedNode<unknown>, checks);
+  } else {
+    checksByOwner.delete(node as ComputedNode<unknown>);
+  }
+
   node.capturedReadTokens = frame.dependencyTokens;
   node.changedDuringReads = frame.changedDuringReads;
   if (node.explicitGraphId === undefined) node.graphId = frame.graphId;
   node.hasRun = true;
   node.marked = false;
+  node.validatedWhileLive = node.live && activationDepth === 0 && epoch === livenessRevision;
 
   if (!succeeded || thrown != null) {
     // A failed equality comparison is different from a failed computation:
@@ -1325,6 +1448,8 @@ function prepareComputedDependencies(
   order: readonly Node<unknown>[],
   stateTokens: ReadonlyMap<Node<unknown>, number>,
 ): void {
+  let shared: Map<ComputedNode<unknown>, readonly DependencyRevision[]> | undefined;
+
   for (const node of order) {
     if (node.kind !== "computed") continue;
     const row = staged.get(node);
@@ -1346,8 +1471,27 @@ function prepareComputedDependencies(
 
     row.graphId = graphId;
     if (row.cache === undefined) continue;
+
+    const [first, second] = row.sources;
+    const leading =
+      row.sources.length === 2 && first?.kind === "signal" && second?.kind === "computed"
+        ? first
+        : undefined;
+    const tail = leading && second?.kind === "computed" ? second : undefined;
+    const previous = tail && shared?.get(tail);
+
+    if (leading && previous) {
+      row.baseline = {
+        leading,
+        leadingToken: row.tokens.get(leading),
+        revisions: previous,
+        semanticCurrent: row.cache.semanticCurrent,
+      };
+      continue;
+    }
+
     const revisions: DependencyRevision[] = [];
-    const pending = [...row.sources];
+    const pending: Node<unknown>[] = tail ? [tail] : [...row.sources];
     const seen = new Set<Node<unknown>>();
 
     for (let index = 0; index < pending.length; index += 1) {
@@ -1367,7 +1511,15 @@ function prepareComputedDependencies(
       if (sources !== undefined) for (const nested of sources) pending.push(nested);
     }
 
-    row.baseline = { revisions, semanticCurrent: row.cache.semanticCurrent };
+    if (leading && tail) {
+      (shared ??= new Map()).set(tail, revisions);
+      row.baseline = {
+        leading,
+        leadingToken: row.tokens.get(leading),
+        revisions,
+        semanticCurrent: row.cache.semanticCurrent,
+      };
+    } else row.baseline = { revisions, semanticCurrent: row.cache.semanticCurrent };
   }
 }
 
@@ -1498,9 +1650,11 @@ function prepareReactivePublication(
       for (let index = 0; index < preparedComputed.length; index += 1) {
         const { node, sources, cache, tokens, baseline, graphId, token } = preparedComputed[index]!;
 
+        checkNewEdges(node, sources);
         node.dependencies = sources;
         node.dependencyTokens = tokens;
         node.capturedReadTokens = tokens;
+        checksByOwner.delete(node);
         node.graphId = graphId;
         node.changedDuringReads = false;
         if (cache === undefined) continue;
@@ -1520,7 +1674,11 @@ function prepareReactivePublication(
         node.dependents = dependents;
         node.liveDependentRefs = refs;
         node.live = live;
-        if (!live && node.kind === "computed") node.marked = false;
+
+        if (!live && node.kind === "computed") {
+          node.marked = false;
+          node.validatedWhileLive = false;
+        }
       }
     },
     notify(): void {
@@ -1574,6 +1732,7 @@ export function watchReadable(source: Readable<unknown>, observer: () => void): 
 }
 
 function removeSubscriptionRecord(node: Node<unknown>, record: SubscriptionRecord): void {
+  if (!record.active) return;
   record.active = false;
   const subscriptions = node.subscriptions;
 
@@ -1581,11 +1740,20 @@ function removeSubscriptionRecord(node: Node<unknown>, record: SubscriptionRecor
     const index = subscriptions.indexOf(record);
 
     if (index >= 0) subscriptions.splice(index, 1);
-    if (subscriptions.length === 0) node.subscriptions = undefined;
+
+    if (subscriptions.length === 0) {
+      node.subscriptions = undefined;
+      node.subscriptionScope?.readables.delete(node.api);
+    }
   }
 
   node.watcherRefs = Math.max(0, node.watcherRefs - 1);
   if (node.live && node.watcherRefs + node.liveDependentRefs === 0) deactivate(node);
+}
+
+function assertSubscriptionOpen(node: Node<unknown>, record?: SubscriptionRecord): void {
+  if (node.subscriptionScope?.closed || record?.active === false)
+    throw new Fault("disposed", [node.name]);
 }
 
 /** Register a value subscription with immediate initial delivery. */
@@ -1610,7 +1778,9 @@ export function subscribeReadable<T>(
       // computed. Register before delivery so writes made by that callback
       // are observed, but defer those writes through subscriptionDeliveryDepth
       // to avoid recursive callback entry.
+      assertSubscriptionOpen(sourceNode);
       untrack(() => readNode(sourceNode, false));
+      assertSubscriptionOpen(sourceNode);
 
       const subscription: SubscriptionRecord = {
         source: sourceNode,
@@ -1622,13 +1792,17 @@ export function subscribeReadable<T>(
 
       record = subscription;
       (sourceNode.subscriptions ??= []).push(subscription);
+      sourceNode.subscriptionScope?.readables.add(sourceNode.api);
       sourceNode.watcherRefs += 1;
       if (!sourceNode.live) activate(sourceNode);
+      assertSubscriptionOpen(sourceNode, subscription);
 
       // A watched lifecycle callback can synchronously write this source. The
       // value delivered to the subscriber is the value after that activation
       // has settled, not the pre-activation seed.
       const initialValue = untrack(() => readNode(sourceNode, false));
+
+      assertSubscriptionOpen(sourceNode, subscription);
 
       subscription.lastToken = sourceNode.token;
       subscriptionDeliveryDepth += 1;
@@ -1754,6 +1928,7 @@ export function initializeComputedNode<T>(
     error: undefined,
     computing: false,
     marked: false,
+    validatedWhileLive: false,
   };
 
   nodeByReadable.set(api, node as Node<unknown>);
@@ -2011,7 +2186,7 @@ export function afterPropagation(callback: () => void): Unsubscribe {
 
   afterPropagationQueue.add(callback);
 
-  if (!propagation.inProgress) {
+  if (!propagation.inProgress && propagation.batchDepth === 0) {
     beginPropagation([]);
   }
 
@@ -2138,7 +2313,7 @@ export function batch<T>(run: () => T): T {
   } finally {
     propagation.batchDepth = parentDepth;
 
-    if (parentDepth === 0 && propagation.batchSeeds.size > 0) {
+    if (parentDepth === 0 && (propagation.batchSeeds.size > 0 || afterPropagationQueue.size > 0)) {
       const seeds = [...propagation.batchSeeds];
 
       propagation.batchSeeds.clear();
@@ -2262,6 +2437,24 @@ export const __internal = Object.freeze({
 
   /** Bind a readable to a graph identity and optional asynchronous fault sink. */
   bindReadable,
+
+  bindSubscriptionScope(
+    readable: Readable<unknown>,
+    scope: NonNullable<NodeBase<unknown>["subscriptionScope"]>,
+  ): void {
+    const node = nodeFor(readable);
+
+    node.subscriptionScope = scope;
+  },
+
+  retireSubscriptions(readable: Readable<unknown>): void {
+    const node = nodeFor(readable);
+
+    withLifecycleErrors(() => {
+      for (const record of node.subscriptions?.slice() ?? [])
+        removeSubscriptionRecord(node, record);
+    });
+  },
 
   /** Report whether the active computation stack contains a live computation. */
   isCurrentComputationLive: (): boolean | undefined =>

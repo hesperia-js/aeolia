@@ -409,8 +409,10 @@ export interface FetchOptions extends CallContext {
 }
 
 /** Fetch options for a query that can publish execution-scoped progress. */
-export type QueryFetchOptions<P = never> = FetchOptions &
-  ([P] extends [never]
+export type QueryFetchOptions<P = never> = FetchOptions & {
+  /** The same request identity exposed by progress snapshots for a Graph-issued fetch. */
+  readonly execution?: object;
+} & ([P] extends [never]
     ? { readonly reportProgress?: (value: never) => void }
     : {
         /**

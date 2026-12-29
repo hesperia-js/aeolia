@@ -1,3 +1,4 @@
+import { acceptPhysicalSuccess } from "../reactive/private-pull.ts";
 import type { Generation, QueryDefinition, StoreDefinition, ValueOptions } from "./types.ts";
 import type { NativeStreamDefinition } from "./positioned-types.ts";
 import { Fault } from "../fault.ts";
@@ -35,6 +36,7 @@ export function recordLanding<T>(
   runtime: StoreRuntime<T>,
   value: T,
   landingGeneration?: number,
+  retainCommitted = false,
 ): void {
   assertStoreOpen(runtime);
   runtime.lastLandingAt = Date.now();
@@ -50,7 +52,7 @@ export function recordLanding<T>(
     errors.push(error);
   }
 
-  publishCommittedValue(runtime, value, errors, landingGeneration);
+  publishCommittedValue(runtime, value, errors, landingGeneration, retainCommitted);
 }
 
 export function publishCommittedValue<T>(
@@ -58,12 +60,22 @@ export function publishCommittedValue<T>(
   value: T,
   errors: unknown[] = [],
   landingGeneration?: number,
+  retainCommitted = false,
 ): void {
   try {
-    runtime.committed.set(value);
+    if (!retainCommitted) runtime.committed.set(value);
   } catch (error) {
     errors.push(error);
   }
+
+  if (
+    landingGeneration !== undefined &&
+    runtime.generation === landingGeneration &&
+    runtime.keyedKind === "query" &&
+    !runtime.disposed &&
+    !runtime.dropped
+  )
+    acceptPhysicalSuccess(runtime);
 
   finishCommittedPublication(runtime, errors, landingGeneration);
 }

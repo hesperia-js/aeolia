@@ -91,14 +91,14 @@ describe("stream stores", () => {
     const backend = testBackend();
     let keys = 0;
     const stream = createStream({
-      name: "page-address",
+      name: "stream-address",
       key: () => {
         keys++;
         return "room";
       },
-      open: backend.stream<void, number | undefined>("page-address"),
+      open: backend.stream<void, number | undefined>("stream-address"),
     });
-    const contract = defineContract({ namespace: "page-address", operations: { stream } });
+    const contract = defineContract({ namespace: "stream-address", operations: { stream } });
     const server = createGraph({ contract });
     const receiver = createGraph({ contract });
     const supportScope = createStreamScope(server);
