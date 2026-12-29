@@ -26,6 +26,9 @@ interface SubscriptionRecord {
   readonly source: Node<unknown>;
   readonly observer: (value: unknown) => void;
   lastToken: number;
+  lastSample: number;
+  lastValue: unknown;
+  comparison?: { sample: number; equal: boolean } | undefined;
   active: boolean;
   initializing: boolean;
 }
@@ -76,6 +79,7 @@ interface SignalNode<T> extends NodeBase<T> {
 
 interface ComputedNode<T> extends NodeBase<T> {
   readonly kind: "computed";
+  sample: number;
   readonly compute: (this: Computed<T>) => T;
   dependencies: Node<unknown>[];
   dependencyTokens: Map<Node<unknown>, number>;
@@ -716,6 +720,8 @@ function recompute<T>(node: ComputedNode<T>, epoch: number): void {
   node.marked = false;
   node.validatedWhileLive = node.live && activationDepth === 0 && epoch === livenessRevision;
 
+  node.sample += 1;
+
   if (!succeeded || thrown != null) {
     // A failed equality comparison is different from a failed computation:
     // the previous landing remains the cached value, and the comparison is
@@ -840,6 +846,40 @@ function markFrom(
   };
 }
 
+function sampleVersion(source: Node<unknown>): number {
+  return source.kind === "computed" ? source.sample : source.token;
+}
+
+function needsDelivery(subscription: SubscriptionRecord, value: unknown): boolean {
+  const { source, lastToken, lastSample, lastValue, comparison } = subscription;
+  const sample = sampleVersion(source);
+
+  if (sample === lastSample) return false;
+  if (sample === lastSample + 1 && source.token === lastToken + 1) return true;
+  if (sample === lastSample + 1 && source.token === lastToken) return false;
+  if (comparison?.sample === sample) return !comparison.equal;
+
+  const equal = invokeStateEquals(source, lastValue, value);
+
+  if (subscription.active) subscription.comparison = { sample, equal };
+
+  return !equal;
+}
+
+function deliverSubscription(subscription: SubscriptionRecord, value: unknown): void {
+  subscription.lastToken = subscription.source.token;
+  subscription.lastSample = sampleVersion(subscription.source);
+  subscription.lastValue = value;
+  subscription.comparison = undefined;
+  subscriptionDeliveryDepth += 1;
+
+  try {
+    untrack(() => subscription.observer(value));
+  } finally {
+    subscriptionDeliveryDepth -= 1;
+  }
+}
+
 function beginPropagation(
   seeds: Iterable<Node<unknown>>,
   directlyAdopted?: ReadonlySet<ComputedNode<unknown>>,
@@ -940,16 +980,10 @@ function beginPropagation(
           try {
             const value = readNode(subscription.source, false);
 
-            if (subscription.lastToken === subscription.source.token) continue;
-            // Update before user code runs so a callback that writes cannot
-            // recursively receive the value it is currently handling.
-            subscription.lastToken = subscription.source.token;
-            subscriptionDeliveryDepth += 1;
-
-            try {
-              untrack(() => subscription.observer(value));
-            } finally {
-              subscriptionDeliveryDepth -= 1;
+            if (subscription.active && needsDelivery(subscription, value)) {
+              if (propagation.pendingSeeds.size > 0)
+                (pendingSubscriptions ??= new Set()).add(subscription);
+              else if (subscription.active) deliverSubscription(subscription, value);
             }
           } catch (error) {
             errors.push(error);
@@ -1662,6 +1696,7 @@ function prepareReactivePublication(
         node.hasValue = cache.hasValue;
         node.hasError = cache.hasError;
         node.value = cache.value;
+        node.sample += 1;
         node.error = cache.error;
         node.marked = false;
         node.token = token;
@@ -1734,6 +1769,8 @@ export function watchReadable(source: Readable<unknown>, observer: () => void): 
 function removeSubscriptionRecord(node: Node<unknown>, record: SubscriptionRecord): void {
   if (!record.active) return;
   record.active = false;
+  record.lastValue = undefined;
+  record.comparison = undefined;
   const subscriptions = node.subscriptions;
 
   if (subscriptions !== undefined) {
@@ -1786,6 +1823,8 @@ export function subscribeReadable<T>(
         source: sourceNode,
         observer: observer as (value: unknown) => void,
         lastToken: sourceNode.token,
+        lastSample: sampleVersion(sourceNode),
+        lastValue: undefined,
         active: true,
         initializing: true,
       };
@@ -1805,6 +1844,8 @@ export function subscribeReadable<T>(
       assertSubscriptionOpen(sourceNode, subscription);
 
       subscription.lastToken = sourceNode.token;
+      subscription.lastSample = sampleVersion(sourceNode);
+      subscription.lastValue = initialValue;
       subscriptionDeliveryDepth += 1;
       let initialFailure: unknown;
       let failed = false;
@@ -1918,6 +1959,7 @@ export function initializeComputedNode<T>(
 
   const node: ComputedNode<T> = {
     ...initializeNodeBase(api, "computed", options),
+    sample: 0,
     compute,
     dependencies: [],
     dependencyTokens: new Map(),
