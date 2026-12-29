@@ -15,9 +15,15 @@ import type {
 import type { Watcher } from "./classes.ts";
 import type { Observer } from "./types.ts";
 
+interface ListenerList<T extends { slot: number }> {
+  readonly slots: (T | undefined)[];
+  size: number;
+}
+
 interface WatchRecord {
   readonly source: Node<unknown>;
   readonly observer: () => void;
+  slot: number;
   active: boolean;
 }
 
@@ -28,6 +34,7 @@ interface SubscriptionRecord {
   lastSample: number;
   lastValue: unknown;
   comparison?: { sample: number; equal: boolean } | undefined;
+  slot: number;
   active: boolean;
   initializing: boolean;
 }
@@ -52,8 +59,8 @@ interface NodeBase<T> {
   readonly api: Readable<T>;
   readonly equals: (this: Signal<T>, a: T, b: T) => boolean;
   dependents: Map<ComputedNode<unknown>, number>;
-  readonly watchers: WatchRecord[];
-  subscriptions?: SubscriptionRecord[];
+  watchers?: ListenerList<WatchRecord>;
+  subscriptions?: ListenerList<SubscriptionRecord>;
   subscriptionScope?: { readonly closed: boolean; readonly readables: Set<Readable<unknown>> };
   readonly canonicalWatchers: Set<Watcher>;
   readonly observers: Set<ObserverState>;
@@ -807,15 +814,20 @@ function markFrom(
 
     if (becameMarked) current.marked = true;
 
-    for (const watcher of current.watchers) {
-      if (watcher.active) reached.add(watcher);
+    const currentWatchers = current.watchers;
+
+    if (currentWatchers !== undefined) {
+      for (const watcher of currentWatchers.slots) {
+        if (watcher !== undefined && watcher.active) reached.add(watcher);
+      }
     }
 
     const currentSubscriptions = current.subscriptions;
 
     if (currentSubscriptions !== undefined) {
-      for (const subscription of currentSubscriptions) {
-        if (subscription.active) (subscriptions ??= new Set()).add(subscription);
+      for (const subscription of currentSubscriptions.slots) {
+        if (subscription !== undefined && subscription.active)
+          (subscriptions ??= new Set()).add(subscription);
       }
     }
 
@@ -1728,11 +1740,41 @@ function prepareReactivePublication(
   });
 }
 
-function removeWatchRecord(node: Node<unknown>, record: WatchRecord): void {
-  record.active = false;
-  const index = node.watchers.indexOf(record);
+function removeListener<T extends { slot: number }>(list: ListenerList<T>, record: T): void {
+  const { slots } = list;
 
-  if (index >= 0) node.watchers.splice(index, 1);
+  slots[record.slot] = undefined;
+  record.slot = -1;
+  list.size -= 1;
+
+  if (list.size === 0) {
+    slots.length = 0;
+    return;
+  }
+
+  if (list.size * 2 <= slots.length) {
+    let index = 0;
+
+    for (const listener of slots) {
+      if (listener === undefined) continue;
+      listener.slot = index;
+      slots[index++] = listener;
+    }
+
+    slots.length = index;
+  }
+}
+
+function removeWatchRecord(node: Node<unknown>, record: WatchRecord): void {
+  if (!record.active) return;
+  record.active = false;
+  const watchers = node.watchers;
+
+  if (watchers !== undefined) {
+    removeListener(watchers, record);
+    if (watchers.size === 0) node.watchers = undefined;
+  }
+
   node.watcherRefs = Math.max(0, node.watcherRefs - 1);
   if (node.live && node.watcherRefs + node.liveDependentRefs === 0) deactivate(node);
 }
@@ -1746,13 +1788,16 @@ export function watchReadable(source: Readable<unknown>, observer: () => void): 
     // writes delivered on the next propagation pass.
     if (node.kind === "computed") readNode(node, false);
 
+    const watchers = (node.watchers ??= { slots: [], size: 0 });
     const record: WatchRecord = {
       source: node,
       observer,
+      slot: watchers.slots.length,
       active: true,
     };
 
-    node.watchers.push(record);
+    watchers.slots.push(record);
+    watchers.size += 1;
     node.watcherRefs += 1;
     if (!node.live) activate(node);
 
@@ -1776,11 +1821,9 @@ function removeSubscriptionRecord(node: Node<unknown>, record: SubscriptionRecor
   const subscriptions = node.subscriptions;
 
   if (subscriptions !== undefined) {
-    const index = subscriptions.indexOf(record);
+    removeListener(subscriptions, record);
 
-    if (index >= 0) subscriptions.splice(index, 1);
-
-    if (subscriptions.length === 0) {
+    if (subscriptions.size === 0) {
       node.subscriptions = undefined;
       node.subscriptionScope?.readables.delete(node.api);
     }
@@ -1821,18 +1864,21 @@ export function subscribeReadable<T>(
       untrack(() => readNode(sourceNode, false));
       assertSubscriptionOpen(sourceNode);
 
+      const subscriptions = (sourceNode.subscriptions ??= { slots: [], size: 0 });
       const subscription: SubscriptionRecord = {
         source: sourceNode,
         observer: observer as (value: unknown) => void,
         lastToken: sourceNode.token,
         lastSample: sampleVersion(sourceNode),
         lastValue: undefined,
+        slot: subscriptions.slots.length,
         active: true,
         initializing: true,
       };
 
       record = subscription;
-      (sourceNode.subscriptions ??= []).push(subscription);
+      subscriptions.slots.push(subscription);
+      subscriptions.size += 1;
       sourceNode.subscriptionScope?.readables.add(sourceNode.api);
       sourceNode.watcherRefs += 1;
       if (!sourceNode.live) activate(sourceNode);
@@ -1944,7 +1990,6 @@ function initializeNodeBase<T, K extends Node<T>["kind"]>(
     api,
     equals: equals ?? Object.is,
     dependents: new Map(),
-    watchers: [],
     canonicalWatchers: new Set(),
     observers: new Set(),
     watchedCallback,
@@ -2531,8 +2576,9 @@ export const __internal = Object.freeze({
     const node = nodeFor(readable);
 
     withLifecycleErrors(() => {
-      for (const record of node.subscriptions?.slice() ?? [])
-        removeSubscriptionRecord(node, record);
+      for (const record of node.subscriptions?.slots.slice() ?? []) {
+        if (record !== undefined) removeSubscriptionRecord(node, record);
+      }
     });
   },
 

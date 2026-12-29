@@ -200,3 +200,77 @@ it("an old scoped listener cannot keep a successor or another scope alive", asyn
     await graph.retire();
   }
 });
+
+it("retires every scoped Stream subscription without notifying it or disturbing a sibling", async () => {
+  const backend = testBackend();
+  const stream = createStream({
+    name: "scoped-retirement",
+    key: () => "shared-key",
+    open: backend.stream<void, number>("scoped-retirement"),
+  });
+  const graph = createGraph({
+    contract: defineContract({ namespace: "scoped-retirement", operations: { stream } }),
+    idleMs: 10,
+  });
+  const firstScope = createStreamScope(graph);
+  const siblingScope = createStreamScope(graph);
+  const first = firstScope.bind(stream, graph.api.stream).prepare(undefined);
+  const sibling = siblingScope.bind(stream, graph.api.stream).prepare(undefined);
+  const valuesA: (number | undefined)[] = [];
+  const valuesB: (number | undefined)[] = [];
+  const storesA: number[] = [];
+  const storesB: number[] = [];
+  const statusesA: string[] = [];
+  const statusesB: string[] = [];
+  const siblingValues: (number | undefined)[] = [];
+  const stops: (() => void)[] = [];
+
+  try {
+    stops.push(subscribe(first.store.value, (value) => valuesA.push(value)));
+    stops.push(subscribe(first.store.value, (value) => valuesB.push(value)));
+    stops.push(subscribe(first.store, (value) => storesA.push(value)));
+    stops.push(subscribe(first.store, (value) => storesB.push(value)));
+    stops.push(subscribe(first.store.status, (status) => statusesA.push(status)));
+    stops.push(subscribe(first.store.status, (status) => statusesB.push(status)));
+    stops.push(subscribe(sibling.store.value, (value) => siblingValues.push(value)));
+    first.activate();
+    sibling.activate();
+    first.store.set(1);
+    first.store.set(2);
+    sibling.store.set(10);
+    expect(valuesA.slice(-2)).toEqual([1, 2]);
+    expect(valuesB.slice(-2)).toEqual([1, 2]);
+    expect(storesA).toEqual([1, 2]);
+    expect(storesB).toEqual([1, 2]);
+    expect(statusesA).toContain("opening");
+    expect(statusesB).toContain("opening");
+    expect(siblingValues.at(-1)).toBe(10);
+    const before = [
+      valuesA.slice(),
+      valuesB.slice(),
+      storesA.slice(),
+      storesB.slice(),
+      statusesA.slice(),
+      statusesB.slice(),
+    ];
+
+    await firstScope.retire();
+    await firstScope.retire();
+    expect([valuesA, valuesB, storesA, storesB, statusesA, statusesB]).toEqual(before);
+
+    for (const stop of stops.slice(0, -1)) {
+      stop();
+      stop();
+    }
+
+    expect(sibling.isCurrent()).toBe(true);
+    sibling.store.set(11);
+    expect(siblingValues.slice(-2)).toEqual([10, 11]);
+    expect([valuesA, valuesB, storesA, storesB, statusesA, statusesB]).toEqual(before);
+  } finally {
+    for (const stop of stops) stop();
+    await firstScope.retire();
+    await siblingScope.retire();
+    await graph.retire();
+  }
+});
