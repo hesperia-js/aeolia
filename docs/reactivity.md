@@ -31,7 +31,12 @@ The reactive entry point does not expose contract graph internals.
 
 Import `batch` from `aeolia/reactive` to group synchronous signal writes.
 Reads inside the callback see the current values. Existing subscribers see
-the result after the outermost callback finishes. An exception leaves
+the result after the outermost callback finishes. Each subscriber compares
+the final value to the last value it received using the source's equality
+policy. For example, if a parity computation goes from odd to even and
+back to odd, reading even inside the batch causes no extra delivery to a
+subscriber that already saw odd. A subscriber added at even gets that
+value immediately and odd when the batch ends. An exception leaves
 completed writes in place. Nested calls share the outer delivery point.
 The callback's return value passes through unchanged. With an async
 callback the scope ends as soon as it returns its promise.
