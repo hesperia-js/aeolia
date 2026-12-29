@@ -15,6 +15,7 @@ import {
   refreshPreparedQuery,
   trackQuerySuccess,
 } from "../../src/contract/index.ts";
+import { batch } from "../../src/reactive/engine.ts";
 import { testBackend } from "../../src/testing.ts";
 
 async function ledger() {
@@ -126,6 +127,154 @@ test("a throwing projection and an unrelated live prediction cannot partly edit 
     backend.resolve(backend.calls[1]!, undefined);
     await first;
   } finally {
+    graph.dispose();
+  }
+});
+
+for (const cleanupThrows of [false, true]) {
+  test(`a throwing initial prediction delivery retires only its own layer (cleanup throws: ${cleanupThrows})`, async () => {
+    const { graph, backend, effect, store } = await ledger();
+    const initialFailure = new Error("initial prediction observer failed");
+    const cleanupFailure = new Error("cleanup observer failed");
+    const seen: Array<number | undefined> = [];
+    let armed = false;
+    let failed = false;
+    const scale = prepareMutationPrediction<number, number>(
+      effect,
+      "2",
+      (base, factor) => (base ?? 0) * Number(factor),
+    );
+    const stop = subscribe(store.value, (value) => {
+      seen.push(value);
+
+      if (armed && value === 18) {
+        failed = true;
+        throw initialFailure;
+      }
+
+      if (cleanupThrows && failed && value === 9) throw cleanupFailure;
+    });
+
+    try {
+      const sibling = graph.api.add(5);
+
+      expect(store.value.get()).toBe(9);
+      expect(backend.calls).toHaveLength(2);
+      armed = true;
+      let thrown: unknown;
+
+      try {
+        scale.issue(graph.api.add, 2);
+      } catch (error) {
+        thrown = error;
+      }
+
+      expect(thrown).toBe(initialFailure);
+      expect(failed).toBe(true);
+      expect(backend.calls).toHaveLength(2);
+      expect(store.value.get()).toBe(9);
+      expect(seen).toStrictEqual([4, 9, 18, 9]);
+
+      stop();
+      backend.resolve(backend.calls[1]!, undefined);
+      await sibling;
+      const refresh = store.revalidate();
+
+      expect(backend.calls).toHaveLength(3);
+      backend.resolve(backend.calls[2]!, 9);
+      await refresh;
+      expect(store.value.get()).toBe(9);
+
+      if (cleanupThrows) await expect(graph.retire()).rejects.toBe(cleanupFailure);
+      else await expect(graph.retire()).resolves.toBeUndefined();
+    } finally {
+      stop();
+      graph.dispose();
+    }
+  });
+}
+
+test("a caller batch can throw after the mutation source has started", async () => {
+  const { graph, backend, store } = await ledger();
+  const failure = new Error("outer batch observer failed");
+  const stop = subscribe(store.value, (value) => {
+    if (value === 16) throw failure;
+  });
+  let second: Promise<void> | undefined;
+
+  try {
+    const sibling = graph.api.add(5);
+    let thrown: unknown;
+
+    try {
+      batch(() => {
+        second = graph.api.add(7);
+      });
+    } catch (error) {
+      thrown = error;
+    }
+
+    expect(thrown).toBe(failure);
+    expect(second).toBeDefined();
+    expect(backend.calls).toHaveLength(3);
+    expect(store.value.get()).toBe(16);
+    stop();
+    backend.resolve(backend.calls[1]!, undefined);
+    backend.resolve(backend.calls[2]!, undefined);
+    await sibling;
+    await second;
+    const refresh = store.revalidate();
+
+    expect(backend.calls).toHaveLength(4);
+    backend.resolve(backend.calls[3]!, 16);
+    await refresh;
+    expect(store.value.get()).toBe(16);
+  } finally {
+    stop();
+    graph.dispose();
+  }
+});
+
+test("a sibling started during a throwing prediction delivery survives cleanup", async () => {
+  const { graph, backend, store } = await ledger();
+  const failure = new Error("reentrant prediction observer failed");
+  let reentrant: Promise<void> | undefined;
+  let entered = false;
+  const stop = subscribe(store.value, (value) => {
+    if (value === 16 && !entered) {
+      entered = true;
+      reentrant = graph.api.add(3);
+      throw failure;
+    }
+  });
+
+  try {
+    const sibling = graph.api.add(5);
+    let thrown: unknown;
+
+    try {
+      graph.api.add(7);
+    } catch (error) {
+      thrown = error;
+    }
+
+    expect(thrown).toBe(failure);
+    expect(reentrant).toBeDefined();
+    expect(backend.calls).toHaveLength(3);
+    expect(store.value.get()).toBe(12);
+    stop();
+    backend.resolve(backend.calls[1]!, undefined);
+    backend.resolve(backend.calls[2]!, undefined);
+    await sibling;
+    await reentrant;
+    const refresh = store.revalidate();
+
+    expect(backend.calls).toHaveLength(4);
+    backend.resolve(backend.calls[3]!, 12);
+    await refresh;
+    expect(store.value.get()).toBe(12);
+  } finally {
+    stop();
     graph.dispose();
   }
 });
