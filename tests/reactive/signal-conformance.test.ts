@@ -1,5 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import { Fault, Signal } from "../../src/index.ts";
+import { batch } from "../../src/reactive/index.ts";
+import { __internal } from "../../src/reactive.ts";
 
 function thrownBy(run: () => unknown): unknown {
   try {
@@ -1206,6 +1208,251 @@ describe("canonical Signals surface", () => {
       expect(() => watcher.unwatch(state)).not.toThrow();
       state.set(1);
       expect(notifications).toBe(0);
+    });
+
+    it("keeps pending order across pulls, overlapping writes and reattachment", () => {
+      const a = new Signal.State(0);
+      const b = new Signal.State(0);
+      const first = new Signal.Computed(() => a.get());
+      const second = new Signal.Computed(() => b.get());
+      const watcher = new Signal.subtle.Watcher(() => undefined);
+      const other = new Signal.subtle.Watcher(() => undefined);
+
+      first.get();
+      second.get();
+      other.watch(second);
+      watcher.watch(first, second);
+      b.set(1);
+      expect(watcher.getPending()[0]).toBe(second);
+      second.get();
+      a.set(1);
+      expect(watcher.getPending()[0]).toBe(first);
+      b.set(2);
+
+      const snapshot = watcher.getPending();
+
+      expect(snapshot[0]).toBe(second);
+      expect(snapshot[1]).toBe(first);
+      first.get();
+      expect(watcher.getPending()).toHaveLength(1);
+      expect(watcher.getPending()[0]).toBe(second);
+      watcher.unwatch(second);
+      expect(other.getPending()[0]).toBe(second);
+      expect(watcher.getPending()).toStrictEqual([]);
+      expect(snapshot).toHaveLength(2);
+
+      second.get();
+      watcher.watch(second);
+      b.set(3);
+      a.set(2);
+      expect(watcher.getPending()[0]).toBe(first);
+      expect(watcher.getPending()[1]).toBe(second);
+      watcher.unwatch(first, second);
+      other.unwatch(second);
+    });
+
+    it("returns independent snapshots across a sparse set of dirty computed sources", () => {
+      const sources = Array.from({ length: 512 }, () => new Signal.State(0));
+      const values = sources.map((source) => new Signal.Computed(() => source.get()));
+      let notifications = 0;
+      const watcher = new Signal.subtle.Watcher(() => {
+        notifications += 1;
+      });
+
+      for (const value of values) expect(value.get()).toBe(0);
+      watcher.watch(...values);
+      for (const source of sources) source.set(1);
+      for (const value of values) expect(value.get()).toBe(1);
+      expect(notifications).toBe(1);
+      expect(watcher.getPending()).toEqual([]);
+      watcher.watch();
+      notifications = 0;
+
+      sources[400]!.set(2);
+      const sparse = watcher.getPending();
+
+      expect(notifications).toBe(1);
+      expect(sparse).toEqual([values[400]!]);
+      sources[7]!.set(2);
+      sources[400]!.set(3);
+
+      const first = watcher.getPending();
+      const second = watcher.getPending();
+
+      expect(notifications).toBe(1);
+      expect(first).not.toBe(second);
+      expect(first).toEqual([values[7]!, values[400]!]);
+      expect(second).toEqual(first);
+      first.pop();
+      expect(watcher.getPending()).toEqual([values[7]!, values[400]!]);
+      expect(values[400]!.get()).toBe(3);
+      expect(watcher.getPending()).toEqual([values[7]!]);
+      expect(second).toEqual([values[7]!, values[400]!]);
+      watcher.unwatch(...values);
+      expect(watcher.getPending()).toEqual([]);
+    });
+
+    it("keeps first-mark order when pulled values are marked again", () => {
+      const source = new Signal.State(0);
+      const first = new Signal.Computed(() => source.get());
+      const second = new Signal.Computed(() => source.get() * 2);
+      let notifications = 0;
+      const watcher = new Signal.subtle.Watcher(() => {
+        notifications += 1;
+      });
+
+      first.get();
+      second.get();
+      watcher.watch(first, second);
+      source.set(1);
+      const initial = watcher.getPending();
+
+      expect(initial).toEqual([first, second]);
+      expect(second.get()).toBe(2);
+      expect(first.get()).toBe(1);
+      watcher.watch();
+      source.set(2);
+      expect(notifications).toBe(2);
+      expect(watcher.getPending()).toEqual([first, second]);
+      expect(initial).toEqual([first, second]);
+      watcher.unwatch(first, second);
+    });
+
+    it("revalidates a detached Computed after its source changes and rejoins", () => {
+      const source = new Signal.State(1);
+      const value = new Signal.Computed(() => source.get() * 2);
+      let notifications = 0;
+      const watcher = new Signal.subtle.Watcher(() => {
+        notifications += 1;
+      });
+
+      expect(value.get()).toBe(2);
+      watcher.watch(value);
+      watcher.unwatch(value);
+      source.set(3);
+      expect(notifications).toBe(0);
+      expect(value.get()).toBe(6);
+      watcher.watch(value);
+      source.set(4);
+      expect(notifications).toBe(1);
+      expect(watcher.getPending()).toEqual([value]);
+      expect(value.get()).toBe(8);
+      watcher.unwatch(value);
+    });
+
+    it("coalesces batched writes while allowing intermediate reads", () => {
+      const source = new Signal.State(0);
+      const value = new Signal.Computed(() => source.get() * 2);
+      const pending: Array<readonly unknown[]> = [];
+      const watcher = new Signal.subtle.Watcher(() => {
+        pending.push(watcher.getPending());
+      });
+
+      expect(value.get()).toBe(0);
+      watcher.watch(value);
+      batch(() => {
+        source.set(1);
+        expect(value.get()).toBe(2);
+        source.set(2);
+        expect(pending).toHaveLength(0);
+      });
+      expect(pending).toHaveLength(1);
+      expect(pending[0]).toEqual([value]);
+      expect(value.get()).toBe(4);
+      expect(watcher.getPending()).toEqual([]);
+      watcher.unwatch(value);
+    });
+
+    it("preserves pending order when an unwatched hook reattaches and writes", () => {
+      const a = new Signal.State(0);
+      const b = new Signal.State(0);
+      const during: Array<readonly unknown[]> = [];
+      const notifications: Array<readonly unknown[]> = [];
+      let reattach: () => void = () => undefined;
+      const first = new Signal.Computed(() => a.get(), {
+        [Signal.subtle.unwatched]: () => reattach(),
+      });
+      const second = new Signal.Computed(() => b.get());
+      const watcher = new Signal.subtle.Watcher(() => {
+        notifications.push(watcher.getPending());
+      });
+
+      reattach = () => {
+        reattach = () => undefined;
+        during.push(watcher.getPending());
+        watcher.watch(first);
+        a.set(2);
+      };
+
+      first.get();
+      second.get();
+      watcher.watch(first, second);
+      a.set(1);
+      b.set(1);
+      expect(watcher.getPending()).toEqual([first, second]);
+      expect(notifications).toEqual([[first]]);
+      watcher.watch();
+      watcher.unwatch(first);
+      expect(during).toEqual([[second]]);
+      expect(notifications).toEqual([[first], [second, first]]);
+      expect(watcher.getPending()).toEqual([second, first]);
+      expect(first.get()).toBe(2);
+      expect(second.get()).toBe(1);
+      expect(watcher.getPending()).toEqual([]);
+      watcher.watch();
+      a.set(3);
+      expect(notifications).toEqual([[first], [second, first], [first]]);
+      expect(watcher.getPending()).toEqual([first]);
+      expect(first.get()).toBe(3);
+      watcher.unwatch(first, second);
+    });
+
+    it("restores historical pending order when a terminal capture becomes stale", () => {
+      const a = new Signal.State(0);
+      const b = new Signal.State(0);
+      const first = new Signal.Computed(() => a.get());
+      const second = new Signal.Computed(() => b.get());
+      const watcher = new Signal.subtle.Watcher(() => undefined);
+
+      first.get();
+      second.get();
+      watcher.watch(first, second);
+      a.set(1);
+      expect(first.get()).toBe(1);
+      b.set(1);
+      expect(watcher.getPending()).toEqual([second]);
+      expect(__internal.readForTerminalCapture(first, () => true)).toBe(1);
+      expect(watcher.getPending()).toEqual([second]);
+      expect(__internal.readForTerminalCapture(first, () => false)).toBe(1);
+      expect(watcher.getPending()).toEqual([first, second]);
+      watcher.unwatch(first, second);
+    });
+
+    it("marks overlapping computed sources before the first batched callback", () => {
+      const a = new Signal.State(0);
+      const b = new Signal.State(0);
+      const first = new Signal.Computed(() => a.get() + b.get());
+      const second = new Signal.Computed(() => b.get() - a.get());
+      const pending: Array<readonly unknown[]> = [];
+      const watcher = new Signal.subtle.Watcher(() => {
+        pending.push(watcher.getPending());
+      });
+
+      first.get();
+      second.get();
+      watcher.watch(first, second);
+      batch(() => {
+        a.set(1);
+        b.set(2);
+        a.set(3);
+        expect(pending).toHaveLength(0);
+      });
+      expect(pending).toHaveLength(1);
+      expect(pending[0]).toEqual([first, second]);
+      expect(first.get()).toBe(5);
+      expect(second.get()).toBe(-1);
+      expect(watcher.getPending()).toEqual([]);
+      watcher.unwatch(first, second);
     });
 
     it("validates every watch argument before attaching any source", () => {
