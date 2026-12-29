@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, jest } from "bun:test";
 import { Fault, onFault } from "../../src/fault.ts";
-import { watch } from "../../src/reactive.ts";
+import { subscribe, watch } from "../../src/reactive.ts";
 import { createGraph } from "../../src/contract/index.ts";
 import { snapshot } from "../../src/realm.ts";
+import { preparePassiveTransferClaim } from "../../src/index.ts";
 import {
   affects,
   defineContract,
@@ -154,6 +155,166 @@ describe("query stores and freshness", () => {
     expect(long.status.get()).toBe("stale");
     expect(backend.calls).toHaveLength(1);
     graph.dispose();
+  });
+
+  it("arms the first finite deadline when a ready callback adds a caller", async () => {
+    const backend = testBackend();
+    const query = userQuery(backend);
+    const graph = createGraph({
+      contract: defineContract({ namespace: "operations", operations: { query } }),
+    });
+    const input = { id: "joined" };
+    const original = graph.api.query(input);
+    const ready = original.ready;
+    const joined: ReturnType<typeof graph.api.query>[] = [];
+    const stop = subscribe(original.status, (status) => {
+      if (status === "ready" && joined.length === 0)
+        joined.push(graph.api.query(input, { revalidateAfterMs: 5 }));
+    });
+
+    backend.resolve(backend.calls[0]!, input);
+    await ready;
+    expect(joined).toHaveLength(1);
+    expect(joined[0]!.status.get()).toBe("ready");
+    jest.advanceTimersByTime(5);
+    expect(joined[0]!.status.get()).toBe("stale");
+    expect(original.status.get()).toBe("ready");
+    expect(backend.calls).toHaveLength(1);
+    stop();
+    graph.dispose();
+  });
+
+  it("preserves a finite deadline when a held caller rejoins after idle collection", async () => {
+    const backend = testBackend();
+    const query = userQuery(backend);
+    const graph = createGraph({
+      contract: defineContract({ namespace: "operations", operations: { query } }),
+      idleMs: 20,
+    });
+    const input = { id: "rejoined" };
+    const finite = graph.api.query(input, { revalidateAfterMs: 5 });
+    const ready = finite.ready;
+
+    backend.resolve(backend.calls[0]!, input);
+    await ready;
+    const stop = watch(finite.value, () => undefined);
+
+    stop();
+    await flush();
+    jest.advanceTimersByTime(21);
+    expect(finite.value.get()).toBeUndefined();
+
+    const unlimited = graph.api.query(input);
+    const rejoined = finite.ready;
+
+    backend.resolve(backend.calls[1]!, input);
+    await rejoined;
+    expect(finite.status.get()).toBe("ready");
+    jest.advanceTimersByTime(5);
+    expect(finite.status.get()).toBe("stale");
+    expect(unlimited.status.get()).toBe("ready");
+    expect(backend.calls).toHaveLength(2);
+    graph.dispose();
+  });
+
+  it("refreshes a stale query on value activation without a finite deadline", async () => {
+    const backend = testBackend();
+    const query = userQuery(backend);
+    const invalidate = createMutation({
+      name: "users.invalidate",
+      affects: [affects(query, { select: (input: { id: string }) => input })],
+      run: async (_input: { id: string }) => undefined,
+    });
+    const graph = createGraph({
+      contract: defineContract({ namespace: "operations", operations: { query, invalidate } }),
+    });
+    const input = { id: "invalidated" };
+    const result = graph.api.query(input);
+    const ready = result.ready;
+
+    backend.resolve(backend.calls[0]!, input);
+    await ready;
+    await graph.api.invalidate(input);
+    expect(result.status.get()).toBe("stale");
+    expect(backend.calls).toHaveLength(1);
+    const stop = watch(result.value, () => undefined);
+
+    jest.advanceTimersByTime(1);
+    expect(backend.calls).toHaveLength(2);
+    const refreshed = result.ready;
+
+    backend.resolve(backend.calls[1]!, { id: "refreshed" });
+    expect(await refreshed).toStrictEqual({ id: "refreshed" });
+    stop();
+    graph.dispose();
+  });
+
+  it("discards a passive finite claim without fetching or preventing a later finite deadline", async () => {
+    const backend = testBackend();
+    const query = userQuery(backend);
+    const graph = createGraph({
+      contract: defineContract({ namespace: "operations", operations: { query } }),
+    });
+    const input = { id: "passive-window" };
+    const unlimited = graph.api.query(input);
+    const ready = unlimited.ready;
+
+    backend.resolve(backend.calls[0]!, input);
+    await ready;
+    const finite = graph.api.query(input, { revalidateAfterMs: 5 });
+    const claim = preparePassiveTransferClaim(graph, graph.api.query, input, {
+      revalidateAfterMs: 10,
+    });
+
+    expect(backend.calls).toHaveLength(1);
+    claim.discard();
+    claim.discard();
+    await claim.retired;
+    const stop = subscribe(unlimited.status, () => undefined);
+
+    expect(finite.value).toBe(unlimited.value);
+    expect(finite.status.get()).toBe("ready");
+    jest.advanceTimersByTime(5);
+    expect(finite.status.get()).toBe("stale");
+    expect(unlimited.status.get()).toBe("ready");
+    expect(backend.calls).toHaveLength(1);
+    stop();
+    graph.dispose();
+  });
+
+  it("keeps finite and unlimited windows distinct across reset and disposal", async () => {
+    const backend = testBackend();
+    const query = userQuery(backend);
+    const graph = createGraph({
+      contract: defineContract({ namespace: "operations", operations: { query } }),
+    });
+    const input = { id: "reset-windows" };
+    const finite = graph.api.query(input, { revalidateAfterMs: 5 });
+    const unlimited = graph.api.query(input);
+    const ready = finite.ready;
+
+    backend.resolve(backend.calls[0]!, input);
+    await ready;
+    const stop = watch(finite.value, () => undefined);
+    const reset = graph.reset();
+
+    await flush();
+    expect(backend.calls).toHaveLength(2);
+    backend.resolve(backend.calls[1]!, input);
+    await reset;
+    expect(finite.status.get()).toBe("ready");
+    expect(unlimited.status.get()).toBe("ready");
+
+    stop();
+    jest.advanceTimersByTime(5);
+    expect(finite.status.get()).toBe("stale");
+    expect(unlimited.status.get()).toBe("ready");
+    expect(backend.calls).toHaveLength(2);
+    graph.dispose();
+    graph.dispose();
+    jest.advanceTimersByTime(50);
+    expect(backend.calls).toHaveLength(2);
+    expect(() => finite.status.get()).toThrow();
   });
 
   it("treats omitted value identity options as no opinion", () => {

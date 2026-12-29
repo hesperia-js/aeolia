@@ -200,6 +200,8 @@ export interface StoreRuntime<T> {
   readonly streamStatusCell: WritableSignal<StreamStatus>;
   readonly streamStatus: Computed<StreamStatus>;
   callers: QueryCaller<T>[];
+  /** A finite window has been created for this runtime at least once. */
+  hasFiniteQueryWindow?: true;
   readonly requests: Set<QueryRequest>;
   readonly livenessStops: Unsubscribe[];
   readonly readStops: Unsubscribe[];
