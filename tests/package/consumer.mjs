@@ -22,11 +22,16 @@ import {
   isPositionedStoreCheckpointCurrent,
   observePositionedStoreCaptureState,
   prepareQueryProviderCall,
+  refreshPreparedQuery,
+  querySuccessToken,
+  trackQuerySuccess,
+  prepareMutationPrediction,
+  predictionEditReceipt,
   project,
   publishObservedQueryValue,
   queryStoreLifetime,
 } from "aeolia/contract";
-import { computed, subscribe as subscribeSignal } from "aeolia/reactive";
+import { batch, computed, subscribe as subscribeSignal } from "aeolia/reactive";
 import { testBackend } from "aeolia/testing";
 
 /**
@@ -157,7 +162,290 @@ async function verifyPositionedFeed() {
   }
 }
 
+/** @param {Array<() => unknown>} actions */
+async function cleanupPacked(actions) {
+  /** @type {unknown[]} */
+  const errors = [];
+
+  for (const action of actions) {
+    try {
+      await action();
+    } catch (cause) {
+      errors.push(cause);
+    }
+  }
+
+  return errors;
+}
+
+async function verifyPackedGraphOperations() {
+  const backend = testBackend();
+  /** @type {(input: string, options: import("aeolia").FetchOptions) => Promise<number | undefined>} */
+  const fetch = backend.respond("packed-graph-read");
+  const read = createQuery({ name: "packed-graph-read", key: (input) => input, fetch });
+  const effect = affects(read, {
+    select: /** @param {number} _input */ (_input) => "balance",
+    on: "invalidate",
+  });
+  const write = createMutation({
+    name: "packed-graph-write",
+    affects: [effect],
+    run: backend.perform("packed-graph-write"),
+  });
+  const graph = createGraph({
+    contract: { namespace: "packed-graph", operations: { read, write } },
+  });
+  const store = graph.api.read("balance");
+  const older = prepareQueryProviderCall(graph.api.read, ["balance"], []);
+  const newer = prepareQueryProviderCall(graph.api.read, ["balance"], []);
+  const equal = prepareQueryProviderCall(graph.api.read, ["balance"], []);
+  /** @type {(() => void) | undefined} */
+  let stop;
+  /** @type {unknown[]} */
+  let cleanupErrors = [];
+
+  try {
+    check(!store.available.get(), "An unfulfilled Query was present");
+    backend.resolve(backend.calls[0], undefined);
+    check(
+      (await store.ready) === undefined && store.available.get(),
+      "Committed undefined was absent",
+    );
+
+    let firstFinished = false;
+    const first = refreshPreparedQuery(older);
+
+    void first.promise.then(
+      () => {
+        firstFinished = true;
+      },
+      () => {
+        firstFinished = true;
+      },
+    );
+    const second = refreshPreparedQuery(newer);
+
+    void second.promise.catch(() => undefined);
+    check(backend.calls.length === 3 && backend.calls[1].aborted, "Refresh did not supersede");
+    backend.resolve(backend.calls[2], 4);
+    await second.promise;
+    check(!firstFinished && store.value.get() === 4, "Refresh followed a newer request");
+    backend.resolve(backend.calls[1], 99);
+    await first.promise;
+    check(store.value.get() === 4, "A superseded refresh overwrote the current value");
+
+    const token = querySuccessToken(store);
+
+    check(token !== undefined && !trackQuerySuccess(store), "Untracked Query pull was recorded");
+    let reads = 0;
+    const derived = computed(() => {
+      check(trackQuerySuccess(store), "Computed Query pull was not recorded");
+      return ++reads;
+    });
+    /** @type {(number | undefined)[]} */
+    const values = [];
+
+    stop = subscribe(store.value, (value) => values.push(value));
+    check(derived.get() === 1 && derived.get() === 1, "Saved Query calculation did not cache");
+    const third = refreshPreparedQuery(equal);
+
+    void third.promise.catch(() => undefined);
+    check(
+      querySuccessToken(third.store) === token && derived.get() === 1,
+      "Pending success changed the token",
+    );
+    backend.resolve(backend.calls[3], 4);
+    await third.promise;
+    check(querySuccessToken(store) !== token, "Equal success did not advance the token");
+    check(
+      derived.get() === 2 && derived.get() === 2,
+      "Equal success did not invalidate the saved pull",
+    );
+    check(JSON.stringify(values) === "[4]", "Equal success notified value subscribers");
+
+    equal.close();
+    await equal.retired;
+    let retiredRefused = false;
+
+    try {
+      querySuccessToken(third.store);
+    } catch (cause) {
+      if (!(cause instanceof TypeError)) throw cause;
+      retiredRefused = true;
+    }
+
+    check(
+      retiredRefused && querySuccessToken(store) !== undefined,
+      "A retired caller remained usable",
+    );
+
+    const prediction = prepareMutationPrediction(
+      effect,
+      "5",
+      /**
+       * @param {number | undefined} base
+       * @param {string} amount
+       */
+      (base, amount) => (base ?? 0) + Number(amount),
+    );
+    const failure = new Error("packed prediction rejected");
+    const mutation = prediction.issue(graph.api.write, 5);
+    const rejected = mutation.then(
+      () => false,
+      (cause) => cause === failure,
+    );
+
+    check(store.value.get() === 9, "Prediction did not land");
+    const receipt = predictionEditReceipt();
+
+    check(
+      prediction.replace(0n, "6", receipt) === "installed" &&
+        receipt.installed &&
+        store.value.get() === 10,
+      "Prediction revision did not install",
+    );
+    backend.reject(backend.calls[4], failure);
+    check(await rejected, "Prediction lost its mutation failure");
+    const late = predictionEditReceipt();
+
+    check(
+      prediction.replace(1n, "7", late) === "unavailable" &&
+        !late.installed &&
+        store.value.get() === 4,
+      "A retired prediction accepted a revision",
+    );
+  } finally {
+    cleanupErrors = await cleanupPacked([
+      () => stop?.(),
+      () => older.close(),
+      () => newer.close(),
+      () => equal.close(),
+      () => graph.dispose(),
+      () => {
+        for (const call of backend.pending("packed-graph-read")) backend.resolve(call, undefined);
+      },
+      () => {
+        for (const call of backend.pending("packed-graph-write")) backend.resolve(call, undefined);
+      },
+      () => Promise.all([older.retired, newer.retired, equal.retired, graph.retire()]),
+    ]);
+  }
+
+  if (cleanupErrors.length) throw cleanupErrors[0];
+}
+
+function verifyPackedBatch() {
+  const x = signal(1);
+  const y = signal(2);
+  const pair = computed(() => [x.get(), y.get()]);
+  /** @type {number[][]} */
+  const seen = [];
+  const stop = subscribeSignal(pair, (value) => seen.push(value));
+
+  try {
+    const result = batch(() => {
+      x.set(3);
+      check(JSON.stringify(pair.get()) === "[3,2]", "Batch hid an intermediate read");
+      batch(() => y.set(4));
+      check(JSON.stringify(pair.get()) === "[3,4]", "Nested batch hid an intermediate read");
+      check(JSON.stringify(seen) === "[[1,2]]", "Batch delivered before completion");
+      return 7;
+    });
+
+    check(result === 7 && JSON.stringify(seen) === "[[1,2],[3,4]]", "Batch lost final delivery");
+  } finally {
+    stop();
+  }
+}
+
+async function verifyPackedCollection() {
+  const backend = testBackend();
+  /** @type {(input: void, options: import("aeolia").FetchOptions) => Promise<number>} */
+  const fetch = backend.respond("packed-collection");
+  const read = createQuery({ name: "packed-collection", key: () => "same", fetch });
+  const graph = createGraph({
+    contract: { namespace: "packed-collection", operations: { read } },
+    idleMs: 0,
+  });
+  const store = graph.api.read(undefined);
+  const lifetime = queryStoreLifetime(store);
+  /** @type {PromiseWithResolvers<void>} */
+  const collected = Promise.withResolvers();
+  let stopValue = subscribe(store.value, () => undefined);
+  const stopLifetime = subscribe(lifetime.active, (active) => {
+    if (!active) collected.resolve(undefined);
+  });
+  /** @type {(() => void) | undefined} */
+  let stopNext;
+  /** @type {unknown[]} */
+  let cleanupErrors = [];
+
+  try {
+    backend.resolve(backend.calls[0], 4);
+    check((await store.ready) === 4, "The collection control lost its first response");
+    const token = querySuccessToken(store);
+    const saved = computed(() => trackQuerySuccess(store));
+
+    check(token !== undefined && saved.get() && saved.get(), "The saved pull was not established");
+    check(lifetime.isCurrent(), "The observed Store was collected");
+    stopValue();
+    stopValue = () => undefined;
+    await collected.promise;
+    check(!lifetime.isCurrent() && !lifetime.active.get(), "The idle Store remained current");
+    /** @param {() => unknown} readRetired */
+    function requireRetired(readRetired) {
+      let refused = false;
+
+      try {
+        readRetired();
+      } catch (cause) {
+        if (!(cause instanceof TypeError)) throw cause;
+        refused = true;
+      }
+
+      check(refused, "A collected Store still supplied a success token");
+    }
+
+    requireRetired(() => querySuccessToken(store));
+    requireRetired(() => saved.get());
+
+    const next = graph.api.read(undefined);
+
+    stopNext = subscribe(next.value, () => undefined);
+
+    check(backend.calls.length === 2, "Reacquisition did not start a new Query");
+    backend.resolve(backend.calls[1], 4);
+    check((await next.ready) === 4, "Reacquisition lost its response");
+    const nextToken = querySuccessToken(next);
+
+    check(
+      nextToken !== undefined &&
+        nextToken !== token &&
+        !lifetime.isCurrent() &&
+        !lifetime.active.get(),
+      "Reacquisition reused the collected identity",
+    );
+    requireRetired(() => querySuccessToken(store));
+  } finally {
+    cleanupErrors = await cleanupPacked([
+      () => stopValue(),
+      () => stopNext?.(),
+      () => stopLifetime(),
+      () => graph.dispose(),
+      () => {
+        for (const call of backend.pending("packed-collection")) backend.resolve(call, 4);
+      },
+      () => graph.retire(),
+    ]);
+  }
+
+  if (cleanupErrors.length) throw cleanupErrors[0];
+}
+
 export async function verifyConsumer() {
+  await verifyPackedCollection();
+  await verifyPackedGraphOperations();
+  verifyPackedBatch();
   const count = signal(2);
   const doubled = computed(() => count.get() * 2);
   /** @type {number[]} */
