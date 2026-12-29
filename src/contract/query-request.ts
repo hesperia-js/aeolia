@@ -538,6 +538,8 @@ function storeTimerSchedule<T>(runtime: StoreRuntime<T>, at: number) {
       ? at
       : undefined;
 
+  if (deadline === undefined && !runtime.hasFiniteQueryWindow) return;
+
   for (const caller of runtime.callers) {
     if (!Number.isFinite(caller.windowMs)) continue;
     const candidate = base + caller.windowMs;
