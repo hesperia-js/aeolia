@@ -431,6 +431,7 @@ function storePresentation(
   isPublished: () => boolean,
   selectStore?: () => StreamStore<unknown> | undefined,
   idleWriter?: Pick<Store<unknown>, "set" | "update">,
+  subscriptionScope = runtime.graph.__runtime.subscriptionScope,
 ) {
   const facets: PassiveFacet[] = [];
   const assertPublished = (): void => {
@@ -442,6 +443,9 @@ function storePresentation(
       graphId: runtime.graph.id,
       reportFault: (fault) => graphFault(runtime.graph.__runtime, fault),
     });
+
+    reactive.bindSubscriptionScope(target, subscriptionScope);
+
     reactive.onActualRead(target, () => {
       assertPublished();
 
@@ -487,6 +491,7 @@ function storePresentation(
         equals: () => false,
       });
 
+      reactive.bindSubscriptionScope(presentValue, subscriptionScope);
       return subscribeReadable(presentValue, (item) => {
         if (item !== STORE_ABSENT) observer(item);
       });
@@ -501,12 +506,14 @@ function dormantStreamView(
   isPublished: () => boolean,
   selectStore?: () => StreamStore<unknown> | undefined,
   idleWriter?: Pick<Store<unknown>, "set" | "update">,
+  subscriptionScope = runtime.graph.__runtime.subscriptionScope,
 ) {
   const { base, facet, registerFacet, facets } = storePresentation(
     runtime,
     isPublished,
     selectStore,
     idleWriter,
+    subscriptionScope,
   );
   const status = facet(runtime.streamStatus, (store) => store.status);
   const error = facet(runtime.error, (store) => store.error);
@@ -564,6 +571,7 @@ export function prepareScopedStreamClaim(
       isPublished,
       reservation.selectStore,
       reservation.idleWriter,
+      reservation.subscriptionScope,
     );
     const claim = Object.freeze({
       store,

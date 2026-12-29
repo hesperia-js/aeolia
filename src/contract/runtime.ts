@@ -74,6 +74,7 @@ export interface QueryRequest {
   outcome: Promise<QueryOutcome>;
   resolveOutcome: (outcome: QueryOutcome) => void;
   outcomeReported: boolean;
+  retainCommitted?: true;
   readonly callerAbortSignal?: AbortSignal;
   removeCallerAbort: () => void;
   removeRequestAbort?: () => void;
@@ -260,6 +261,7 @@ export interface GraphRuntimeState<C extends Contract> {
   stores: Map<string, StoreRuntime<unknown>>;
   /** Stream addresses are owned by their bindings and stay outside the raw key map. */
   readonly scopedStores: Set<StoreRuntime<unknown>>;
+  readonly subscriptionScope: { closed: boolean; readonly readables: Set<Readable<unknown>> };
   readonly declaredStores: Map<string, StoreDefinition<unknown>>;
   readonly faultObservers: Set<(fault: Fault) => void>;
   readonly activeControllers: Set<AbortController>;

@@ -117,6 +117,11 @@ test("the published entry point resolves to the built ESM artifact", async () =>
         "observePositionedStoreCaptureState",
         "prepareQueryProviderCall",
         "publishObservedQueryValue",
+        "predictionEditReceipt",
+        "prepareMutationPrediction",
+        "querySuccessToken",
+        "refreshPreparedQuery",
+        "trackQuerySuccess",
       ],
     ],
   ] as const) {
@@ -137,6 +142,7 @@ test("the published entry point resolves to the built ESM artifact", async () =>
   expect(Object.keys(reactivePackage).sort()).toEqual([
     "Signal",
     "afterPropagation",
+    "batch",
     "computed",
     "createObserver",
     "readableBrand",
@@ -169,6 +175,12 @@ test("the published entry point resolves to the built ESM artifact", async () =>
 
   state.set(3);
   expect(values).toEqual([6, 7]);
+  reactivePackage.batch(() => {
+    state.set(4);
+    factoryState.set(5);
+    expect(values).toEqual([6, 7]);
+  });
+  expect(values).toEqual([6, 7, 9]);
   stopValues();
 });
 

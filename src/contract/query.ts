@@ -1,3 +1,5 @@
+import { registerPullLease } from "../reactive/private-pull.ts";
+import { explicitFor, inProvider, rememberPrepared } from "./private-force.ts";
 import type {
   QueryDefinition,
   QueryProgressCohortEntry,
@@ -32,6 +34,7 @@ import {
   armStoreTimer,
   retainQueryProviderRetirement,
   startQuery,
+  startQueryRequest,
 } from "./query-request.ts";
 import {
   asWindow,
@@ -98,6 +101,21 @@ export function registerNativeQueryStore<T, P>(
     runtime: native,
     epoch: runtime.graph.__runtime.resetEpoch,
     lifecycle: runtime.lifecycle.peek(),
+  });
+  const issuedLease = queryRuntimeByStore.get(store)!;
+
+  registerPullLease(store, native, () => {
+    const state = native.graph.__runtime;
+
+    return (
+      caller.providerScope?.closed !== true &&
+      !state.disposed &&
+      !native.disposed &&
+      !native.dropped &&
+      state.stores.get(native.key) === native &&
+      state.resetEpoch === issuedLease.epoch &&
+      reactiveInternal.signalValue(native.lifecycle) === issuedLease.lifecycle
+    );
   });
   nativeTransferReadables.set(store.value, { ...ownership, facet: "value" });
   nativeTransferReadables.set(store.available, { ...ownership, facet: "available" });
@@ -201,9 +219,13 @@ export function prepareQueryProviderCall<I, T, P>(
   assertCurrent?: () => void,
   admitStore?: (identity: object) => void,
 ) {
-  return prepareQueryProviderWork((scope) =>
-    acquireQueryWithProgress(member, args, entries, assertCurrent, scope, admitStore),
+  const provider = prepareQueryProviderWork<QueryStore<T, P>>((scope): QueryStore<T, P> =>
+    inProvider(provider, scope, () =>
+      acquireQueryWithProgress(member, args, entries, assertCurrent, scope, admitStore),
+    ),
   );
+
+  return rememberPrepared(provider);
 }
 
 /** Retain the actual providers selected by one live or delivered Query caller. @internal */
@@ -494,11 +516,16 @@ export function queryStoreHasTransferBase(store: QueryStore<unknown, unknown>): 
   );
 }
 
-/** Write a Watch value only while its genuine Query Store and notification remain current. */
+/**
+ * Publish a current observation beneath any active predictions. Supplying the
+ * exact active execution lets an accepted observation take over its value.
+ * That request still settles normally, including progress, failure and freshness.
+ */
 export function publishObservedQueryValue<T, P>(
   store: QueryStore<T, P>,
   value: T,
   eligible: () => boolean,
+  execution?: object,
 ): false | ObservedQueryPublication {
   const entry = queryRuntimeByStore.get(store);
 
@@ -506,7 +533,21 @@ export function publishObservedQueryValue<T, P>(
   const { runtime } = entry;
   const state = runtime.graph.__runtime;
   const isCurrent = (): boolean => queryAcquisitionCurrent(entry) && runtime.keyedKind === "query";
-  const mayPublish = (): boolean => isCurrent() && eligible() && isCurrent();
+  const request = execution === undefined ? undefined : runtime.activeRequest;
+  const valid = (): boolean =>
+    isCurrent() &&
+    (execution === undefined ||
+      (request !== undefined &&
+        request.progressIdentity === execution &&
+        !request.controller.signal.aborted &&
+        !request.settled &&
+        !request.superseded &&
+        runtime.activeRequest === request &&
+        runtime.generation === request.generation &&
+        state.resetEpoch === request.resetEpoch &&
+        runtime.queryProgressAuthority?.current.execution === execution &&
+        runtime.queryProgressAuthority.current.status === "active"));
+  const mayPublish = (): boolean => valid() && eligible() && valid();
 
   if (!mayPublish()) return false;
   reactiveInternal.assertWritesAllowed(runtime.committed);
@@ -521,6 +562,7 @@ export function publishObservedQueryValue<T, P>(
     reactiveInternal.batch(() => {
       runtime.dropped = false;
       write.publish();
+      if (request) request.retainCommitted = true;
       finishCommittedPublication(runtime);
     });
   } finally {
@@ -675,6 +717,15 @@ export function revalidateQuery<T>(
   caller: QueryCaller<T>,
   options?: { readonly abortSignal?: AbortSignal },
 ): Promise<void> {
+  return revalidateInScope(runtime, caller, options);
+}
+
+function revalidateInScope<T>(
+  runtime: StoreRuntime<T>,
+  caller: QueryCaller<T>,
+  options?: { readonly abortSignal?: AbortSignal },
+  admission?: Parameters<typeof startQuery>[5],
+): Promise<void> {
   assertStoreOpen(runtime);
   if (caller.providerScope?.closed) throw new AbortError("The Query caller has retired.");
 
@@ -684,9 +735,18 @@ export function revalidateQuery<T>(
   assertStoreOpen(runtime);
   const abortSignal = options?.abortSignal ?? caller.abortSignal;
 
+  admission?.assertCurrent();
   assertStoreOpen(runtime);
   nextGeneration(runtime.generation);
   addCaller(runtime, caller);
+
+  if (admission) {
+    const request = startQueryRequest(runtime, caller, true, abortSignal, false, admission);
+
+    if (!request) throw new AbortError("Forced Query acquisition lost admission.");
+    return request.promise;
+  }
+
   return startQuery(runtime, caller, true, abortSignal);
 }
 
@@ -823,7 +883,11 @@ export function makeQueryStore<T, P = never>(
             admitted: progressCall.admitted,
           };
 
-    if (queryIsStale(caller))
+    const explicit = explicitFor(providerScope);
+
+    if (explicit !== undefined && admission !== undefined)
+      explicit.promise = revalidateInScope(runtime, caller, explicit.options, admission);
+    else if (queryIsStale(caller))
       void startQuery(runtime, caller, false, caller.abortSignal, runtime.failing, admission);
     else {
       admission?.assertCurrent();

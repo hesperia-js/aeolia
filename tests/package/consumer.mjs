@@ -318,19 +318,19 @@ export async function verifyConsumer() {
     },
   });
   const unrelated = createStream({ name: "other-stream", key: stream.key, open: stream.open });
-  let pageFetches = 0;
+  let batchFetches = 0;
   /** @type {import("aeolia").QueryDefinition<string, number, string>} */
-  const pageQuery = createQuery({
-    name: "packed-page-query",
+  const batchQuery = createQuery({
+    name: "packed-batch-query",
     key: (id) => `stream/${id}`,
     fetch: async () => {
-      pageFetches++;
+      batchFetches++;
       return 99;
     },
   });
   const contract = defineContract({
     namespace: "packed-stream-scope",
-    operations: { stream, unrelated, pageQuery },
+    operations: { stream, unrelated, batchQuery },
   });
   const streamGraph = createGraph({ contract });
   const foreignGraph = createGraph({ contract });
@@ -496,33 +496,33 @@ export async function verifyConsumer() {
     }
 
     const server = createStreamScope(streamGraph);
-    const browser = createStreamScope(foreignGraph);
+    const destination = createStreamScope(foreignGraph);
     const callsBefore = openings.length;
 
     try {
       const sender = server.bind(stream, streamGraph.api.stream);
-      const receiver = browser.bind(stream, foreignGraph.api.stream);
+      const receiver = destination.bind(stream, foreignGraph.api.stream);
       const sentArchive = server.bind(unrelated, streamGraph.api.unrelated);
-      const receivedArchive = browser.bind(unrelated, foreignGraph.api.unrelated);
-      const session = sender.prepare("page");
-      const archived = sentArchive.prepare("page");
-      const local = receivedArchive.prepare("page");
-      const ordinary = streamGraph.api.pageQuery("page", { initial: 17 });
+      const receivedArchive = destination.bind(unrelated, foreignGraph.api.unrelated);
+      const session = sender.prepare("batch");
+      const archived = sentArchive.prepare("batch");
+      const local = receivedArchive.prepare("batch");
+      const ordinary = streamGraph.api.batchQuery("batch", { initial: 17 });
 
       archived.store.set(31);
       local.store.set(undefined);
-      check(local.store.available.get(), "Missing the browser's committed undefined");
-      check(ordinary.value.get() === 17, "Missing the ordinary page Query");
+      check(local.store.available.get(), "Missing the receiver's committed undefined");
+      check(ordinary.value.get() === 17, "Missing the ordinary batch Query");
       const keysBefore = streamKeys;
       const source = session.store.value;
       /** @type {import("aeolia").RequiredTransferCodec} */
       const codec = {
         encodeValue(value) {
-          if (typeof value !== "number") throw new Error("Expected a numeric page value");
+          if (typeof value !== "number") throw new Error("Expected a numeric batch value");
           return value;
         },
         decodeValue(value) {
-          if (value === 31) throw new Error("Decoded a Channel value superseded in the browser");
+          if (value === 31) throw new Error("Decoded a Stream value superseded in the receiver");
           return value;
         },
         encodeFailure() {
@@ -544,12 +544,12 @@ export async function verifyConsumer() {
           })),
           streamBindings: [
             { reference: "inbox", binding: sender },
-            { reference: "archive", binding: sentArchive, keys: ["stream/page", "stream/empty"] },
+            { reference: "archive", binding: sentArchive, keys: ["stream/batch", "stream/empty"] },
           ],
           codec,
         });
       const stale = captureSender();
-      const temporary = sender.prepareAdoption("stream/page");
+      const temporary = sender.prepareAdoption("stream/batch");
 
       temporary.discard();
       await temporary.retired;
@@ -559,36 +559,39 @@ export async function verifyConsumer() {
       const capture = captureSender();
       const sent = capture.seal();
 
-      if (!sent) throw new Error("The page Stream capture became stale");
+      if (!sent) throw new Error("The batch Stream capture became stale");
       sent.publish();
       sent.notifications.deliver();
       /** @type {import("aeolia").EncodedRequiredTransfer} */
       const image = JSON.parse(JSON.stringify(capture.image));
 
-      if (!image.scopedStreams) throw new Error("Missing the page's scoped Streams");
+      if (!image.scopedStreams) throw new Error("Missing the batch's scoped Streams");
       const row = image.scopedStreams.find(({ address }) => address.reference === "inbox");
       const archive = image.scopedStreams.find(
-        ({ address }) => address.reference === "archive" && address.key === "stream/page",
+        ({ address }) => address.reference === "archive" && address.key === "stream/batch",
       );
       const empty = image.scopedStreams.find(
         ({ address }) => address.reference === "archive" && address.key === "stream/empty",
       );
       const [query] = image.stores;
 
-      if (!row || !archive || !empty) throw new Error("Missing a selected Channel address");
-      check(image.version === 3 && row.address.key === "stream/page", "Wrong scoped page address");
+      if (!row || !archive || !empty) throw new Error("Missing a selected Stream address");
+      check(
+        image.version === 3 && row.address.key === "stream/batch",
+        "Wrong scoped batch address",
+      );
       check(
         archive.hasValue && archive.value === 31 && empty.hasValue === false,
-        "Lost a selected Channel address",
+        "Lost a selected Stream address",
       );
       check(query.kind === "query" && query.key === row.address.key, "Lost the ordinary Query");
       let claim;
       let localClaim;
       let idle;
-      const page = preparePassiveTransferClaim(
+      const batch = preparePassiveTransferClaim(
         foreignGraph,
-        foreignGraph.api.pageQuery,
-        "page",
+        foreignGraph.api.batchQuery,
+        "batch",
         undefined,
         { scopedProvider: true },
       );
@@ -600,7 +603,7 @@ export async function verifyConsumer() {
         const restore = prepareRequiredTransferAdoption(image, {
           graphs: [foreignGraph],
           sources: [
-            { slot: query.slot, claim: page },
+            { slot: query.slot, claim: batch },
             { slot: empty.slot, claim: idle },
             { slot: archive.slot, claim: localClaim },
             { slot: row.slot, claim },
@@ -615,37 +618,46 @@ export async function verifyConsumer() {
         });
         const restored = restore.seal();
 
-        if (!restored) throw new Error("The browser Stream reservation became stale");
+        if (!restored) throw new Error("The destination Stream reservation became stale");
         restored.publish();
 
         try {
-          check(page.store.value.get() === 17, "The ordinary Query did not publish with its page");
-          check(claim.store.value.get() === 23, "The inbox did not publish with its page");
+          check(
+            batch.store.value.get() === 17,
+            "The ordinary Query did not publish with the batch",
+          );
+          check(claim.store.value.get() === 23, "The inbox did not publish with the batch");
           check(
             localClaim.store.available.get() && localClaim.store.value.get() === undefined,
             "The archive lost its local undefined",
           );
-          check(!idle.store.available.get(), "The unopened Channel acquired a value");
+          check(!idle.store.available.get(), "The unopened Stream acquired a value");
         } finally {
           restored.notifications.deliver();
         }
 
         await restore.retired;
-        check((await page.store.ready) === 17 && pageFetches === 0, "The restored Query refetched");
+        check(
+          (await batch.store.ready) === 17 && batchFetches === 0,
+          "The restored Query refetched",
+        );
         check(
           claim.store.value.get() === 23 && streamKeys === keysBefore,
           "Passive Stream replayed its key",
         );
-        const resumed = receiver.prepare("page");
+        const resumed = receiver.prepare("batch");
 
-        check(resumed.store.value.get() === 23, "The first browser session lost the saved value");
+        check(
+          resumed.store.value.get() === 23,
+          "The first destination session lost the saved value",
+        );
         resumed.close();
         await resumed.retired;
         check(
-          !receiver.prepare("page").store.available.get(),
+          !receiver.prepare("batch").store.available.get(),
           "A later session reused the saved value",
         );
-        check(openings.length === callsBefore, "Page restore opened a connection");
+        check(openings.length === callsBefore, "Passive transfer opened a connection");
 
         const live = receivedArchive.prepare("empty");
 
@@ -653,13 +665,13 @@ export async function verifyConsumer() {
         const opening = openings[callsBefore];
 
         if (openings.length !== callsBefore + 1 || !opening?.message)
-          throw new Error("Expected exactly one opening for the empty Channel");
+          throw new Error("Expected exactly one opening for the empty Stream");
 
         /** @type {PromiseWithResolvers<never>} */
         const deadline = Promise.withResolvers();
         let waitingFor = "the first message";
         const timer = setTimeout(() => {
-          deadline.reject(new Error(`The restored Channel timed out waiting for ${waitingFor}`));
+          deadline.reject(new Error(`The restored Stream timed out waiting for ${waitingFor}`));
         }, 5_000);
 
         try {
@@ -667,7 +679,7 @@ export async function verifyConsumer() {
           await Promise.race([
             opening.reading.promise,
             live.detached.then(({ reason }) => {
-              throw new Error("The restored Channel stopped before reading again", {
+              throw new Error("The restored Stream stopped before reading again", {
                 cause: reason,
               });
             }),
@@ -677,13 +689,13 @@ export async function verifyConsumer() {
             live.store.value.get() === 41 &&
               idle.store.available.get() &&
               idle.store.value.get() === 41,
-            "The first message missed the restored Channel",
+            "The first message missed the restored Stream",
           );
           waitingFor = "iterator return";
           live.close();
           check(
             await Promise.race([opening.closing.promise, deadline.promise]),
-            "The restored Channel lost its iterator receiver",
+            "The restored Stream lost its iterator receiver",
           );
           waitingFor = "retirement";
           releaseOpenings(callsBefore);
@@ -693,24 +705,24 @@ export async function verifyConsumer() {
           releaseOpenings(callsBefore);
         }
 
-        check(opening.returns === 1, "The restored Channel did not close exactly once");
+        check(opening.returns === 1, "The restored Stream did not close exactly once");
         check(
           local.isCurrent() &&
             local.store.available.get() &&
             local.store.value.get() === undefined &&
-            page.store.value.get() === 17 &&
-            pageFetches === 0,
-          "Closing the restored Channel displaced a sibling",
+            batch.store.value.get() === 17 &&
+            batchFetches === 0,
+          "Closing the restored Stream displaced a sibling",
         );
       } finally {
-        page.provider.close();
-        page.discard();
+        batch.provider.close();
+        batch.discard();
         idle?.discard();
         localClaim?.discard();
         claim?.discard();
         await Promise.all([
-          page.provider.retired,
-          page.retired,
+          batch.provider.retired,
+          batch.retired,
           idle?.retired,
           localClaim?.retired,
           claim?.retired,
@@ -718,7 +730,7 @@ export async function verifyConsumer() {
       }
     } finally {
       releaseOpenings(callsBefore);
-      await Promise.all([server.retire(), browser.retire()]);
+      await Promise.all([server.retire(), destination.retire()]);
     }
   } finally {
     stopSuccessor?.();

@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { jest, test } from "bun:test";
+import { __internal as internal } from "../../src/reactive.ts";
+import { testBackend } from "../../src/testing.ts";
 import { createStreamScope, prepareQueryProviderCall } from "../../src/contract/index.ts";
 import { preparePassiveQueryProviderCall } from "../../src/contract/passive-query.ts";
 import { queryStoreHasTransferBase } from "../../src/contract/query.ts";
@@ -221,6 +223,158 @@ test("scoped transfer rejects stale claims and keeps local values", async () => 
   }
 });
 
+test("only an unclaimed Stream accepts a transferred sample and its cached result", async () => {
+  const backend = testBackend();
+  const stream = createStream({
+    name: "sensor",
+    key: () => "inlet",
+    open: backend.stream<void, number | undefined>("sensor"),
+  });
+  const contract = defineContract({ namespace: "sensors", operations: { stream } });
+  const sender = createGraph({ contract });
+  const source = createStreamScope(sender).bind(stream, sender.api.stream);
+  const decoded: unknown[] = [];
+  const codec: RequiredTransferCodec = {
+    encodeValue: (value) => Number(value),
+    decodeValue(value) {
+      decoded.push(value);
+      return value;
+    },
+    encodeFailure() {
+      throw new Error("Unexpected failure");
+    },
+    decodeFailure() {
+      throw new Error("Unexpected failure");
+    },
+  };
+
+  try {
+    const sample = source.prepare(undefined);
+
+    sample.store.set(8);
+    const offset = computed(() => {
+      if (!sample.store.available.get()) return "waiting";
+      const value = sample.store.value.get();
+
+      return value === undefined ? "missing" : value + 1;
+    });
+
+    assert.equal(offset.get(), 9);
+    const capture = prepareRequiredTransferCapture({
+      graphs: [sender],
+      roots: [{ source: offset, construction: captureReactiveConstruction(offset) }],
+      streamBindings: [{ binding: source, reference: "sensor" }],
+      codec,
+    });
+    const commit = capture.seal()!;
+
+    commit.publish();
+    commit.notifications.deliver();
+    const row = capture.image.scopedStreams![0]!;
+    const derived = capture.sources.find((entry) => entry.readable === offset)!;
+
+    for (const state of ["unclaimed", "prepared", "committed", "active"]) {
+      const graph = createGraph({ contract });
+      const receivingScope = createStreamScope(graph);
+      const binding = receivingScope.bind(stream, graph.api.stream);
+      const local = state === "unclaimed" ? undefined : binding.prepare(undefined);
+
+      if (state === "committed") local!.store.set(undefined);
+      if (state === "active") local!.activate();
+      const values: (number | undefined)[] = [];
+      const delivered = Promise.withResolvers<void>();
+      const stop =
+        local &&
+        subscribe(local.store, (value) => {
+          values.push(value);
+          if (value === 12) delivered.resolve();
+        });
+      const claim = binding.prepareAdoption(row.address.key);
+
+      try {
+        const result = computed(() => {
+          if (!claim.store.available.get()) return "waiting";
+          const value = claim.store.value.get();
+
+          return value === undefined ? "missing" : value + 1;
+        });
+
+        decoded.length = 0;
+        const prepared = prepareRequiredTransferAdoption(capture.image, {
+          graphs: [graph],
+          sources: [{ slot: row.slot, claim }],
+          streamBindings: [{ binding, reference: "sensor" }],
+          reactive: [
+            {
+              slot: derived.slot,
+              target: result,
+              construction: captureReactiveConstruction(result),
+            },
+          ],
+          mappedStateWrites: [],
+          codec,
+        });
+        const cut = prepared.seal()!;
+
+        cut.publish();
+        cut.notifications.deliver();
+        await prepared.retired;
+        assert.equal(backend.calls.length, state === "active" ? 1 : 0);
+        assert.deepEqual(values, state === "committed" ? [undefined] : []);
+
+        if (state === "unclaimed") {
+          assert.equal(claim.store.available.get(), true);
+          assert.equal(claim.store.value.get(), 8);
+          assert.equal(result.get(), 9);
+          assert.ok(decoded.includes(8));
+          const seen: unknown[] = [];
+          const stopValue = subscribe(claim.store, (value) => seen.push(value));
+          const stopStatus = subscribe(claim.store.status, (status) => seen.push(status));
+
+          try {
+            assert.equal(seen[0], 8);
+            assert.equal(internal.isLive(claim.store.status), true);
+            assert.equal(internal.isLive(claim.store.value), true);
+            const before = seen.slice();
+
+            await receivingScope.retire();
+            assert.deepEqual(seen, before);
+            assert.equal(internal.isLive(claim.store.status), false);
+            assert.equal(internal.isLive(claim.store.value), false);
+          } finally {
+            stopValue();
+            stopStatus();
+          }
+
+          continue;
+        }
+
+        assert.deepEqual(decoded, []);
+        assert.equal(claim.store.available.get(), state === "committed");
+        assert.equal(claim.store.value.get(), undefined);
+        assert.equal(result.get(), state === "committed" ? "missing" : "waiting");
+        assert.equal(local!.isCurrent(), true);
+
+        if (state === "active") {
+          backend.emit("sensor", 12);
+          await delivered.promise;
+          assert.deepEqual(values, [12]);
+          assert.equal(claim.store.value.get(), 12);
+          assert.equal(result.get(), 13);
+          assert.equal(backend.calls.length, 1);
+        }
+      } finally {
+        stop?.();
+        claim.discard();
+        await claim.retired;
+        await graph.retire();
+      }
+    }
+  } finally {
+    await sender.retire();
+  }
+});
+
 test("distinct bindings share a key and keep committed undefined", async () => {
   let keys = 0;
   let opens = 0;
@@ -252,7 +406,7 @@ test("distinct bindings share a key and keep committed undefined", async () => {
     };
   };
   const server = makeReplica();
-  const browser = makeReplica();
+  const replica = makeReplica();
   const foreign = makeReplica();
   const decoded: unknown[] = [];
   const codec: RequiredTransferCodec = {
@@ -317,11 +471,11 @@ test("distinct bindings share a key and keep committed undefined", async () => {
     assert.equal(b.address.key, a.address.key);
     assert.equal(a.valueRevision, 2);
     assert.equal(b.valueRevision, 1);
-    const local = browser.support.prepare(undefined);
+    const local = replica.support.prepare(undefined);
 
     local.store.set(undefined);
-    const left = browser.support.prepareAdoption(a.address.key);
-    const right = browser.sales.prepareAdoption(b.address.key);
+    const left = replica.support.prepareAdoption(a.address.key);
+    const right = replica.sales.prepareAdoption(b.address.key);
     const sibling = foreign.sales.prepareAdoption(b.address.key);
     const count = computed(() => (left.store.value.get() ?? 0) + (right.store.value.get() ?? 0));
     let runs = 0;
@@ -330,8 +484,8 @@ test("distinct bindings share a key and keep committed undefined", async () => {
       return count.get() * 2;
     });
     const options: RequiredTransferAdoptionOptions = {
-      graphs: [browser.graph],
-      streamBindings: browser.streamBindings,
+      graphs: [replica.graph],
+      streamBindings: replica.streamBindings,
       sources: [
         { slot: a.slot, claim: left },
         { slot: b.slot, claim: right },
@@ -405,14 +559,14 @@ test("distinct bindings share a key and keep committed undefined", async () => {
     await publication.retired;
     assert.equal(keys, 3);
     assert.equal(opens, 0);
-    const first = browser.sales.prepare(undefined);
+    const first = replica.sales.prepare(undefined);
 
     assert.equal(first.store.value.get(), 8);
     first.store.set(9);
     assert.equal(shown.get(), 18);
     assert.equal(opens, 0);
   } finally {
-    await Promise.all([server.graph.retire(), browser.graph.retire(), foreign.graph.retire()]);
+    await Promise.all([server.graph.retire(), replica.graph.retire(), foreign.graph.retire()]);
   }
 });
 
@@ -543,7 +697,7 @@ test("keeps an adopted Query derivation cold on the first status read and follow
   });
   const contract = defineContract({ namespace: "query-status", operations: { query } });
   const server = createGraph({ contract });
-  const browser = createGraph({ contract });
+  const replica = createGraph({ contract });
   const codec: RequiredTransferCodec = {
     encodeValue(value) {
       if (value === undefined) return { absentRepresentation: true };
@@ -577,8 +731,8 @@ test("keeps an adopted Query derivation cold on the first status read and follow
     sent.notifications.deliver();
     const image: EncodedRequiredTransfer = JSON.parse(JSON.stringify(capture.image));
     const claim = preparePassiveTransferClaim<void, number, never>(
-      browser,
-      browser.api.query,
+      replica,
+      replica.api.query,
       undefined,
     );
     let reads = 0;
@@ -592,7 +746,7 @@ test("keeps an adopted Query derivation cold on the first status read and follow
     assert.equal(image.callers.length, 1);
     assert.equal(image.stores.length, 1);
     const adoption = prepareRequiredTransferAdoption(image, {
-      graphs: [browser],
+      graphs: [replica],
       codec,
       sources: [...image.stores, ...image.callers].map(({ slot }) => ({ slot, claim })),
       reactive: [
@@ -627,7 +781,7 @@ test("keeps an adopted Query derivation cold on the first status read and follow
     assert.equal(reads, 2);
   } finally {
     next.resolve(8);
-    browser.dispose();
+    replica.dispose();
     server.dispose();
   }
 });
@@ -730,7 +884,7 @@ test("adopts required query caches with local precedence and ordered publication
         .map((row) => [row.slot, row.readable]),
     );
 
-    async function receiver(browserWins: boolean) {
+    async function receiver(localWins: boolean) {
       const graph = createGraph({ contract });
       const privateClaim = preparePassiveTransferClaim<void, number, never>(
         graph,
@@ -740,17 +894,15 @@ test("adopts required query caches with local precedence and ordered publication
           initial: 3,
         },
       );
-      const browserStore = browserWins
-        ? graph.api.transferable(undefined, { initial: 60 })
-        : undefined;
+      const localStore = localWins ? graph.api.transferable(undefined, { initial: 60 }) : undefined;
       const baseClaim = preparePassiveTransferClaim<void, number, never>(
         graph,
         graph.api.transferable,
         undefined,
       );
       const localState = signal(0);
-      const mappedPage = signal("browser-old");
-      const page = { root: "old" };
+      const mappedState = signal("previous");
+      const journal = { revision: "old" };
       let evaluations = 0;
       const view = computed(() => {
         evaluations++;
@@ -780,12 +932,12 @@ test("adopts required query caches with local precedence and ordered publication
         [serverUndefined, undef],
       ]);
       const observations: [number, string][] = [];
-      const stop = subscribe(mappedPage, (value) => {
-        if (value === "new") observations.push([view.get(), page.root]);
+      const stop = subscribe(mappedState, (value) => {
+        if (value === "new") observations.push([view.get(), journal.revision]);
       });
 
       try {
-        if (browserWins) localState.set(9);
+        if (localWins) localState.set(9);
         const claims = new Map(
           image.stores.map((row) => [row.slot, row.key === "private" ? privateClaim : baseClaim]),
         );
@@ -822,8 +974,8 @@ test("adopts required query caches with local precedence and ordered publication
           reactive: mappings,
           mappedStateWrites: [
             {
-              target: mappedPage,
-              construction: captureReactiveConstruction(mappedPage),
+              target: mappedState,
+              construction: captureReactiveConstruction(mappedState),
               value: "new",
             },
           ],
@@ -845,7 +997,7 @@ test("adopts required query caches with local precedence and ordered publication
           /cache mapping/,
         );
         assert.equal(unexpectedDecodes, 0);
-        assert.equal(mappedPage.get(), "browser-old");
+        assert.equal(mappedState.get(), "previous");
         assert.throws(() => privateClaim.store.value.get(), /dormant/);
         assert.throws(
           () =>
@@ -854,14 +1006,14 @@ test("adopts required query caches with local precedence and ordered publication
               codec: {
                 ...codec,
                 decodeValue(value, witness) {
-                  mappedPage.set("browser-old");
+                  mappedState.set("previous");
                   return codec.decodeValue(value, witness);
                 },
               },
             }),
           /receiver changed during codec preparation/,
         );
-        assert.equal(mappedPage.get(), "browser-old");
+        assert.equal(mappedState.get(), "previous");
         assert.deepEqual(observations, []);
         const prepared = prepareRequiredTransferAdoption(image, options);
         const cut = prepared.seal();
@@ -869,25 +1021,25 @@ test("adopts required query caches with local precedence and ordered publication
         assert.ok(cut);
         cut.publish();
         assert.deepEqual(observations, []);
-        page.root = "new";
+        journal.revision = "new";
         cut.notifications.deliver();
         await prepared.retired;
 
-        const expected = browserWins ? 84 : 25;
+        const expected = localWins ? 84 : 25;
 
         assert.deepEqual(observations, [[expected, "new"]]);
         assert.equal(view.get(), expected);
-        assert.equal(evaluations, browserWins ? 1 : 0);
+        assert.equal(evaluations, localWins ? 1 : 0);
         assert.equal(status.get(), "ready");
         assert.throws(() => error.get(), /captured error/);
         assert.equal(undef.get(), undefined);
         assert.equal(undefinedReads, 0);
-        assert.equal(baseClaim.store.value.get(), browserWins ? 60 : 8);
-        if (browserStore !== undefined) assert.equal(browserStore.value.get(), 60);
+        assert.equal(baseClaim.store.value.get(), localWins ? 60 : 8);
+        if (localStore !== undefined) assert.equal(localStore.value.get(), 60);
         assert.deepEqual(Object.keys(snapshot(graph).entries), ["transferable"]);
         privateClaim.store.set(4);
         assert.equal(view.get(), expected + 5);
-        assert.equal(evaluations, browserWins ? 2 : 1);
+        assert.equal(evaluations, localWins ? 2 : 1);
       } finally {
         stop();
         graph.dispose();
@@ -1339,3 +1491,83 @@ test.each(["before expiry", "during stale notification", "with only a status obs
     }
   },
 );
+
+test("repeated transfer roots preserve the first occurrence of each distinct signal", async () => {
+  const codec: RequiredTransferCodec = {
+    encodeValue(value) {
+      if (typeof value !== "number") throw new TypeError("Expected a number");
+      return value;
+    },
+    decodeValue: (value) => value,
+    encodeFailure: (cause) => String(cause),
+    decodeFailure: (value) => new Error(String(value)),
+  };
+  const left = signal(7);
+  const right = signal(7);
+  const first = { source: right, construction: captureReactiveConstruction(right) };
+  const second = { source: left, construction: captureReactiveConstruction(left) };
+
+  assert.throws(
+    () =>
+      prepareRequiredTransferCapture({
+        graphs: [],
+        roots: [first, second, { source: right, construction: second.construction }],
+        codec,
+      }),
+    /actual current native constructions/,
+  );
+
+  const capture = prepareRequiredTransferCapture({
+    graphs: [],
+    roots: [first, second, first, { ...second }],
+    codec,
+  });
+  const sent = capture.seal();
+
+  assert.ok(sent);
+  sent.publish();
+  sent.notifications.deliver();
+
+  const image: EncodedRequiredTransfer = JSON.parse(JSON.stringify(capture.image));
+  const a = signal(0);
+  const b = signal(1);
+  const map = (source: Readable<number>, target: WritableSignal<number>) => {
+    const witness = capture.sources.find((entry) => entry.readable === source);
+
+    assert.ok(witness);
+    return { slot: witness.slot, target, construction: captureReactiveConstruction(target) };
+  };
+  const leftTarget = map(left, a);
+  const rightTarget = map(right, b);
+  const options: RequiredTransferAdoptionOptions = {
+    graphs: [],
+    sources: [],
+    reactive: [leftTarget, rightTarget],
+    mappedStateWrites: [],
+    codec,
+  };
+
+  assert.notEqual(leftTarget.slot, rightTarget.slot);
+  assert.equal(image.nodes.length, 2);
+  assert.throws(
+    () =>
+      prepareRequiredTransferAdoption(
+        { ...image, roots: [...image.roots, rightTarget.slot] },
+        options,
+      ),
+    /Invalid raw required-transfer image/,
+  );
+  assert.deepEqual([a.get(), b.get()], [0, 1]);
+
+  const adoption = prepareRequiredTransferAdoption(image, options);
+  const received = adoption.seal();
+
+  assert.ok(received);
+  received.publish();
+  received.notifications.deliver();
+  await adoption.retired;
+  assert.deepEqual(image.roots, [rightTarget.slot, leftTarget.slot]);
+  assert.deepEqual([a.get(), b.get()], [7, 7]);
+  a.set(11);
+  assert.deepEqual([a.get(), b.get()], [11, 7]);
+});

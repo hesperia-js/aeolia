@@ -455,7 +455,7 @@ function prepareCapture(
     pending.push(source);
     return slot;
   };
-  const imageRoots = roots.map(({ source }) => slotFor(source));
+  const imageRoots = [...new Set(roots.map(({ source }) => slotFor(source)))];
 
   // Check eligibility before a codec can see even a derived value of an excluded Stream.
   const selected = new Set<Readable<unknown>>(pending);

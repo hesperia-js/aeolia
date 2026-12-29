@@ -194,9 +194,8 @@ require a freshness timer; they supersede any request started before mutation
 success so that an earlier response cannot overwrite the mutation's result.
 
 If an invalidated value becomes observed later, Aeolia schedules a refresh even
-without `revalidateAfterMs`. This lets a cached page resume observation and
-receive changes made while it was inactive. The last committed value remains
-available until the refresh settles. Multiple returning observers share one
+without `revalidateAfterMs`. Observers can read the last committed value
+until the refresh settles. Multiple returning observers share one
 request, and if they all leave before dispatch, no request starts. Returning
 observers do not refresh an already fresh value or bypass query recovery limits.
 

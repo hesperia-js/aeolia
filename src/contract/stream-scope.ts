@@ -122,6 +122,7 @@ export interface ScopedStreamSession<T> {
 
 interface ScopeRecord {
   readonly state: GraphRuntimeState<any>;
+  readonly subscriptionScope: GraphRuntimeState<any>["subscriptionScope"];
   readonly retirement: ReturnType<typeof prepareResourceRetirement>;
   readonly bindings: Map<object, BindingRecord>;
   readonly addresses: Set<ScopedAddress>;
@@ -282,6 +283,7 @@ function makeScopedView(
       graphId: scope.state.graph.id,
       reportFault: (fault) => graphFault(scope.state, fault),
     });
+    reactive.bindSubscriptionScope(result, scope.subscriptionScope);
     reactive.onActualRead(result, () => {
       assertReadable();
       if (isCurrent()) touch(runtime);
@@ -337,6 +339,7 @@ function makeScopedView(
         { equals: () => false },
       );
 
+      reactive.bindSubscriptionScope(presentValue, scope.subscriptionScope);
       return subscribe(presentValue, (item) => {
         if (item !== STORE_ABSENT) observer(item);
       });
@@ -765,6 +768,7 @@ export function reserveScopedStreamStore(binding: object, key: StoreKey) {
 
   return {
     state: scope.state,
+    subscriptionScope: scope.subscriptionScope,
     binding: record.binding,
     runtime,
     current,
@@ -836,6 +840,7 @@ export function createStreamScope(graph: Graph): StreamScope {
 
   const scope: ScopeRecord = {
     state,
+    subscriptionScope: { closed: false, readables: new Set() },
     retirement: prepareResourceRetirement(state.retirement),
     bindings: new Map(),
     addresses: new Set(),
@@ -848,6 +853,7 @@ export function createStreamScope(graph: Graph): StreamScope {
 
     if (!scope.open) return retirement.retired;
     scope.open = false;
+    scope.subscriptionScope.closed = true;
     const cleanup = (action: () => void): void => {
       try {
         physicalCleanup(retirement.owner, action);
@@ -858,6 +864,10 @@ export function createStreamScope(graph: Graph): StreamScope {
 
     try {
       cleanup(removeDisposal);
+
+      for (const readable of scope.subscriptionScope.readables)
+        cleanup(() => reactive.retireSubscriptions(readable));
+
       cleanup(() => active.set(false));
 
       for (const address of scope.addresses) {

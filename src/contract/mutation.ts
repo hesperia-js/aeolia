@@ -1,3 +1,10 @@
+import {
+  claimContribution,
+  closeContribution,
+  openContribution,
+  prepareContribution,
+  rememberContribution,
+} from "./prediction-edit.ts";
 import type { Affected, MutationDefinition, MutationOptions } from "./types.ts";
 import { Fault } from "../fault.ts";
 import { __internal as reactiveInternal } from "../reactive.ts";
@@ -154,7 +161,10 @@ export function runMutation<I, R>(
     return output.promise;
   };
 
+  let arm: ReturnType<typeof claimContribution>;
+
   try {
+    arm = claimContribution(options, definition.affects);
     const resetEpoch = state.resetEpoch;
     const targets: MutationTarget[] = [];
 
@@ -189,7 +199,7 @@ export function runMutation<I, R>(
         supplied = nativeApply(get, optimistic, [target.key]);
       }
 
-      const predictor = (supplied ?? declared) as
+      const predictor = (prepareContribution(arm, target.affected) ?? supplied ?? declared) as
         | ((current: unknown, input: unknown) => unknown)
         | undefined;
 
@@ -206,8 +216,10 @@ export function runMutation<I, R>(
 
       if (!isCurrentMutationEpoch(state, resetEpoch)) return superseded();
 
-      if (prediction != null) prepared.push({ runtime: target.runtime, prediction });
-      else if (!alreadyCovered) keys.delete(target.key);
+      if (prediction != null) {
+        rememberContribution(arm, target.affected, prediction);
+        prepared.push({ runtime: target.runtime, prediction });
+      } else if (!alreadyCovered) keys.delete(target.key);
     }
 
     const predictions: Array<{ readonly runtime: StoreRuntime<unknown>; readonly id: number }> = [];
@@ -269,6 +281,12 @@ export function runMutation<I, R>(
         return superseded();
       }
 
+      openContribution(
+        arm,
+        prepared,
+        predictions,
+        () => !controller.signal.aborted && isCurrentMutationEpoch(state, resetEpoch),
+      );
       sourceStarted = true;
       runResult = nativeApply(run, definition, [
         input,
@@ -278,6 +296,7 @@ export function runMutation<I, R>(
       acquisition.original = runResult;
       returned = normalizePhysicalPromise(runResult as R | PromiseLike<R>);
     } catch (error) {
+      closeContribution(arm);
       if (runReturned && isObject(runResult)) output.acknowledged = false;
       const rejected = createPhysicalCompletion<R>();
 
@@ -290,6 +309,8 @@ export function runMutation<I, R>(
 
     if (!nativeObserver) output.acknowledged = false;
     const succeeded = (result: R): R | void => {
+      closeContribution(arm);
+
       try {
         try {
           physicalCleanup(state.retirement, removeAbort);
@@ -319,6 +340,8 @@ export function runMutation<I, R>(
       }
     };
     const failed = (error: unknown): Promise<never> | void => {
+      closeContribution(arm);
+
       try {
         try {
           physicalCleanup(state.retirement, removeAbort);
@@ -356,6 +379,7 @@ export function runMutation<I, R>(
 
     return output.promise;
   } catch (error) {
+    closeContribution(arm);
     if (sourceStarted) output.acknowledged = false;
     output.reject(error);
     if (!sourceStarted) finishPhysicalWork(acquisition);
