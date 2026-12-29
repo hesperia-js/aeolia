@@ -893,6 +893,7 @@ function beginPropagation(
   let consecutiveWrites = new Map<Node<unknown>, number>();
   const errors: unknown[] = [];
   let pendingSubscriptions: Set<SubscriptionRecord> | undefined;
+  let subscriptionCursor: SetIterator<SubscriptionRecord> | undefined;
 
   try {
     for (const seed of seeds) propagation.pendingSeeds.add(seed);
@@ -968,36 +969,37 @@ function beginPropagation(
       }
 
       if (propagation.pendingSeeds.size === 0 && pendingSubscriptions !== undefined) {
-        const settledSubscriptions = [...pendingSubscriptions];
+        const cursor = (subscriptionCursor ??= pendingSubscriptions.values());
 
-        pendingSubscriptions = undefined;
+        while (true) {
+          const next = cursor.next();
 
-        for (let index = 0; index < settledSubscriptions.length; index += 1) {
-          const subscription = settledSubscriptions[index]!;
+          if (next.done) {
+            subscriptionCursor = undefined;
+            pendingSubscriptions = undefined;
+            break;
+          }
 
+          const subscription = next.value;
+
+          pendingSubscriptions.delete(subscription);
           if (!subscription.active || subscription.initializing) continue;
 
           try {
             const value = readNode(subscription.source, false);
 
             if (subscription.active && needsDelivery(subscription, value)) {
-              if (propagation.pendingSeeds.size > 0)
-                (pendingSubscriptions ??= new Set()).add(subscription);
-              else if (subscription.active) deliverSubscription(subscription, value);
+              if (propagation.pendingSeeds.size > 0) {
+                // A deferred current entry must precede the unread tail.
+                pendingSubscriptions = new Set([subscription, ...pendingSubscriptions]);
+                subscriptionCursor = undefined;
+              } else if (subscription.active) deliverSubscription(subscription, value);
             }
           } catch (error) {
             errors.push(error);
           }
 
-          if (propagation.pendingSeeds.size > 0) {
-            // The current pass is no longer settled. Defer the remaining
-            // subscribers until the new seeds have gone through marking and
-            // watcher notification, so they cannot read stale computeds.
-            for (let remaining = index + 1; remaining < settledSubscriptions.length; remaining += 1)
-              (pendingSubscriptions ??= new Set()).add(settledSubscriptions[remaining]!);
-
-            break;
-          }
+          if (propagation.pendingSeeds.size > 0) break;
         }
       }
 
