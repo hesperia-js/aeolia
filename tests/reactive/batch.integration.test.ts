@@ -366,3 +366,51 @@ test("equal computed samples retain the original delivery as the comparison base
     stop();
   }
 });
+
+test("a caught comparison failure cannot turn an equal recovery into a change", () => {
+  const error = new Error("intermediate comparison failed");
+  const source = signal(0);
+  const view = computed(
+    () => {
+      const value = source.get();
+
+      return value === 2 ? 0 : value;
+    },
+    {
+      equals(previous, next) {
+        if (previous === 0 && next === 1) throw error;
+
+        return Object.is(previous, next);
+      },
+    },
+  );
+  const seen: number[] = [];
+  const stop = subscribe(view, (value) => seen.push(value));
+  const recover = (final: number) => {
+    batch(() => {
+      source.set(1);
+      let caught: unknown;
+
+      try {
+        view.get();
+      } catch (cause) {
+        caught = cause;
+      }
+
+      expect(caught).toBe(error);
+      expect(seen).toStrictEqual([0]);
+      source.set(final);
+    });
+  };
+
+  try {
+    recover(2);
+    expect(view.get()).toBe(0);
+    expect(seen).toStrictEqual([0]);
+    recover(3);
+    expect(view.get()).toBe(3);
+    expect(seen).toStrictEqual([0, 3]);
+  } finally {
+    stop();
+  }
+});

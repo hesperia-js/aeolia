@@ -720,6 +720,8 @@ function recompute<T>(node: ComputedNode<T>, epoch: number): void {
   node.marked = false;
   node.validatedWhileLive = node.live && activationDepth === 0 && epoch === livenessRevision;
 
+  node.sample += 1;
+
   if (!succeeded || thrown != null) {
     // A failed equality comparison is different from a failed computation:
     // the previous landing remains the cached value, and the comparison is
@@ -735,7 +737,6 @@ function recompute<T>(node: ComputedNode<T>, epoch: number): void {
   node.hasError = false;
   node.error = undefined;
   node.value = result as T;
-  node.sample += 1;
   if (!hadValue || changed) node.token += 1;
 }
 
@@ -1695,7 +1696,7 @@ function prepareReactivePublication(
         node.hasValue = cache.hasValue;
         node.hasError = cache.hasError;
         node.value = cache.value;
-        if (cache.hasValue) node.sample += 1;
+        node.sample += 1;
         node.error = cache.error;
         node.marked = false;
         node.token = token;
