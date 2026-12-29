@@ -224,13 +224,36 @@ export function runMutation<I, R>(
 
     const predictions: Array<{ readonly runtime: StoreRuntime<unknown>; readonly id: number }> = [];
 
-    reactiveInternal.batch(() => {
-      for (const job of prepared) {
-        if (pushPrediction(job.runtime, job.prediction))
+    try {
+      reactiveInternal.batch(() => {
+        for (const job of prepared) {
           predictions.push({ runtime: job.runtime, id: job.prediction.id });
-        else if (!isCurrentMutationEpoch(state, resetEpoch)) return;
+
+          if (!pushPrediction(job.runtime, job.prediction)) {
+            predictions.pop();
+            if (!isCurrentMutationEpoch(state, resetEpoch)) return;
+          }
+        }
+      });
+    } catch (error) {
+      if (isCurrentMutationEpoch(state, resetEpoch)) {
+        try {
+          physicalCleanup(state.retirement, () =>
+            reactiveInternal.batch(() => {
+              for (const prediction of predictions) {
+                if (!isCurrentMutationEpoch(state, resetEpoch)) return;
+                removePrediction(prediction.runtime, prediction.id);
+              }
+            }),
+          );
+        } catch {
+          // Preserve the original error; retirement records cleanup failure.
+        }
       }
-    });
+
+      throw error;
+    }
+
     if (!isCurrentMutationEpoch(state, resetEpoch)) return superseded();
 
     const controller = new AbortController();
