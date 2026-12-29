@@ -10,6 +10,7 @@ import {
   createQuery,
   createStore,
   createStream,
+  preparePassiveTransferClaim,
   affects,
   snapshot,
   watch,
@@ -367,6 +368,202 @@ describe("realm snapshots and adoption", () => {
     expect(report.adopted.map(String)).toEqual(["good"]);
     expect(graph.at("good").value.get()).toBe(4);
     graph.dispose();
+  });
+
+  it.each([1, 3] as const)(
+    "adopts fresh V%i rows in order, distinguishing committed undefined from absence",
+    (version) => {
+      const graph = createGraph({ contract: queryContract({}) });
+      let reads = 0;
+
+      try {
+        const empty = graph.at("empty");
+        const report = adopt(graph, {
+          version,
+          namespace: "realm-tests",
+          encoding: "aeolia-tagged/1",
+          entries: {
+            first: { value: { $undefined: true }, generation: 4, age: 0 },
+            broken: {
+              get value() {
+                reads += 1;
+                throw new Error("unavailable");
+              },
+              generation: 1,
+              age: 0,
+            },
+            last: { value: { id: 3 }, generation: 9, age: 5 },
+          },
+        } as never);
+
+        expect(reads).toBe(1);
+        expect(report.adopted.map(String)).toStrictEqual(["first", "last"]);
+        expect(report.skipped.map(String)).toStrictEqual(["broken"]);
+        expect(graph.at("first").value.get()).toBeUndefined();
+        expect(graph.at("first").available.get()).toBe(true);
+        expect(empty.available.get()).toBe(false);
+        expect(graph.at("broken").available.get()).toBe(false);
+        expect(graph.at("last").value.get()).toStrictEqual({ id: 3 });
+      } finally {
+        graph.dispose();
+      }
+    },
+  );
+
+  it.each(["declared", "configured"] as const)(
+    "checks the original rows after a %s comparator reenters and before the next comparison",
+    (kind) => {
+      const comparisons: string[] = [];
+      let inAdoption = false;
+      const trigger = () => {
+        if (inAdoption) {
+          comparisons.push("trigger");
+          graph.at("fresh").set(9);
+        }
+
+        return false;
+      };
+      const later = () => {
+        if (inAdoption) comparisons.push("later");
+        return false;
+      };
+      const query = createQuery({
+        name: "lookup",
+        key: (key: string) => key,
+        fetch: async () => 0,
+      });
+      const contract =
+        kind === "declared"
+          ? queryContract({
+              query,
+              trigger: createStore({ name: "trigger", initial: 1, equals: trigger }),
+              later: createStore({ name: "later", initial: 2, equals: later }),
+            })
+          : queryContract({ query });
+      const graph = createGraph({ contract });
+
+      try {
+        if (kind === "configured") {
+          graph.api.query("trigger", { initial: 1, equals: trigger });
+          graph.api.query("later", { initial: 2, equals: later });
+        } else {
+          graph.at("trigger");
+          graph.at("later");
+        }
+
+        inAdoption = true;
+        expect(() =>
+          adopt(graph, {
+            version: 1,
+            namespace: "realm-tests",
+            encoding: "aeolia-tagged/1",
+            entries: {
+              fresh: { value: 1, generation: 0, age: 0 },
+              trigger: { value: 4, generation: 0, age: 0 },
+              later: { value: 5, generation: 0, age: 0 },
+            },
+          } as never),
+        ).toThrow(Fault);
+        inAdoption = false;
+        expect(comparisons).toStrictEqual(["trigger"]);
+        expect(graph.at("fresh").value.get()).toBe(9);
+        expect(graph.at("trigger").value.get()).toBe(1);
+        expect(graph.at("later").value.get()).toBe(2);
+      } finally {
+        inAdoption = false;
+        graph.dispose();
+      }
+    },
+  );
+
+  it("adopts an unaccessed declared key without invoking its configured comparator", () => {
+    let comparisons = 0;
+    const declared = createStore({
+      name: "declared",
+      initial: 1,
+      snapshot: true,
+      equals: (previous, next) => {
+        comparisons += 1;
+        return Object.is(previous, next);
+      },
+    });
+    const graph = createGraph({ contract: queryContract({ declared }) });
+
+    try {
+      const report = adopt(graph, {
+        version: 3,
+        namespace: "realm-tests",
+        encoding: "aeolia-tagged/1",
+        entries: { declared: { value: 4, generation: 0, age: null } },
+      } as never);
+
+      expect(report.adopted.map(String)).toStrictEqual(["declared"]);
+      expect(report.skipped).toStrictEqual([]);
+      expect(comparisons).toBe(0);
+      expect(graph.api.declared().value.get()).toBe(4);
+      expect(snapshot(graph).entries.declared?.age).toBeNull();
+    } finally {
+      graph.dispose();
+    }
+  });
+
+  it("decodes all entries before capturing the rows for adoption", () => {
+    const graph = createGraph({ contract: queryContract({}) });
+    let reads = 0;
+
+    try {
+      const report = adopt(graph, {
+        ...snapshot(graph),
+        entries: {
+          first: { value: 1, generation: 0, age: 0 },
+          last: {
+            get value() {
+              reads += 1;
+              graph.at("first").set(9);
+              return 2;
+            },
+            generation: 0,
+            age: 0,
+          },
+        },
+      } as never);
+
+      expect(reads).toBe(1);
+      expect(report.adopted.map(String)).toStrictEqual(["first", "last"]);
+      expect(report.skipped).toStrictEqual([]);
+      expect(graph.at("first").value.get()).toBe(1);
+      expect(graph.at("last").value.get()).toBe(2);
+    } finally {
+      graph.dispose();
+    }
+  });
+
+  it("discards a pending passive claim after ordinary adoption without fetching", async () => {
+    const backend = testBackend();
+    const query = createQuery({
+      name: "realm.passive",
+      key: (key: string) => key,
+      fetch: backend.respond("realm.passive"),
+    });
+    const graph = createGraph({ contract: queryContract({ query }) });
+    const claim = preparePassiveTransferClaim(graph, graph.api.query, "one");
+
+    try {
+      const report = adopt(graph, {
+        ...snapshot(graph),
+        entries: { one: { value: "adopted", generation: 0, age: 0 } },
+      } as never);
+
+      expect(report.adopted.map(String)).toStrictEqual(["one"]);
+      claim.discard();
+      claim.discard();
+      await claim.retired;
+      expect(graph.at("one").value.get()).toBe("adopted");
+      expect(backend.calls).toHaveLength(0);
+    } finally {
+      claim.discard();
+      graph.dispose();
+    }
   });
 
   it.each(["present", "absent"] as const)(
