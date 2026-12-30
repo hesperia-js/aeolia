@@ -1093,7 +1093,18 @@ function publishNodeValue<T>(node: SignalNode<T>, value: T, equal: boolean): voi
   if (helperNotificationDepth > 0) propagation.pendingSeeds.add(seed);
   else if (propagation.batchDepth > 0) propagation.batchSeeds.add(seed);
   else if (subscriptionDeliveryDepth > 0) propagation.pendingSeeds.add(seed);
-  else beginPropagation([seed]);
+  else if (
+    node.live ||
+    propagation.inProgress ||
+    propagation.pendingSeeds.size !== 0 ||
+    propagation.batchSeeds.size !== 0 ||
+    pendingObserverNotifications.size !== 0 ||
+    afterPropagationQueue.size !== 0 ||
+    trackingStack.length !== 0 ||
+    activationDepth !== 0 ||
+    stateEqualityDepth !== 0
+  )
+    beginPropagation([seed]);
 }
 
 export function writeNode<T>(node: SignalNode<T>, value: T): void {
