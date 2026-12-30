@@ -274,6 +274,7 @@ function buildApi<C extends Contract>(state: GraphRuntimeState<C>, tree: Operati
             );
           });
       else {
+        state.hasStreamMembers = true;
         const member = (
           input: unknown,
           options?: ValueOptions<unknown>,
@@ -338,7 +339,10 @@ function cancelPending<C extends Contract>(state: GraphRuntimeState<C>, reason?:
               controllerSet.has(request.controller),
           ),
         );
-  const streams = [...state.stores.values(), ...state.scopedStores].flatMap((runtime) => {
+  const streams = [
+    ...(state.hasStreamMembers ? state.stores.values() : []),
+    ...state.scopedStores,
+  ].flatMap((runtime) => {
     const session = runtime.stream;
 
     if (session === undefined || session.ended) return [];
@@ -621,6 +625,7 @@ export function createGraph<C extends Contract>(options: GraphOptions<C>): Graph
       ? {}
       : { onUnobservedFault: options.onUnobservedFault }),
     stores: new Map(),
+    hasStreamMembers: false,
     scopedStores: new Set(),
     subscriptionScope: { closed: false, readables: new Set() },
     declaredStores: new Map(),
