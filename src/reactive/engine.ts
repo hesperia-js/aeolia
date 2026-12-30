@@ -127,6 +127,7 @@ interface ObserverState {
   tracking: boolean;
 }
 
+let validatedTotals: WeakSet<ComputedNode<unknown>> | undefined;
 const nodeByReadable = new WeakMap<object, Node<unknown>>();
 const constructionByNode = new WeakMap<Node<unknown>, ReactiveConstruction<unknown>>();
 const reactiveConstructionBrand = Symbol("Aeolia reactive construction");
@@ -397,6 +398,7 @@ function notifyLiveness(node: Node<unknown>, live: boolean): void {
 
 function activate(node: Node<unknown>): void {
   if (node.live) return;
+  validatedTotals = undefined;
   node.live = true;
   livenessRevision += 1;
   activationDepth += 1;
@@ -445,6 +447,7 @@ function replaceDependencies(node: ComputedNode<unknown>, next: Node<unknown>[])
   const incoming = new Set(next);
 
   checkNewEdges(node, next);
+  validatedTotals = undefined;
   node.dependencies = next;
   node.dependencyTokens = new Map(next.map((dependency) => [dependency, dependency.token]));
   if (!node.live) return;
@@ -720,6 +723,7 @@ function recompute<T>(node: ComputedNode<T>, epoch: number): void {
     checksByOwner.delete(node as ComputedNode<unknown>);
   }
 
+  validatedTotals = undefined;
   node.capturedReadTokens = frame.dependencyTokens;
   node.changedDuringReads = frame.changedDuringReads;
   if (node.explicitGraphId === undefined) node.graphId = frame.graphId;
@@ -747,6 +751,44 @@ function recompute<T>(node: ComputedNode<T>, epoch: number): void {
   if (!hadValue || changed) node.token += 1;
 }
 
+// A quiescent pull can reuse a two-level cold graph until the next mutation.
+function coldInputsCurrent(node: ComputedNode<unknown>): boolean {
+  if (
+    node.live ||
+    !node.hasRun ||
+    node.hasError ||
+    node.adoptedBaseline !== undefined ||
+    checksByOwner.has(node) ||
+    node.dependencies[0]?.kind !== "computed" ||
+    !transferQuiescent()
+  )
+    return false;
+
+  if (validatedTotals?.has(node)) return true;
+
+  for (const child of node.dependencies) {
+    if (
+      child.kind !== "computed" ||
+      child.live ||
+      !child.hasRun ||
+      child.hasError ||
+      child.computing ||
+      checksByOwner.has(child) ||
+      child.adoptedBaseline !== undefined ||
+      child.token !== node.dependencyTokens.get(child)
+    )
+      return false;
+
+    for (const input of child.dependencies) {
+      if (input.kind !== "signal" || input.token !== child.dependencyTokens.get(input))
+        return false;
+    }
+  }
+
+  (validatedTotals ??= new WeakSet()).add(node);
+  return true;
+}
+
 export function readNode<T>(node: Node<T>, shouldTrack: boolean): T {
   ensureReadableOperationAllowed(node as Node<unknown>);
   const frame = trackingStack[trackingStack.length - 1];
@@ -769,7 +811,7 @@ export function readNode<T>(node: Node<T>, shouldTrack: boolean): T {
   if (node.computing) throw cycleFault(node as ComputedNode<unknown>);
 
   try {
-    ensureFreshComputed(node);
+    if (!coldInputsCurrent(node as ComputedNode<unknown>)) ensureFreshComputed(node);
   } finally {
     checkGraph(source, frame);
     // A permitted read of a failed child still observes its error.
@@ -1085,6 +1127,7 @@ function installNodeValue<T>(node: SignalNode<T>, value: T): void {
 }
 
 function publishNodeValue<T>(node: SignalNode<T>, value: T, equal: boolean): void {
+  validatedTotals = undefined;
   node.writeEpoch += 1;
   if (equal) return;
   installNodeValue(node, value);
@@ -1686,6 +1729,7 @@ function prepareReactivePublication(
     current,
     publish(): void {
       if (published) throw new TypeError("State publication was already applied");
+      validatedTotals = undefined;
       published = true;
 
       for (let index = 0; index < prepared.length; index += 1) {
@@ -2642,6 +2686,7 @@ export const __internal = Object.freeze({
       terminalReadDepth -= 1;
 
       if (node.kind === "computed" && !current()) {
+        validatedTotals = undefined;
         node.hasRun = false;
         node.marked = true;
         for (const watcher of node.canonicalWatchers) watcherState(watcher).singlePending = "scan";

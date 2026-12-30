@@ -261,8 +261,16 @@ it("checks the adopted amount of each row before its shared subtotal", async () 
     mappedStateWrites: [],
   });
   const commit = plan.seal()!;
+  const amountLabel = computed(() => target.amounts[2]!.get().toString());
+  const heading = computed(() => "Source " + amountLabel.get());
 
+  expect([heading.get(), heading.get(), heading.get()]).toStrictEqual([
+    "Source 0",
+    "Source 0",
+    "Source 0",
+  ]);
   commit.publish();
+  expect(heading.get()).toBe("Source 3");
   commit.notifications.deliver();
   await plan.retired;
   expect(target.read()).toStrictEqual([0.25, 0.5, 0.75]);
