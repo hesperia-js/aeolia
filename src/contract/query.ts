@@ -28,7 +28,12 @@ import {
 } from "./faults.ts";
 import { getOrCreateStore } from "./store.ts";
 import { observeStoreReadable } from "./store.ts";
-import { configureKeyedValue, finishCommittedPublication, nextGeneration } from "./store-state.ts";
+import {
+  configureKeyedValue,
+  finishCommittedPublication,
+  nextGeneration,
+  removePrediction,
+} from "./store-state.ts";
 import {
   activeCallerForSource,
   armStoreTimer,
@@ -72,6 +77,7 @@ interface QueryMemberRegistration {
 const queryMembers = new WeakMap<object, QueryMemberRegistration>();
 
 interface QueryAcquisition {
+  readonly scope: QueryProviderScope | undefined;
   readonly runtime: StoreRuntime<unknown>;
   readonly epoch: number;
   readonly lifecycle: number;
@@ -98,6 +104,7 @@ export function registerNativeQueryStore<T, P>(
   const registration = { ...ownership, caller: caller as QueryCaller<unknown> };
 
   queryRuntimeByStore.set(store, {
+    scope: caller.providerScope,
     runtime: native,
     epoch: runtime.graph.__runtime.resetEpoch,
     lifecycle: runtime.lifecycle.peek(),
@@ -236,15 +243,22 @@ export function prepareQueryProviderWork<Result>(acquire: (scope: QueryProviderS
   let acquiring = false;
   let closed = false;
   let removeCaller: (() => void) | undefined;
+  let beforeClose: (() => void) | undefined;
   const finish = (): void => {
     if (closed && !acquiring && providers.size === 0) completion.resolve();
   };
   const close = (): void => {
     if (closed) return;
+    beforeClose?.();
     closed = true;
-    removeCaller?.();
-    removeCaller = undefined;
-    finish();
+
+    try {
+      removeCaller?.();
+    } finally {
+      beforeClose = undefined;
+      removeCaller = undefined;
+      finish();
+    }
   };
   const providerScope: QueryProviderScope = {
     close,
@@ -252,7 +266,8 @@ export function prepareQueryProviderWork<Result>(acquire: (scope: QueryProviderS
     get closed() {
       return closed;
     },
-    connect(remove) {
+    connect(remove, check) {
+      beforeClose = check;
       if (closed) throw new AbortError("The Query caller has retired.");
       removeCaller = remove;
     },
@@ -292,46 +307,62 @@ export function attachQueryProviderScope<T>(
   caller: QueryCaller<T>,
   scope: QueryProviderScope,
 ): void {
-  scope.connect(() => {
-    const { runtime } = caller;
-    const position = runtime.callers.indexOf(caller);
+  const { runtime } = caller;
+  const owned = () =>
+    reactiveInternal
+      .signalValue(runtime.predictionStack)
+      .filter((layer) => layer.queryOwner === scope);
 
-    if (position !== -1) {
-      runtime.queryDeadline = undefined;
-      runtime.callers.splice(position, 1);
-    }
+  scope.connect(
+    () => {
+      const position = runtime.callers.indexOf(caller);
 
-    if (runtime.source === caller) runtime.source = runtime.callers.at(-1);
+      if (position !== -1) {
+        runtime.queryDeadline = undefined;
+        runtime.callers.splice(position, 1);
+      }
 
-    // A removed caller no longer receives status updates from the shared Store.
-    const pending = caller.pendingReadiness;
+      if (runtime.source === caller) runtime.source = runtime.callers.at(-1);
 
-    if (pending) {
-      caller.pendingReadiness = undefined;
+      // A removed caller no longer receives status updates from the shared Store.
+      const pending = caller.pendingReadiness;
 
-      for (const cancel of pending) {
+      if (pending) {
+        caller.pendingReadiness = undefined;
+
+        for (const cancel of pending) {
+          try {
+            cancel();
+          } catch (cause) {
+            reportContinuationError(runtime.graph.__runtime, cause);
+          }
+        }
+      }
+
+      if (
+        position !== -1 &&
+        Number.isFinite(caller.windowMs) &&
+        runtime.timer !== undefined &&
+        !runtime.disposed &&
+        !runtime.graph.__runtime.disposed
+      ) {
         try {
-          cancel();
+          armStoreTimer(runtime);
         } catch (cause) {
           reportContinuationError(runtime.graph.__runtime, cause);
         }
       }
-    }
 
-    if (
-      position !== -1 &&
-      Number.isFinite(caller.windowMs) &&
-      runtime.timer !== undefined &&
-      !runtime.disposed &&
-      !runtime.graph.__runtime.disposed
-    ) {
-      try {
-        armStoreTimer(runtime);
-      } catch (cause) {
-        reportContinuationError(runtime.graph.__runtime, cause);
+      if (!runtime.disposed && !runtime.graph.__runtime.disposed) {
+        reactiveInternal.batch(() => {
+          for (const layer of owned()) removePrediction(runtime, layer.id);
+        });
       }
-    }
-  });
+    },
+    () => {
+      if (owned().length > 0) reactiveInternal.assertWritesAllowed(runtime.predictionStack);
+    },
+  );
   caller.providerScope = scope;
 }
 
@@ -488,6 +519,29 @@ export function queryStoreLifetime<T, P>(store: QueryStore<T, P>): QueryStoreLif
   return Object.freeze({ active, isCurrent });
 }
 
+/** Resolve only a native Query acquisition and its original lifetime. @internal */
+export function queryPredictionTarget(store: object) {
+  const entry = queryRuntimeByStore.get(store);
+
+  if (!entry) throw new TypeError("Expected a native Query store");
+  const reference = new WeakRef(entry.runtime);
+  const provider = entry.scope && new WeakRef(entry.scope);
+  const { epoch, lifecycle } = entry;
+
+  return () => {
+    const runtime = reference.deref();
+    const scope = provider?.deref();
+
+    if (!runtime || (provider && !scope)) return;
+    const current = () =>
+      !scope?.closed &&
+      runtime.keyedKind === "query" &&
+      queryAcquisitionCurrent({ runtime, epoch, lifecycle, scope });
+
+    if (current()) return { runtime, scope, current };
+  };
+}
+
 function queryAcquisitionCurrent({ runtime, epoch, lifecycle }: QueryAcquisition): boolean {
   const state = runtime.graph.__runtime;
 
@@ -497,7 +551,7 @@ function queryAcquisitionCurrent({ runtime, epoch, lifecycle }: QueryAcquisition
     !runtime.dropped &&
     state.stores.get(runtime.key) === runtime &&
     state.resetEpoch === epoch &&
-    runtime.lifecycle.peek() === lifecycle
+    reactiveInternal.signalValue(runtime.lifecycle) === lifecycle
   );
 }
 

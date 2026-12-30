@@ -2,7 +2,12 @@ import assert from "node:assert/strict";
 import { jest, test } from "bun:test";
 import { __internal as internal } from "../../src/reactive.ts";
 import { testBackend } from "../../src/testing.ts";
-import { createStreamScope, prepareQueryProviderCall } from "../../src/contract/index.ts";
+import {
+  createStreamScope,
+  predictionEditReceipt,
+  prepareQueryPrediction,
+  prepareQueryProviderCall,
+} from "../../src/contract/index.ts";
 import { preparePassiveQueryProviderCall } from "../../src/contract/passive-query.ts";
 import { queryStoreHasTransferBase } from "../../src/contract/query.ts";
 import {
@@ -15,6 +20,7 @@ import {
   withoutWrites,
   defineContract,
   preparePassiveTransferClaim,
+  onFault,
   prepareRequiredTransferAdoption,
   prepareRequiredTransferCapture,
   queryStoreLifetime,
@@ -1581,4 +1587,191 @@ test("repeated transfer roots preserve the first occurrence of each distinct sig
   assert.deepEqual([a.get(), b.get()], [7, 7]);
   a.set(11);
   assert.deepEqual([a.get(), b.get()], [11, 7]);
+});
+
+test("Query trials and live layers guard only their physical Store through the transfer cut", async () => {
+  const query = createQuery<string, number, string>({
+    name: "amount",
+    key: (key) => key,
+    snapshot: true,
+    fetch: async () => 0,
+  });
+  const contract = defineContract({ namespace: "contributions", operations: { query } });
+  const sender = createGraph({ contract });
+  const receiver = createGraph({ contract });
+  const source = sender.api.query("held", { initial: 4 });
+  const alias = sender.api.query("held");
+  const independent = sender.api.query("other", { initial: 6 });
+  const destination = receiver.api.query("held", { initial: 8 });
+  const summary = computed(() => source.value.get());
+  const other = computed(() => independent.value.get());
+  const codec: RequiredTransferCodec = {
+    encodeValue(value) {
+      if (typeof value !== "number") throw new TypeError("Expected an amount");
+      return value;
+    },
+    decodeValue: (value) => value,
+    encodeFailure: (error) => String(error),
+    decodeFailure: (value) => new Error(String(value)),
+  };
+  const capture = (view = summary, selected = codec) =>
+    prepareRequiredTransferCapture({
+      graphs: [sender],
+      codec: selected,
+      roots: [{ source: view, construction: captureReactiveConstruction(view) }],
+    });
+  const change = (base: number | undefined, facts: string) => (base ?? 0) + Number(facts);
+
+  try {
+    assert.equal(summary.get(), 4);
+    assert.equal(other.get(), 6);
+    const stale = capture();
+    const layer = prepareQueryPrediction(alias, "2", change);
+
+    assert.equal(layer.install(predictionEditReceipt()), "installed");
+    assert.equal(summary.get(), 6);
+    assert.equal(snapshot(sender).entries.held?.value, 4);
+    assert.throws(() => capture(), /pending speculative work/);
+    const allowed = capture(other);
+
+    allowed.discard();
+    assert.equal(layer.remove(0n, predictionEditReceipt()), "removed");
+    assert.equal(summary.get(), 4);
+    assert.equal(stale.seal(), undefined);
+    stale.discard();
+
+    const provider = prepareQueryProviderCall<string, number, never>(
+      sender.api.query,
+      ["held"],
+      [],
+    );
+    const scoped = prepareQueryPrediction(provider.acquire(), "5", change);
+
+    try {
+      assert.equal(scoped.install(predictionEditReceipt()), "installed");
+      assert.equal(summary.get(), 9);
+      assert.throws(() => capture(), /pending speculative work/);
+      const interrupted = prepareQueryPrediction(alias, "3", (base, facts) => {
+        provider.close();
+        return change(base, facts);
+      });
+
+      assert.equal(interrupted.install(predictionEditReceipt()), "refused");
+      assert.equal(summary.get(), 4);
+      const recovered = capture();
+
+      recovered.discard();
+    } finally {
+      provider.close();
+      await provider.retired;
+    }
+
+    const transient = prepareQueryPrediction(alias, "1", change);
+    let encoded = false;
+
+    assert.throws(
+      () =>
+        capture(summary, {
+          ...codec,
+          encodeValue(value, witness) {
+            if (!encoded) {
+              encoded = true;
+              assert.equal(transient.install(predictionEditReceipt()), "installed");
+              assert.equal(transient.remove(0n, predictionEditReceipt()), "removed");
+            }
+
+            return codec.encodeValue(value, witness);
+          },
+        }),
+      /changed/,
+    );
+    assert.ok(encoded);
+    assert.equal(summary.get(), 4);
+    const owner = prepareQueryProviderCall<string, number, never>(sender.api.query, ["held"], []);
+    const older = prepareQueryPrediction(owner.acquire(), "5", change);
+    const younger = prepareQueryPrediction(alias, "2", (base, facts) => {
+      if (base === 12) throw new Error("invalid prefix");
+      return change(base, facts);
+    });
+    const onFailure = onFault(sender, () => owner.close());
+
+    try {
+      assert.equal(older.install(predictionEditReceipt()), "installed");
+      assert.equal(younger.install(predictionEditReceipt()), "installed");
+      assert.equal(summary.get(), 11);
+      source.set(7);
+      assert.equal(summary.get(), 7);
+      assert.equal(younger.remove(0n, predictionEditReceipt()), "unavailable");
+    } finally {
+      onFailure();
+      owner.close();
+    }
+
+    const fresh = capture();
+    const sent = fresh.seal();
+
+    assert.ok(sent);
+    sent.publish();
+    sent.notifications.deliver();
+    const image = fresh.image;
+    const slot = fresh.sources.find((entry) => entry.readable === summary)?.slot;
+
+    assert.ok(slot);
+    const adopt = () => {
+      const claim = preparePassiveTransferClaim(receiver, receiver.api.query, "held");
+      const restored = computed(() => claim.store.value.get());
+
+      try {
+        return prepareRequiredTransferAdoption(image, {
+          graphs: [receiver],
+          codec,
+          sources: [...image.stores, ...image.callers].map((row) => ({ slot: row.slot, claim })),
+          reactive: [
+            { slot, target: restored, construction: captureReactiveConstruction(restored) },
+          ],
+          mappedStateWrites: [],
+        });
+      } catch (error) {
+        claim.discard();
+        throw error;
+      }
+    };
+    const adoption = adopt();
+    const peer = prepareQueryPrediction(destination, "3", change);
+
+    assert.equal(peer.install(predictionEditReceipt()), "installed");
+    assert.equal(peer.remove(0n, predictionEditReceipt()), "removed");
+    assert.equal(adoption.seal(), undefined);
+    adoption.discard();
+    await adoption.retired;
+    let trialFailure: unknown;
+    const active = prepareQueryPrediction(destination, "1", (base, facts) => {
+      if (trialFailure === undefined) {
+        try {
+          adopt().discard();
+        } catch (error) {
+          trialFailure = error;
+        }
+      }
+
+      return change(base, facts);
+    });
+
+    assert.equal(active.install(predictionEditReceipt()), "installed");
+    assert.ok(trialFailure instanceof TypeError);
+    assert.match(trialFailure.message, /pending speculative work/);
+    assert.throws(adopt, /pending speculative work/);
+    assert.equal(active.remove(0n, predictionEditReceipt()), "removed");
+    const clean = adopt();
+    const cut = clean.seal();
+
+    assert.ok(cut);
+    cut.publish();
+    cut.notifications.deliver();
+    await clean.retired;
+    assert.equal(destination.value.get(), 8);
+  } finally {
+    receiver.dispose();
+    sender.dispose();
+  }
 });
