@@ -492,6 +492,12 @@ function* disposalSteps<C extends Contract>(
 
     yield () => runtime.presence.set(false);
     runtime.disposed = true;
+    const layers = reactiveInternal.signalValue(runtime.predictionStack);
+
+    if (layers.some((layer) => layer.queryOwner !== undefined))
+      yield () =>
+        runtime.predictionStack.set(layers.filter((layer) => layer.queryOwner === undefined));
+
     runtime.collectionIndex = -1;
     yield () => {
       try {

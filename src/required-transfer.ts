@@ -318,8 +318,15 @@ function streamReferences(
 function storeIsCovered(runtime: StoreRuntime<unknown>): boolean {
   // Ordinary mutations resolve only through the raw Store index. A scoped
   // Stream may have the same key, but has its own physical Store.
-  if (runtime.scopedValueRevision !== undefined)
-    return reactive.signalValue(runtime.predictionStack).length !== 0;
+  const layers = reactive.signalValue(runtime.predictionStack);
+
+  if (runtime.scopedValueRevision !== undefined) return layers.length !== 0;
+
+  if (
+    runtime.queryPredictionTrial ||
+    layers.some((layer) => layer.queryOwner !== undefined && !layer.dead)
+  )
+    return true;
 
   return hasPendingStoreSpeculation(runtime.graph.__runtime.retirement, runtime.key);
 }

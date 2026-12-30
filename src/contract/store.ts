@@ -10,6 +10,7 @@ import {
   configureDeclaredStore,
   issue,
   nextGeneration,
+  predictionFault,
   publishCommittedValue,
   recordLanding,
 } from "./store-state.ts";
@@ -190,12 +191,42 @@ export function makeStore<T>(
     () => {
       runtime.lifecycle.get();
       assertStoreOpen(runtime);
-      const committedValue = committed.get();
-      const predictions = predictionStack.get();
-      let result = committedValue;
+      let predictions = reactiveInternal.signalValue(predictionStack);
 
-      for (const prediction of predictions) result = prediction.apply(result);
-      return result;
+      try {
+        // A projector or fault observer can retire an owner or land a new base.
+        // Never expose the stale prefix to another layer. Allow one restart per
+        // original layer so reentrant writes cannot keep this read running forever.
+        for (let remaining = predictions.length; remaining >= 0; remaining--) {
+          const base = reactiveInternal.signalValue(committed);
+          let result = base;
+
+          let stable = true;
+
+          for (const prediction of predictions) {
+            result = prediction.apply(result);
+            const current = reactiveInternal.signalValue(predictionStack);
+
+            if (
+              current !== predictions ||
+              !Object.is(reactiveInternal.signalValue(committed), base)
+            ) {
+              assertStoreOpen(runtime);
+              predictions = current;
+              stable = false;
+              break;
+            }
+          }
+
+          if (stable) return result;
+        }
+
+        throw predictionFault(runtime);
+      } finally {
+        // Transfer must witness the same revisions as the result, even for a cold read.
+        committed.get();
+        predictionStack.get();
+      }
     },
     { equals: (a, b) => storeEquals(runtime, a, b), label: `store:${String(key)}` },
   );

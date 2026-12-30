@@ -6,7 +6,7 @@ import { __internal as reactiveInternal } from "../reactive.ts";
 import type { Prediction, StoreRuntime } from "./runtime.ts";
 import { scheduleSweep, touch, updateCollectionCandidate } from "./collection.ts";
 import { writeAllStatuses } from "./status.ts";
-import { assertStoreOpen, graphFault } from "./faults.ts";
+import { assertStoreOpen, graphFault, reportContinuationError } from "./faults.ts";
 import { notePositionedCaptureChange } from "./positioned-stream.ts";
 
 export function nextGeneration(current: number, minimum = current): Generation {
@@ -254,14 +254,26 @@ export function preparePrediction<T>(
   predictor: (current: T | undefined, input: unknown) => T,
   input: unknown,
   isCurrent: () => boolean = () => true,
+  queryOwner?: object,
+  canAdmit = isCurrent,
 ): Prediction<T> | undefined {
   try {
-    const current = runtime.value.peek();
+    // Query-only contributions must not activate an idle provider through value.peek().
+    let current = queryOwner
+      ? reactiveInternal.signalValue(runtime.committed)
+      : runtime.value.peek();
 
-    if (!isCurrent()) return undefined;
+    if (queryOwner) {
+      for (const layer of reactiveInternal.signalValue(runtime.predictionStack)) {
+        if (!canAdmit()) return undefined;
+        current = layer.apply(current);
+      }
+    }
+
+    if (!canAdmit()) return undefined;
     reactiveInternal.withPredictionReadRefusal(() => predictor(current, input));
   } catch (error) {
-    if (!isCurrent()) return undefined;
+    if (!canAdmit()) return undefined;
     graphFault(
       runtime.graph.__runtime,
       error instanceof Fault && error.kind === "prediction" ? error : predictionFault(runtime),
@@ -269,9 +281,10 @@ export function preparePrediction<T>(
     return undefined;
   }
 
-  if (!isCurrent()) return undefined;
+  if (!canAdmit()) return undefined;
   const prediction: Prediction<T> = {
     id: runtime.graph.__runtime.nextPredictionId++,
+    ...(queryOwner && { queryOwner }),
     succeeded: false,
     dead: false,
     reported: false,
@@ -284,6 +297,23 @@ export function preparePrediction<T>(
       } catch (error) {
         if (!isCurrent() || prediction.dead) return value;
         prediction.dead = true;
+
+        // A failed Query layer has no later mutation settlement to unlink it.
+        if (queryOwner)
+          queueMicrotask(() => {
+            if (
+              runtime.disposed ||
+              runtime.graph.__runtime.disposed ||
+              !reactiveInternal.signalValue(runtime.predictionStack).includes(prediction)
+            )
+              return;
+
+            try {
+              reactiveInternal.batch(() => removePrediction(runtime, prediction.id));
+            } catch (cause) {
+              reportContinuationError(runtime.graph.__runtime, cause);
+            }
+          });
 
         if (!prediction.reported) {
           prediction.reported = true;
@@ -340,7 +370,8 @@ export function pushPrediction<T>(runtime: StoreRuntime<T>, prediction: Predicti
 }
 
 export function removePrediction<T>(runtime: StoreRuntime<T>, id: number): void {
-  const current = runtime.predictionStack.peek();
+  // A provider can retire inside another projection, where tracked reads and peek are refused.
+  const current = reactiveInternal.signalValue(runtime.predictionStack);
   const next = current.filter((entry) => entry.id !== id && !entry.dead);
 
   if (next.length !== current.length) {

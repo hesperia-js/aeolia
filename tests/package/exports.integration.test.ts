@@ -119,6 +119,7 @@ test("the published entry point resolves to the built ESM artifact", async () =>
         "publishObservedQueryValue",
         "predictionEditReceipt",
         "prepareMutationPrediction",
+        "prepareQueryPrediction",
         "querySuccessToken",
         "refreshPreparedQuery",
         "trackQuerySuccess",

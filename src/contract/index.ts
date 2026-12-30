@@ -107,4 +107,9 @@ export type {
 
 export { refreshPreparedQuery } from "./private-force.ts";
 export { querySuccessToken, trackQuerySuccess } from "../reactive/private-pull.ts";
-export { prepareMutationPrediction, predictionEditReceipt } from "./prediction-edit.ts";
+export {
+  prepareMutationPrediction,
+  predictionEditReceipt,
+  prepareQueryPrediction,
+  type QueryPrediction,
+} from "./prediction-edit.ts";

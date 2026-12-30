@@ -33,6 +33,8 @@ export interface QuerySource<T> {
 export interface Prediction<T> {
   readonly id: number;
   readonly apply: (current: T | undefined) => T | undefined;
+  /** A reversible Query layer belongs to its provider scope or a standalone owner. */
+  readonly queryOwner?: object;
   /** Whether the mutation that created this prediction completed successfully. */
   succeeded: boolean;
   dead: boolean;
@@ -54,7 +56,7 @@ export interface QueryProviderScope {
   readonly retired: Promise<void>;
   close(): void;
   readonly closed: boolean;
-  connect(removeCaller: () => void): void;
+  connect(removeCaller: () => void, beforeClose?: () => void): void;
   retain(request: QueryRequest): void;
 }
 
@@ -192,6 +194,8 @@ export interface StoreRuntime<T> {
   readonly committed: WritableSignal<T | undefined>;
   readonly hasCommittedSignal: WritableSignal<boolean>;
   readonly predictionStack: WritableSignal<readonly Prediction<T>[]>;
+  /** A Query projector is running before its first publication or during an edit. */
+  queryPredictionTrial?: boolean;
   readonly presence: WritableSignal<boolean>;
   readonly value: Computed<T | undefined>;
   readonly lifecycle: WritableSignal<number>;
