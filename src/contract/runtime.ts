@@ -202,6 +202,7 @@ export interface StoreRuntime<T> {
   callers: QueryCaller<T>[];
   /** A finite window has been created for this runtime at least once. */
   hasFiniteQueryWindow?: true;
+  queryDeadline?: { base: number; deadline: number };
   readonly requests: Set<QueryRequest>;
   readonly livenessStops: Unsubscribe[];
   readonly readStops: Unsubscribe[];

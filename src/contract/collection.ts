@@ -435,6 +435,7 @@ export function dropStore<T>(runtime: StoreRuntime<T>): void {
   if (!current()) return;
   writeAllStatuses(runtime);
   if (!current()) return;
+  runtime.queryDeadline = undefined;
   runtime.callers.length = 0;
   runtime.dropped = true;
   runtime.hasCommittedSignal.set(false);

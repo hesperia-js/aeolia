@@ -296,7 +296,11 @@ export function attachQueryProviderScope<T>(
     const { runtime } = caller;
     const position = runtime.callers.indexOf(caller);
 
-    if (position !== -1) runtime.callers.splice(position, 1);
+    if (position !== -1) {
+      runtime.queryDeadline = undefined;
+      runtime.callers.splice(position, 1);
+    }
+
     if (runtime.source === caller) runtime.source = runtime.callers.at(-1);
 
     // A removed caller no longer receives status updates from the shared Store.
@@ -577,7 +581,12 @@ export function publishObservedQueryValue<T, P>(
 
 export function addCaller<T>(runtime: StoreRuntime<T>, caller: QueryCaller<T>): void {
   if (caller.providerScope?.closed) throw new AbortError("The Query caller has retired.");
-  if (!runtime.callers.includes(caller)) runtime.callers.push(caller);
+
+  if (!runtime.callers.includes(caller)) {
+    runtime.queryDeadline = undefined;
+    runtime.callers.push(caller);
+  }
+
   runtime.dropped = false;
   touch(runtime);
 }
