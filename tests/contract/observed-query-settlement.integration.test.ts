@@ -5,6 +5,7 @@ import {
   createQuery,
   defineContract,
   observeQueryProgress,
+  signal,
   subscribe,
 } from "../../src/index.ts";
 import {
@@ -268,3 +269,52 @@ test("a qualified equal observation protects only that active execution, includi
     close();
   }
 });
+
+for (const mode of ["root-only", "child-only"] as const) {
+  test(`a cold total observes an equal Query success with a ${mode} pull check`, async () => {
+    const { store, calls, close } = await openMeter();
+    const amountState = signal(4);
+    const feeState = signal(3);
+    const previous = querySuccessToken(store);
+    const amount = computed(() => {
+      const value = amountState.get();
+
+      if (mode !== "child-only") return value;
+      if (!trackQuerySuccess(store)) throw new Error("Missing child pull tracking");
+      return value + (querySuccessToken(store) === previous ? 0 : 10);
+    });
+    const fee = computed(() => feeState.get());
+    const total = computed(() => {
+      const value = amount.get() + fee.get();
+
+      if (mode !== "root-only") return value;
+      if (!trackQuerySuccess(store)) throw new Error("Missing total pull tracking");
+      return value + (querySuccessToken(store) === previous ? 0 : 10);
+    });
+
+    try {
+      expect(previous).toBeDefined();
+      const original = store.value.get();
+
+      expect([total.get(), total.get(), total.get(), total.get()]).toStrictEqual([7, 7, 7, 7]);
+
+      const refresh = store.revalidate();
+
+      expect(calls).toHaveLength(2);
+      calls[1]!.resolve(original);
+      await refresh;
+      expect(store.value.get()).toBe(original);
+      expect(querySuccessToken(store)).not.toBe(previous);
+
+      expect(total.get()).toBe(17);
+      expect(total.get()).toBe(17);
+
+      amountState.set(6);
+      expect([total.get(), total.get()]).toStrictEqual([19, 19]);
+      feeState.set(4);
+      expect([total.get(), total.get()]).toStrictEqual([20, 20]);
+    } finally {
+      close();
+    }
+  });
+}
