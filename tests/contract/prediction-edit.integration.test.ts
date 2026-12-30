@@ -5,6 +5,7 @@ import {
   createGraph,
   createMutation,
   createQuery,
+  signal,
   subscribe,
 } from "../../src/index.ts";
 import {
@@ -15,7 +16,7 @@ import {
   refreshPreparedQuery,
   trackQuerySuccess,
 } from "../../src/contract/index.ts";
-import { batch } from "../../src/reactive/engine.ts";
+import { __internal, batch } from "../../src/reactive/engine.ts";
 import { testBackend } from "../../src/testing.ts";
 
 async function ledger() {
@@ -282,11 +283,15 @@ test("a sibling started during a throwing prediction delivery survives cleanup",
 test("a prepared refresh returns its own completion and equal success invalidates a saved calculation", async () => {
   const { graph, backend, store } = await ledger();
   const call = prepareQueryProviderCall<void, number, never>(graph.api.read, [undefined], []);
+  const stable = signal(7);
+  const unchanged = __internal.captureStateRevisions([stable]);
   let reads = 0;
   const score = computed(() => {
+    stable.get();
     trackQuerySuccess(store);
     return ++reads;
   });
+  const outer = computed(() => score.get() * 2);
 
   try {
     const initial = querySuccessToken(store);
@@ -294,6 +299,7 @@ test("a prepared refresh returns its own completion and equal success invalidate
     expect(initial).toBeDefined();
     expect(score.get()).toBe(1);
     expect(score.get()).toBe(1);
+    expect(outer.get()).toBe(2);
     const operation = refreshPreparedQuery(call);
 
     expect(backend.calls).toHaveLength(2);
@@ -305,6 +311,8 @@ test("a prepared refresh returns its own completion and equal success invalidate
     expect(store.value.get()).toBe(4);
     expect(querySuccessToken(operation.store)).toBe(querySuccessToken(store));
     expect(querySuccessToken(store)).not.toBe(initial);
+    expect(unchanged()).toBe(true);
+    expect(outer.get()).toBe(4);
     expect(score.get()).toBe(2);
     expect(score.get()).toBe(2);
     call.close();

@@ -1,8 +1,230 @@
 import { describe, expect, it } from "bun:test";
 
-import { Signal } from "../../src/index.ts";
+import { captureReactiveConstruction, Signal, subscribe } from "../../src/index.ts";
+import { __internal } from "../../src/reactive.ts";
+import { afterPropagation, batch, createObserver } from "../../src/reactive/index.ts";
 
 describe("canonical Signals graph behavior", () => {
+  it("keeps cold batch reads unwatched until a real observer activates the graph", () => {
+    const lifecycle: string[] = [];
+    const source = new Signal.State(1, {
+      [Signal.subtle.watched]() {
+        lifecycle.push("watched");
+      },
+      [Signal.subtle.unwatched]() {
+        lifecycle.push("unwatched");
+      },
+    });
+    const child = new Signal.Computed(() => source.get() * 2);
+    const total = new Signal.Computed(() => child.get() + 1);
+    const seen: number[] = [];
+    const observer = createObserver({
+      notify() {
+        afterPropagation(() => {
+          if (observer.check()) observer.track(() => seen.push(total.get()));
+        });
+      },
+    });
+
+    try {
+      batch(() => {
+        expect([total.get(), total.get(), total.get()]).toStrictEqual([3, 3, 3]);
+        source.set(2);
+        expect(total.get()).toBe(5);
+        expect(lifecycle).toStrictEqual([]);
+
+        observer.track(() => seen.push(total.get()));
+        expect(lifecycle).toStrictEqual(["watched"]);
+        batch(() => source.set(3));
+        expect(total.get()).toBe(7);
+        expect(seen).toStrictEqual([5]);
+      });
+
+      expect(seen).toStrictEqual([5, 7]);
+    } finally {
+      observer.dispose();
+    }
+
+    expect(lifecycle).toStrictEqual(["watched", "unwatched"]);
+  });
+
+  it("observes a warmed cold total after an idle write and nested batch", () => {
+    const left = new Signal.State(1);
+    const right = new Signal.State(2);
+    const doubled = new Signal.Computed(() => left.get() * 2);
+    const offset = new Signal.Computed(() => right.get() + 1);
+    const total = new Signal.Computed(() => doubled.get() + offset.get());
+    const tracked: number[] = [];
+    const delivered: number[] = [];
+    let notifications = 0;
+    const observer = createObserver({
+      notify() {
+        notifications += 1;
+        afterPropagation(() => {
+          if (observer.check()) observer.track(() => tracked.push(total.get()));
+        });
+      },
+    });
+    let stop: (() => void) | undefined;
+
+    try {
+      expect([total.get(), total.get(), total.get()]).toStrictEqual([5, 5, 5]);
+      left.set(3);
+      expect([total.get(), total.get(), total.get()]).toStrictEqual([9, 9, 9]);
+
+      batch(() => {
+        observer.track(() => tracked.push(total.get()));
+        stop = subscribe(total, (value) => delivered.push(value));
+        batch(() => {
+          right.set(4);
+          expect(total.get()).toBe(11);
+          expect(notifications).toBe(0);
+          expect(tracked).toStrictEqual([9]);
+          expect(delivered).toStrictEqual([9]);
+        });
+        expect(notifications).toBe(0);
+        expect(delivered).toStrictEqual([9]);
+      });
+
+      expect(notifications).toBe(1);
+      expect(tracked).toStrictEqual([9, 11]);
+      expect(delivered).toStrictEqual([9, 11]);
+      expect(total.get()).toBe(11);
+    } finally {
+      stop?.();
+      observer.dispose();
+    }
+  });
+
+  it("refreshes repeated cold reads across failures and switches to a nested source", () => {
+    const source = new Signal.State(1);
+    const useNested = new Signal.State(false);
+    const nested = new Signal.Computed(() => source.get() * 2);
+    const failure = new Error("negative");
+    let runs = 0;
+    const result = new Signal.Computed(() => {
+      runs += 1;
+      const value = useNested.get() ? nested.get() : source.get();
+
+      if (value < 0) throw failure;
+      return value;
+    });
+
+    expect([result.get(), result.get(), result.get(), runs]).toEqual([1, 1, 1, 1]);
+    source.set(-1);
+    for (let read = 0; read < 3; read++) expect(() => result.get()).toThrow(failure);
+    expect(runs).toBe(2);
+    source.set(3);
+    expect([result.get(), result.get(), result.get(), runs]).toEqual([3, 3, 3, 3]);
+    useNested.set(true);
+    expect([result.get(), result.get(), result.get(), runs]).toEqual([6, 6, 6, 4]);
+    source.set(5);
+    expect([result.get(), result.get(), runs]).toEqual([10, 10, 5]);
+  });
+
+  it("keeps cold and live reads current during batches and after unsubscribe", () => {
+    const first = new Signal.State(1);
+    const second = new Signal.State(2);
+    let runs = 0;
+    const total = new Signal.Computed(() => {
+      runs += 1;
+      return first.get() + second.get();
+    });
+
+    expect([total.get(), total.get(), runs]).toEqual([3, 3, 1]);
+    batch(() => {
+      first.set(2);
+      expect(total.get()).toBe(4);
+      second.set(3);
+      expect(total.get()).toBe(5);
+    });
+    expect(total.get()).toBe(5);
+    const values: number[] = [];
+    const stop = subscribe(total, (value) => values.push(value));
+
+    try {
+      first.set(4);
+      expect(values).toEqual([5, 7]);
+    } finally {
+      stop();
+    }
+
+    second.set(4);
+    expect(values).toEqual([5, 7]);
+    expect([total.get(), total.get()]).toEqual([8, 8]);
+  });
+
+  it("observes native State publication before notifications on a warm cold Computed", () => {
+    const state = new Signal.State("browser");
+    let runs = 0;
+    const label = new Signal.Computed(() => {
+      runs += 1;
+      return state.get().toUpperCase();
+    });
+
+    expect([label.get(), label.get(), runs]).toEqual(["BROWSER", "BROWSER", 1]);
+    const publication = __internal.prepareReactivePublication([
+      { target: state, construction: captureReactiveConstruction(state), value: "server" },
+    ]);
+
+    publication.publish();
+
+    try {
+      expect([label.get(), label.get(), runs]).toEqual(["SERVER", "SERVER", 2]);
+    } finally {
+      publication.notify();
+    }
+  });
+
+  it("rechecks adopted nested Computeds after a State-free publication", () => {
+    const source = new Signal.State(1);
+    let nestedValue = 5;
+    let baselineCurrent = true;
+    let useNested = false;
+    const nested = new Signal.Computed(() => nestedValue);
+    const result = new Signal.Computed(() => (useNested ? nested.get() : source.get()));
+
+    expect(nested.get()).toBe(5);
+    expect([result.get(), result.get()]).toEqual([1, 1]);
+    useNested = true;
+    const publication = __internal.prepareReactivePublication(
+      [],
+      [
+        {
+          target: nested,
+          construction: captureReactiveConstruction(nested),
+          sources: [],
+          hasValue: true,
+          hasError: false,
+          value: 5,
+          error: undefined,
+          semanticCurrent: () => baselineCurrent,
+        },
+        {
+          target: result,
+          construction: captureReactiveConstruction(result),
+          sources: [nested],
+          hasValue: true,
+          hasError: false,
+          value: 5,
+          error: undefined,
+          semanticCurrent: () => baselineCurrent,
+        },
+      ],
+    );
+
+    publication.publish();
+
+    try {
+      expect(result.get()).toBe(5);
+      nestedValue = 8;
+      baselineCurrent = false;
+      expect(result.get()).toBe(8);
+    } finally {
+      publication.notify();
+    }
+  });
+
   it("settles an uneven reconverging graph exactly once per pull", () => {
     const source = new Signal.State(1);
     const left = new Signal.Computed(() => source.get() + 1);

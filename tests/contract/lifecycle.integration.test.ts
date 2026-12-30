@@ -14,7 +14,7 @@ import {
   Fault,
 } from "../../src/index.ts";
 import { testBackend } from "../../src/testing.ts";
-import { observeGraphDisposal } from "../../src/contract/engine.ts";
+import { __internal as graphInternal, observeGraphDisposal } from "../../src/contract/engine.ts";
 
 beforeEach(() => {
   jest.useFakeTimers();
@@ -2959,5 +2959,96 @@ it("joins original queries after cancellation and prior void graph disposal", as
     if (!cancelledResolved) backend.resolve(cancelledCall, 42);
     if (!disposedResolved && disposedCall !== undefined) backend.resolve(disposedCall, 84);
     graph.dispose();
+  }
+});
+
+it("cancels query-only work without enumerating retained raw stores", async () => {
+  const backend = testBackend();
+  const query = createQuery({
+    name: "query-only",
+    key: (id: string) => `query-only/${id}`,
+    fetch: backend.respond<string, number>("query-only"),
+  });
+  const graph = createGraph({
+    contract: defineContract({ namespace: "query-only", operations: { nested: { query } } }),
+  });
+  const pending = graph.api.nested.query("pending");
+  const ready = pending.ready;
+  const stores = graphInternal.runtimeOf(pending).graph.__runtime.stores;
+  let scans = 0;
+
+  try {
+    Object.defineProperty(stores, "values", {
+      configurable: true,
+      value() {
+        scans++;
+        throw new Error("Query-only cancellation enumerated raw stores");
+      },
+    });
+    const reason = new Error("cancel query");
+
+    graph.cancelPending(reason);
+
+    expect(scans).toBe(0);
+    expect(backend.calls[0]!.aborted).toBe(true);
+    await expect(ready).rejects.toBe(reason);
+    backend.resolve(backend.calls[0]!, 42);
+    await flush();
+    expect(pending.value.get()).toBeUndefined();
+    expect(pending.error.get()).toBe(reason);
+    expect(graph.resetVersion.get()).toBe(0);
+  } finally {
+    Reflect.deleteProperty(stores, "values");
+    if (!backend.calls[0]!.settled) backend.resolve(backend.calls[0]!, 42);
+    await graph.retire();
+  }
+});
+
+it("preserves an ordinary stream closure caused by a query abort during cancellation", async () => {
+  const backend = testBackend();
+  const caller = new AbortController();
+  const original = new Error("stream caller closed first");
+  const cancellation = new Error("cancel graph work");
+  const fetch = backend.respond<void, number>("ordered-query");
+  const query = createQuery({
+    name: "ordered-query",
+    key: () => "ordered-query/one",
+    fetch: (input: void, options) => {
+      options.abortSignal.addEventListener("abort", () => caller.abort(original), { once: true });
+      return fetch(input, options);
+    },
+  });
+  const open = backend.stream<void, number>("ordered-stream");
+  let streamSignal: AbortSignal | undefined;
+  const stream = createStream({
+    name: "ordered-stream",
+    key: () => "ordered-stream/one",
+    open: (input: void, options) => {
+      streamSignal = options.abortSignal;
+      return open(input, options);
+    },
+  });
+  const graph = createGraph({
+    contract: defineContract({ namespace: "ordered-cancellation", operations: { query, stream } }),
+  });
+
+  try {
+    const pending = graph.api.query();
+    const ready = pending.ready;
+    const retained = graph.api.stream(undefined, { initial: 7, abortSignal: caller.signal });
+
+    graph.cancelPending(cancellation);
+    await expect(ready).rejects.toBe(cancellation);
+    backend.resolve(backend.calls[0]!, 42);
+    await flush();
+    expect(caller.signal.reason).toBe(original);
+    expect(streamSignal?.reason).toBe(original);
+    expect(backend.calls[1]!.aborted).toBe(true);
+    expect(retained.status.get()).toBe("closed");
+    expect(retained.value.get()).toBe(7);
+    expect(graph.resetVersion.get()).toBe(0);
+  } finally {
+    if (!backend.calls[0]!.settled) backend.resolve(backend.calls[0]!, 42);
+    await graph.retire();
   }
 });
