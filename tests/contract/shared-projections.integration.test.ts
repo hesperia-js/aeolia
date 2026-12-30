@@ -583,9 +583,13 @@ it("refuses a changed positioned seed without publishing and accepts the restore
     const reader = { signal: new AbortController().signal };
     const released: object[] = [];
     const opened: object[] = [];
+    const acknowledged: number[] = [];
     let reservedSeed: unknown;
-    const current = (id: string, candidate: typeof reader, after: number, seed: unknown) =>
-      id === "item" && candidate === reader && after === 5 && seed === reservedSeed;
+    let currentChecks = 0;
+    const current = (id: string, candidate: typeof reader, after: number, seed: unknown) => {
+      currentChecks += 1;
+      return id === "item" && candidate === reader && after === 5 && seed === reservedSeed;
+    };
     const stream = createPositionedStream<string, number, string, number, typeof reader>({
       name: "positioned-seed",
       key: (id) => "positioned/" + id,
@@ -600,7 +604,9 @@ it("refuses a changed positioned seed without publishing and accepts the restore
         validateReader: (id, candidate, after, _checkpoint, seed) =>
           current(id, candidate, after, seed),
         isReaderCurrent: current,
-        acknowledge: () => undefined,
+        acknowledge: (_id, _reader, receipt) => {
+          acknowledged.push(receipt.position);
+        },
         releaseReader(_id, candidate) {
           released.push(candidate);
         },
@@ -633,11 +639,27 @@ it("refuses a changed positioned seed without publishing and accepts the restore
         values: [[4], 14],
         resumable: true,
       });
-      const seed = {
+      const seedFields = {
         boundary: { kind: "event" as const, after: 5 },
         base: { present: true as const, value: 4 },
         values: [[4], 14] as [readonly number[], number],
       };
+
+      let refuseDescriptor = false;
+      let descriptorReads = 0;
+      const seed = new Proxy(seedFields, {
+        getOwnPropertyDescriptor(target, key) {
+          if (key === "values") {
+            descriptorReads += 1;
+
+            if (refuseDescriptor) {
+              return { configurable: true, enumerable: true, get: () => target.values };
+            }
+          }
+
+          return Reflect.getOwnPropertyDescriptor(target, key);
+        },
+      });
 
       reservedSeed = seed;
       let positionedSlot: string | undefined;
@@ -706,6 +728,21 @@ it("refuses a changed positioned seed without publishing and accepts the restore
         expect(opened).toEqual([]);
         expect(released).toEqual([]);
         seed.values[1] = 14;
+
+        const readsBefore = descriptorReads;
+        const checksBefore = currentChecks;
+
+        refuseDescriptor = true;
+        expect(prepare).toThrow("Positioned Store seeds require own data fields.");
+        expect(descriptorReads).toBeGreaterThan(readsBefore);
+        expect(currentChecks).toBeGreaterThan(checksBefore);
+        expect(() => receiverClaim.store.value.get()).toThrow(
+          "The positioned reader Store is dormant",
+        );
+        expect(opened).toEqual([]);
+        expect(acknowledged).toEqual([]);
+        expect(released).toEqual([]);
+        refuseDescriptor = false;
       }
 
       const adoption = prepare();
@@ -722,12 +759,19 @@ it("refuses a changed positioned seed without publishing and accepts the restore
       expect(restoredTotal.value.get()).toBe(14);
       receiverClaim.restoration.activate();
       expect(opened).toEqual([reader]);
+      expect(acknowledged).toEqual([]);
       const suffix = until(restoredTotal.value, (value) => value === 17);
 
       backend.emit("positioned-suffix", { position: 6, value: 3 });
       await suffix;
       expect(restoredHistory.value.get()).toEqual([4, 3]);
       expect(restoredTotal.value.get()).toBe(17);
+      expect(acknowledged).toEqual([]);
+      const receipt = positionedFoldReceipt(restoredHistory);
+
+      if (!receipt) throw new Error("Missing positioned suffix receipt.");
+      acknowledgePositionedFold(restoredHistory, receipt);
+      expect(acknowledged).toEqual([6]);
     } finally {
       receiver.dispose();
       sender.dispose();
