@@ -200,6 +200,9 @@ it("invalidates only the adopted siblings owned by a disposed query graph", asyn
     expect(client.runs).toStrictEqual([0, 0, 0, 0]);
 
     receivers[0].dispose();
+    await receivers[0].retire();
+    expect(receivers[0].active).toBe(false);
+    expect(receivers[1].active).toBe(true);
     expect(() => client.roots[0]!.get()).toThrow("disposed");
     expect(() => client.roots[1]!.get()).toThrow("disposed");
     expect(client.roots.slice(2).map((row) => row.get())).toStrictEqual([10, 11]);
@@ -284,4 +287,79 @@ it("checks the adopted amount of each row before its shared subtotal", async () 
   target.amounts[2]!.set(7);
   expect(target.read()).toStrictEqual([0.25, 0.5, 0.875]);
   expect(target.runs).toStrictEqual([2, 2, 1]);
+});
+
+it("restores a reversed ledger with a shared trailing subtotal across 3000 rows", async () => {
+  function ledger(initial: boolean) {
+    const amounts = Array.from({ length: 3000 }, (_, index) => signal(initial ? index + 1 : 0));
+    const rate = signal(initial ? 2 : 0);
+    const subtotal = computed(() => rate.get() * 10);
+    const runs = Array<number>(3000).fill(0);
+    const rows = amounts.map((amount, index) =>
+      computed(() => {
+        runs[index]! += 1;
+        if (index % 2 === 0) return subtotal.get() + amount.get();
+        return amount.get() + subtotal.get();
+      }),
+    );
+    const roots = rows
+      .toReversed()
+      .flatMap<Readable<number>>((row, index) => [row, amounts[index]!]);
+
+    roots.splice(1500, 0, rate, subtotal);
+
+    return { amounts, rate, rows, roots, runs };
+  }
+
+  const source = ledger(true);
+  const target = ledger(false);
+  const expected = source.rows.map((row) => row.get());
+
+  expect(expected).toStrictEqual(Array.from({ length: 3000 }, (_, index) => index + 21));
+  const capture = prepareRequiredTransferCapture({
+    graphs: [],
+    roots: source.roots.map((source) => ({
+      source,
+      construction: captureReactiveConstruction(source),
+    })),
+    codec: requiredTransferCodec,
+  });
+  const sealed = capture.seal();
+
+  if (!sealed) throw new Error("Capture did not seal");
+  sealed.publish();
+  sealed.notifications.deliver();
+  await capture.retired;
+
+  const plan = prepareRequiredTransferAdoption(capture.image, {
+    graphs: [],
+    sources: [],
+    reactive: target.roots.map((target, index) => ({
+      slot: capture.image.roots[index]!,
+      target,
+      construction: captureReactiveConstruction(target),
+    })),
+    codec: requiredTransferCodec,
+    mappedStateWrites: [],
+  });
+  const commit = plan.seal();
+
+  if (!commit) throw new Error("Adoption did not seal");
+  commit.publish();
+  commit.notifications.deliver();
+  await plan.retired;
+
+  expect(target.rows.map((row) => row.get())).toStrictEqual(expected);
+  expect(target.runs).toStrictEqual(Array<number>(3000).fill(0));
+  target.amounts[1500]!.set(9000);
+  const edited = expected.slice();
+
+  edited[1500] = 9020;
+  expect(target.rows.map((row) => row.get())).toStrictEqual(edited);
+  expect(target.runs).toStrictEqual(Array.from({ length: 3000 }, (_, index) => +(index === 1500)));
+  target.rate.set(3);
+  expect(target.rows.map((row) => row.get())).toStrictEqual(edited.map((value) => value + 10));
+  expect(target.runs).toStrictEqual(
+    Array.from({ length: 3000 }, (_, index) => 1 + +(index === 1500)),
+  );
 });
