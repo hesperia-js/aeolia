@@ -349,6 +349,8 @@ export function startQueryRequest<T>(
     issued = request;
 
     runtime.source = source;
+    // Admission invalidates a miss for the current generation.
+    runtime.requestMissGeneration = undefined;
     runtime.requests.add(request);
     updateCollectionCandidate(runtime);
     const predecessor = runtime.activeRequest;

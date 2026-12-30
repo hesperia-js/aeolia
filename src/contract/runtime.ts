@@ -203,6 +203,7 @@ export interface StoreRuntime<T> {
   /** A finite window has been created for this runtime at least once. */
   hasFiniteQueryWindow?: true;
   readonly requests: Set<QueryRequest>;
+  requestMissGeneration?: number;
   readonly livenessStops: Unsubscribe[];
   readonly readStops: Unsubscribe[];
   keyedKind?: "query" | "stream";
