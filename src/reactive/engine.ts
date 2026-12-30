@@ -89,6 +89,7 @@ interface ComputedNode<T> extends NodeBase<T> {
   readonly compute: (this: Computed<T>) => T;
   dependencies: Node<unknown>[];
   dependencyTokens: Map<Node<unknown>, number>;
+  validatedSignals?: object;
   capturedReadTokens?: ReadonlyMap<Node<unknown>, number>;
   changedDuringReads?: boolean;
   hasRun: boolean;
@@ -145,6 +146,7 @@ const watcherStates = new WeakMap<object, WatcherState>();
 const observerStates = new WeakMap<object, ObserverState>();
 
 let anonymousReadableId = 0;
+let unchangedSignals: object | undefined;
 
 const trackingStack: ComputationFrame[] = [];
 let trackingSuppressed = 0;
@@ -447,6 +449,7 @@ function replaceDependencies(node: ComputedNode<unknown>, next: Node<unknown>[])
   checkNewEdges(node, next);
   node.dependencies = next;
   node.dependencyTokens = new Map(next.map((dependency) => [dependency, dependency.token]));
+  node.validatedSignals = undefined;
   if (!node.live) return;
 
   for (const dependency of previous) {
@@ -517,7 +520,18 @@ function dependenciesChanged(
 }
 
 function dependencyChanged(node: ComputedNode<unknown>): boolean {
-  return dependenciesChanged(node.dependencies, node.dependencyTokens);
+  if (node.live) return dependenciesChanged(node.dependencies, node.dependencyTokens);
+  if (unchangedSignals !== undefined && node.validatedSignals === unchangedSignals) return false;
+
+  for (const dependency of node.dependencies) {
+    if (dependency.kind === "computed")
+      return dependenciesChanged(node.dependencies, node.dependencyTokens);
+
+    if (dependency.token !== node.dependencyTokens.get(dependency)) return true;
+  }
+
+  node.validatedSignals = unchangedSignals ??= {};
+  return false;
 }
 
 function adoptedBaselineCurrent(baseline: AdoptedBaseline): boolean {
@@ -1080,6 +1094,7 @@ function invokeStateEquals<T>(node: Node<T>, a: T, b: T): boolean {
 }
 
 function installNodeValue<T>(node: SignalNode<T>, value: T): void {
+  unchangedSignals = undefined;
   node.value = value;
   node.token += 1;
 }
@@ -1687,6 +1702,7 @@ function prepareReactivePublication(
     publish(): void {
       if (published) throw new TypeError("State publication was already applied");
       published = true;
+      unchangedSignals = undefined;
 
       for (let index = 0; index < prepared.length; index += 1) {
         const { node, value, changed } = prepared[index]!;
@@ -1699,6 +1715,7 @@ function prepareReactivePublication(
         const { node, sources, cache, tokens, baseline, graphId, token } = preparedComputed[index]!;
 
         checkNewEdges(node, sources);
+        node.validatedSignals = undefined;
         node.dependencies = sources;
         node.dependencyTokens = tokens;
         node.capturedReadTokens = tokens;
