@@ -779,6 +779,13 @@ test("keeps an adopted Query derivation cold on the first status read and follow
     assert.equal(restored.get(), "ready:8");
     assert.equal(calls, 2);
     assert.equal(reads, 2);
+    const equalRefresh = claim.store.revalidate();
+
+    assert.equal(restored.get(), "revalidating:8");
+    await equalRefresh;
+    assert.equal(restored.get(), "ready:8");
+    assert.equal(calls, 3);
+    assert.equal(reads, 4);
   } finally {
     next.resolve(8);
     replica.dispose();
@@ -902,6 +909,9 @@ test("adopts required query caches with local precedence and ordered publication
       );
       const localState = signal(0);
       const mappedState = signal("previous");
+      const label = computed(() => mappedState.get().toUpperCase());
+
+      assert.deepEqual([label.get(), label.get()], ["PREVIOUS", "PREVIOUS"]);
       const journal = { revision: "old" };
       let evaluations = 0;
       const view = computed(() => {
@@ -1021,6 +1031,7 @@ test("adopts required query caches with local precedence and ordered publication
         assert.ok(cut);
         cut.publish();
         assert.deepEqual(observations, []);
+        assert.equal(label.get(), "NEW");
         journal.revision = "new";
         cut.notifications.deliver();
         await prepared.retired;

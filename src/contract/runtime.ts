@@ -202,7 +202,9 @@ export interface StoreRuntime<T> {
   callers: QueryCaller<T>[];
   /** A finite window has been created for this runtime at least once. */
   hasFiniteQueryWindow?: true;
+  queryDeadline?: { base: number; deadline: number };
   readonly requests: Set<QueryRequest>;
+  requestMissGeneration?: number;
   readonly livenessStops: Unsubscribe[];
   readonly readStops: Unsubscribe[];
   keyedKind?: "query" | "stream";
@@ -261,6 +263,8 @@ export interface GraphRuntimeState<C extends Contract> {
   readonly maxPredictions: number;
   readonly onUnobservedFault?: (error: unknown) => void;
   stores: Map<string, StoreRuntime<unknown>>;
+  /** Whether the contract declares any ordinary or positioned stream members. */
+  hasStreamMembers: boolean;
   /** Stream addresses are owned by their bindings and stay outside the raw key map. */
   readonly scopedStores: Set<StoreRuntime<unknown>>;
   readonly subscriptionScope: { closed: boolean; readonly readables: Set<Readable<unknown>> };

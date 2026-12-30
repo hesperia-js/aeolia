@@ -15,10 +15,14 @@ function matchesCurrentRequest<T>(runtime: StoreRuntime<T>, request: QueryReques
 }
 
 export function isCurrentRequest<T>(runtime: StoreRuntime<T>): QueryRequest | undefined {
+  if (runtime.requests.size === 0 || runtime.requestMissGeneration === runtime.generation)
+    return undefined;
+
   for (const request of runtime.requests) {
     if (matchesCurrentRequest(runtime, request)) return request;
   }
 
+  runtime.requestMissGeneration = runtime.generation;
   return undefined;
 }
 

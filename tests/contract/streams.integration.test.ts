@@ -6,6 +6,7 @@ import {
   prepareRequiredTransferCapture,
   prepareRequiredTransferAdoption,
   defineContract,
+  createPositionedStream,
   createStream,
   project,
   snapshot,
@@ -2109,4 +2110,113 @@ describe("stream stores", () => {
     expect(runtime.generation).toBe(afterWrite + 1);
     graph.dispose();
   });
+});
+
+it("cancels nested ordinary and positioned streams and ignores their late reads", async () => {
+  const ordinaryNext = Promise.withResolvers<IteratorResult<number>>();
+  const positionedNext =
+    Promise.withResolvers<IteratorResult<{ position: number; value: number }>>();
+  const signals: AbortSignal[] = [];
+  const ordinary = createStream({
+    name: "nested-ordinary",
+    key: () => "nested-ordinary/one",
+    open(_input: void, { abortSignal }): AsyncIterable<number> {
+      signals.push(abortSignal);
+      return {
+        [Symbol.asyncIterator]: () => ({
+          next: () => ordinaryNext.promise,
+          return: async () => ({ done: true as const, value: undefined }),
+        }),
+      };
+    },
+  });
+  const positioned = createPositionedStream<void, number, string, number, object>({
+    name: "nested-positioned",
+    key: () => "nested-positioned/one",
+    source: {
+      open(_input, { abortSignal }) {
+        signals.push(abortSignal);
+        return {
+          [Symbol.asyncIterator]: () => ({
+            next: () => positionedNext.promise,
+            return: async () => ({ done: true as const, value: undefined }),
+          }),
+        };
+      },
+      validateReader: () => false,
+      isReaderCurrent: () => false,
+      acknowledge: () => undefined,
+      releaseReader: () => undefined,
+    },
+  });
+  const graph = createGraph({
+    contract: defineContract({
+      namespace: "nested-streams",
+      operations: { nested: { ordinary, deeper: { positioned } } },
+    }),
+  });
+  const first = graph.api.nested.ordinary(undefined, { initial: 1 });
+  const second = graph.api.nested.deeper.positioned();
+  const reason = new Error("cancel nested streams");
+
+  try {
+    expect(signals).toHaveLength(2);
+    graph.cancelPending(reason);
+    expect(signals.map((signal) => signal.reason)).toStrictEqual([reason, reason]);
+    expect(first.status.get()).toBe("closed");
+    expect(second.status.get()).toBe("closed");
+    ordinaryNext.resolve({ done: false, value: 9 });
+    positionedNext.resolve({ done: false, value: { position: 1, value: 10 } });
+    await flush();
+    expect(first.value.get()).toBe(1);
+    expect(second.available.get()).toBe(false);
+    expect(graph.resetVersion.get()).toBe(0);
+  } finally {
+    ordinaryNext.resolve({ done: true, value: undefined });
+    positionedNext.resolve({ done: true, value: undefined });
+    await graph.retire();
+  }
+});
+
+it("guards cancellation before closing same-key scoped and ordinary streams", async () => {
+  const backend = testBackend();
+  const stream = numberStream(backend, "same-key-cancel");
+  const graph = createGraph({
+    contract: defineContract({ namespace: "same-key-cancel", operations: { stream } }),
+  });
+  const firstScope = createStreamScope(graph);
+  const secondScope = createStreamScope(graph);
+  const first = firstScope.bind(stream, graph.api.stream).prepare(undefined);
+  const second = secondScope.bind(stream, graph.api.stream).prepare(undefined);
+  const reason = new Error("cancel all sessions");
+
+  try {
+    const ordinary = graph.api.stream(undefined, { initial: 1 });
+
+    first.activate();
+    second.activate();
+    first.store.set(2);
+    second.store.set(3);
+
+    expect(() => withoutWrites(() => graph.cancelPending(reason))).toThrow("write-forbidden");
+    expect(backend.calls.map((call) => call.aborted)).toStrictEqual([false, false, false]);
+    expect(first.isCurrent()).toBe(true);
+    expect(second.isCurrent()).toBe(true);
+    expect([ordinary.value.get(), first.store.value.get(), second.store.value.get()]).toStrictEqual(
+      [1, 2, 3],
+    );
+
+    graph.cancelPending(reason);
+    expect(backend.calls.map((call) => call.aborted)).toStrictEqual([true, true, true]);
+    expect(first.abortSignal.reason).toBe(reason);
+    expect(second.abortSignal.reason).toBe(reason);
+    expect((await first.detached).reason).toBe(reason);
+    expect((await second.detached).reason).toBe(reason);
+    expect([ordinary.value.get(), first.store.value.get(), second.store.value.get()]).toStrictEqual(
+      [1, 2, 3],
+    );
+    await Promise.all([first.retired, second.retired]);
+  } finally {
+    await Promise.allSettled([firstScope.retire(), secondScope.retire(), graph.retire()]);
+  }
 });

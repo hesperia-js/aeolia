@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, jest } from "bun:test";
 import { Fault, onFault } from "../../src/fault.ts";
 import { subscribe, watch } from "../../src/reactive.ts";
-import { createGraph } from "../../src/contract/index.ts";
+import { createGraph, prepareQueryProviderCall } from "../../src/contract/index.ts";
 import { snapshot } from "../../src/realm.ts";
 import { preparePassiveTransferClaim } from "../../src/index.ts";
 import {
@@ -38,6 +38,117 @@ function userQuery(backend: ReturnType<typeof testBackend>) {
 }
 
 describe("query stores and freshness", () => {
+  it("joins the current refresh after a finite deadline and synchronous abort reentry", async () => {
+    type Input = { readonly id: string; readonly source: string };
+    const requests: Array<{
+      source: string;
+      at: number;
+      signal: AbortSignal;
+      result: PromiseWithResolvers<number>;
+    }> = [];
+    let onAbort = (): void => undefined;
+    const query = createQuery({
+      name: "users.deadline-join",
+      key: (input: Input) => input.id,
+      fetch: (input: Input, { abortSignal }) => {
+        const result = Promise.withResolvers<number>();
+
+        requests.push({ source: input.source, at: Date.now(), signal: abortSignal, result });
+        if (requests.length === 2) abortSignal.addEventListener("abort", onAbort, { once: true });
+        return result.promise;
+      },
+    });
+    const graph = createGraph({
+      contract: defineContract({ namespace: "deadlines", operations: { query } }),
+    });
+    const slowInput: Input = { id: "shared", source: "slow" };
+    const fastInput: Input = { id: "shared", source: "fast" };
+    const nestedInput: Input = { id: "shared", source: "nested" };
+    const nested: Array<ReturnType<typeof graph.api.query>> = [];
+    let nestedReady: Promise<number> | undefined;
+
+    onAbort = () => {
+      const acquired = graph.api.query(nestedInput, { revalidateAfterMs: 5 });
+
+      nested.push(acquired);
+      nestedReady = acquired.ready;
+      void nestedReady.catch(() => undefined);
+    };
+
+    let stop: (() => void) | undefined;
+
+    try {
+      const slow = graph.api.query(slowInput, { revalidateAfterMs: 50 });
+      const ready = slow.ready;
+
+      requests[0]!.result.resolve(7);
+      expect(await ready).toBe(7);
+      const values: number[] = [];
+
+      stop = subscribe(slow.value, (value) => {
+        if (value !== undefined) values.push(value);
+      });
+
+      jest.advanceTimersByTime(1);
+      const fast = graph.api.query(fastInput, { revalidateAfterMs: 5 });
+
+      expect(fast.status.get()).toBe("ready");
+      jest.advanceTimersByTime(3);
+      expect(requests).toHaveLength(1);
+      jest.advanceTimersByTime(1);
+      expect(requests.map(({ source, at }) => [source, at])).toStrictEqual([
+        ["slow", 0],
+        ["fast", 5],
+      ]);
+      expect(slow.status.get()).toBe("revalidating");
+
+      const forced = slow.revalidate();
+
+      expect(requests.map(({ source, at }) => [source, at])).toStrictEqual([
+        ["slow", 0],
+        ["fast", 5],
+        ["nested", 5],
+        ["slow", 5],
+      ]);
+      expect(nested).toHaveLength(1);
+      expect(requests[1]!.signal.aborted).toBe(true);
+      expect(requests[2]!.signal.aborted).toBe(false);
+      expect(requests[3]!.signal.aborted).toBe(false);
+      expect(fast.status.get()).toBe("revalidating");
+
+      requests[3]!.result.resolve(9);
+      await forced;
+      expect(await nestedReady).toBe(9);
+      expect(values).toStrictEqual([7, 9]);
+
+      requests[2]!.result.resolve(2);
+      requests[1]!.result.reject(new Error("obsolete timed request"));
+      await Promise.allSettled([requests[1]!.result.promise, requests[2]!.result.promise]);
+      await flush();
+      expect(slow.value.get()).toBe(9);
+      expect(fast.status.get()).toBe("ready");
+      expect(slow.error.get()).toBeUndefined();
+      expect(values).toStrictEqual([7, 9]);
+
+      const equal = slow.revalidate();
+
+      expect(requests.map(({ source, at }) => [source, at])).toStrictEqual([
+        ["slow", 0],
+        ["fast", 5],
+        ["nested", 5],
+        ["slow", 5],
+        ["slow", 5],
+      ]);
+      requests[4]!.result.resolve(9);
+      await equal;
+      expect(values).toStrictEqual([7, 9]);
+      expect(slow.status.get()).toBe("ready");
+    } finally {
+      stop?.();
+      graph.dispose();
+    }
+  });
+
   it("uses member calls as the fetch trigger and keeps reads inert", async () => {
     const backend = testBackend();
     const query = userQuery(backend);
@@ -181,6 +292,96 @@ describe("query stores and freshness", () => {
     expect(original.status.get()).toBe("ready");
     expect(backend.calls).toHaveLength(1);
     stop();
+    graph.dispose();
+  });
+
+  it("replaces a retired unlimited caller with an earlier finite deadline", async () => {
+    const backend = testBackend();
+    const query = userQuery(backend);
+    const graph = createGraph({
+      contract: defineContract({ namespace: "operations", operations: { query } }),
+    });
+    const input = { id: "replacement" };
+    const slow = graph.api.query(input, { revalidateAfterMs: 50 });
+    const provider = prepareQueryProviderCall(graph.api.query, [input], []);
+    const unlimited = provider.acquire();
+    const ready = slow.ready;
+
+    backend.resolve(backend.calls[0]!, input);
+    await ready;
+    const stop = watch(slow.value, () => undefined);
+
+    jest.advanceTimersByTime(1);
+    provider.close();
+    await provider.retired;
+    const fast = graph.api.query(input, { revalidateAfterMs: 5 });
+
+    jest.advanceTimersByTime(3);
+    expect(backend.calls).toHaveLength(1);
+    expect(fast.status.get()).toBe("ready");
+    jest.advanceTimersByTime(1);
+    expect(backend.calls).toHaveLength(2);
+    expect(fast.status.get()).toBe("revalidating");
+    expect(unlimited.status.get()).toBe("ready");
+    stop();
+    graph.dispose();
+  });
+
+  it("preserves a deadline added by a reentrant window getter", async () => {
+    const backend = testBackend();
+    const query = userQuery(backend);
+    const graph = createGraph({
+      contract: defineContract({ namespace: "operations", operations: { query } }),
+    });
+    const input = { id: "getter" };
+    const slow = graph.api.query(input, {
+      get revalidateAfterMs() {
+        graph.api.query(input, { revalidateAfterMs: 5 });
+        return 50;
+      },
+    });
+    const stop = watch(slow.value, () => undefined);
+    const ready = slow.ready;
+
+    backend.resolve(backend.calls[0]!, input);
+    await ready;
+    jest.advanceTimersByTime(5);
+    expect(backend.calls).toHaveLength(2);
+    expect(slow.status.get()).toBe("revalidating");
+    stop();
+    graph.dispose();
+  });
+
+  it("uses the new deadline after collection and landing at the same clock time", async () => {
+    const backend = testBackend();
+    const query = userQuery(backend);
+    const graph = createGraph({
+      contract: defineContract({ namespace: "operations", operations: { query } }),
+      idleMs: 0,
+    });
+    const input = { id: "same-clock" };
+    const slow = graph.api.query(input, { revalidateAfterMs: 50 });
+    const stopSlow = watch(slow.value, () => undefined);
+    const ready = slow.ready;
+
+    backend.resolve(backend.calls[0]!, input);
+    await ready;
+    stopSlow();
+    await flush();
+    expect(Date.now()).toBe(0);
+    expect(slow.value.get()).toBeUndefined();
+
+    const fast = graph.api.query(input, { revalidateAfterMs: 5 });
+    const stopFast = watch(fast.value, () => undefined);
+    const rejoined = fast.ready;
+
+    backend.resolve(backend.calls[1]!, input);
+    await rejoined;
+    expect(Date.now()).toBe(0);
+    jest.advanceTimersByTime(5);
+    expect(backend.calls).toHaveLength(3);
+    expect(fast.status.get()).toBe("revalidating");
+    stopFast();
     graph.dispose();
   });
 

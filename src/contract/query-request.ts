@@ -349,6 +349,8 @@ export function startQueryRequest<T>(
     issued = request;
 
     runtime.source = source;
+    // Admission invalidates a miss for the current generation.
+    runtime.requestMissGeneration = undefined;
     runtime.requests.add(request);
     updateCollectionCandidate(runtime);
     const predecessor = runtime.activeRequest;
@@ -509,6 +511,7 @@ export function callerForSource<T>(
     asWindow(undefined, source.query.revalidateAfterMs),
   );
 
+  runtime.queryDeadline = undefined;
   runtime.callers.push(caller);
   return caller;
 }
@@ -540,11 +543,18 @@ function storeTimerSchedule<T>(runtime: StoreRuntime<T>, at: number) {
 
   if (deadline === undefined && !runtime.hasFiniteQueryWindow) return;
 
+  const cached = runtime.queryDeadline;
+
+  if (!runtime.invalidated && cached?.base === base && cached.deadline > at) return cached;
+
+  let elapsed = false;
+
   for (const caller of runtime.callers) {
     if (!Number.isFinite(caller.windowMs)) continue;
     const candidate = base + caller.windowMs;
 
     if (candidate <= at) {
+      elapsed = true;
       if (runtime.valueLive || caller.statusCell.peek() === "ready") deadline = at;
       continue;
     }
@@ -553,7 +563,11 @@ function storeTimerSchedule<T>(runtime: StoreRuntime<T>, at: number) {
   }
 
   if (deadline === undefined) return;
-  return { base, deadline };
+  const schedule = { base, deadline };
+
+  // Elapsed windows depend on current status. Only reuse future deadlines.
+  if (!elapsed && !runtime.invalidated && deadline > at) runtime.queryDeadline = schedule;
+  return schedule;
 }
 
 export function armStoreTimer<T>(runtime: StoreRuntime<T>): void {

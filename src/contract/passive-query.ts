@@ -1472,6 +1472,7 @@ export function preparePassiveTransferPublication(
           runtime.lastLandingAt = planned.lastLandingAt;
           runtime.generation = planned.generation;
           runtime.dropped = false;
+          runtime.queryDeadline = undefined;
           runtime.callers = planned.callers;
           runtime.source = planned.source;
           runtime.streamSource = planned.streamSource;
