@@ -892,14 +892,37 @@ test("a failed replay releases capacity and the idle Store while a retained hand
     await Promise.resolve();
     await Promise.resolve();
     expect(lifetime.isCurrent()).toBe(false);
-    const acquired = graph.api.read(undefined, { initial: 11 });
-    const next = prepareQueryPrediction(acquired, "1", addFacts);
-
-    expect(held.remove(0n, predictionEditReceipt())).toBe("unavailable");
-    expect(next.install(predictionEditReceipt())).toBe("installed");
-    expect(acquired.value.get()).toBe(12);
     expect(backend.calls).toHaveLength(0);
-    expect(next.remove(0n, predictionEditReceipt())).toBe("removed");
+
+    const acquired = graph.api.read(undefined, { initial: 4 });
+    const current = queryStoreLifetime(acquired);
+    const seen: Array<number | undefined> = [];
+    const unsubscribe = subscribe(acquired.value, (value) => {
+      seen.push(value);
+    });
+
+    try {
+      const ready = acquired.ready;
+
+      expect(backend.calls).toHaveLength(1);
+      backend.resolve(backend.calls[0]!, 11);
+      expect(await ready).toBe(11);
+      expect(lifetime.isCurrent()).toBe(false);
+      expect(current.isCurrent()).toBe(true);
+      const next = prepareQueryPrediction(acquired, "1", addFacts);
+
+      expect(next.install(predictionEditReceipt())).toBe("installed");
+      expect(acquired.value.get()).toBe(12);
+      expect(held.remove(0n, predictionEditReceipt())).toBe("unavailable");
+      expect(held.replace(0n, "6", predictionEditReceipt())).toBe("unavailable");
+      expect(acquired.value.get()).toBe(12);
+      expect(next.remove(0n, predictionEditReceipt())).toBe("removed");
+      expect(acquired.value.get()).toBe(11);
+      expect(seen.at(-1)).toBe(11);
+      expect(backend.calls).toHaveLength(1);
+    } finally {
+      unsubscribe();
+    }
   } finally {
     stop();
     graph.dispose();
@@ -933,7 +956,10 @@ test("a settled projection releases an idle key and cannot edit its replacement"
   const read = createQuery<void, number, "total">({
     name: "total",
     key: () => "total",
-    fetch: async () => ++requests,
+    fetch: async () => {
+      requests += 1;
+      return 12;
+    },
   });
   const graph = createGraph({
     contract: { namespace: "idle", operations: { read } },
@@ -951,11 +977,34 @@ test("a settled projection releases an idle key and cannot edit its replacement"
     expect(active.remove(0n, predictionEditReceipt())).toBe("removed");
     await Promise.resolve();
     expect(lease.isCurrent()).toBe(false);
-    const replacement = graph.api.read(undefined, { initial: 12 });
-
-    expect(stale.install(predictionEditReceipt())).toBe("unavailable");
-    expect(replacement.value.get()).toBe(12);
     expect(requests).toBe(0);
+
+    const replacement = graph.api.read(undefined, { initial: 4 });
+    const current = queryStoreLifetime(replacement);
+    const seen: Array<number | undefined> = [];
+    const unsubscribe = subscribe(replacement.value, (value) => {
+      seen.push(value);
+    });
+
+    try {
+      expect(await replacement.ready).toBe(12);
+      expect(requests).toBe(1);
+      expect(lease.isCurrent()).toBe(false);
+      expect(current.isCurrent()).toBe(true);
+      const next = prepareQueryPrediction(replacement, "2", addFacts);
+
+      expect(next.install(predictionEditReceipt())).toBe("installed");
+      expect(replacement.value.get()).toBe(14);
+      expect(stale.install(predictionEditReceipt())).toBe("unavailable");
+      expect(active.replace(0n, "6", predictionEditReceipt())).toBe("unavailable");
+      expect(replacement.value.get()).toBe(14);
+      expect(next.remove(0n, predictionEditReceipt())).toBe("removed");
+      expect(replacement.value.get()).toBe(12);
+      expect(seen.at(-1)).toBe(12);
+      expect(requests).toBe(1);
+    } finally {
+      unsubscribe();
+    }
   } finally {
     graph.dispose();
   }
