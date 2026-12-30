@@ -8,11 +8,16 @@ import {
   defineContract,
   isPositionedStoreCheckpointCurrent,
   positionedFoldReceipt,
+  preparePassiveTransferClaim,
   preparePositionedStoreRestore,
+  prepareRequiredTransferAdoption,
+  prepareRequiredTransferCapture,
   project,
   subscribe,
   watch,
+  type ClosedEncodedValue,
   type Readable,
+  type RequiredTransferCodec,
 } from "../../src/index.ts";
 import { observePositionedStoreCaptureState } from "../../src/contract/index.ts";
 import { testBackend } from "../../src/testing.ts";
@@ -565,4 +570,173 @@ it("ends projections with their source session and does not reconnect them on re
   } finally {
     graph.dispose();
   }
+});
+
+it("refuses a changed positioned seed without publishing and accepts the restored seed", async () => {
+  async function transfer(changeSeed: boolean) {
+    const backend = testBackend();
+
+    type Event = { position: number; value: number };
+
+    const openPrefix = backend.stream<string, Event>("positioned-prefix");
+    const openSuffix = backend.stream<string, Event>("positioned-suffix");
+    const reader = { signal: new AbortController().signal };
+    const released: object[] = [];
+    const opened: object[] = [];
+    let reservedSeed: unknown;
+    const current = (id: string, candidate: typeof reader, after: number, seed: unknown) =>
+      id === "item" && candidate === reader && after === 5 && seed === reservedSeed;
+    const stream = createPositionedStream<string, number, string, number, typeof reader>({
+      name: "positioned-seed",
+      key: (id) => "positioned/" + id,
+      snapshot: true,
+      source: {
+        open(id, options) {
+          if (options.reader === undefined) return openPrefix(id, options);
+          opened.push(options.reader);
+          return openSuffix(id, options);
+        },
+        readerLifetime: () => ({ signal: reader.signal }),
+        validateReader: (id, candidate, after, _checkpoint, seed) =>
+          current(id, candidate, after, seed),
+        isReaderCurrent: current,
+        acknowledge: () => undefined,
+        releaseReader(_id, candidate) {
+          released.push(candidate);
+        },
+      },
+    });
+    const contract = defineContract({ namespace: "positioned-seed", operations: { stream } });
+    const sender = createGraph({ contract });
+    const receiver = createGraph({ contract });
+    const policies = [
+      { kind: "accumulate", max: 4 },
+      { kind: "reduce", initial: 10, step: (sum: number, value: number) => sum + value },
+    ] as const;
+    let retireClaim: (() => Promise<void>) | undefined;
+
+    try {
+      const source = sender.api.stream("item");
+      const history = project(source, policies[0]);
+      const total = project(source, policies[1]);
+      const delivery = until(total.value, (value) => value === 14);
+
+      backend.emit("positioned-prefix", { position: 5, value: 4 });
+      await delivery;
+      const checkpoint = capturePositionedStore(source, [history, total]);
+
+      expect(checkpoint).toMatchObject({
+        boundary: "event",
+        position: 5,
+        present: true,
+        latest: 4,
+        values: [[4], 14],
+        resumable: true,
+      });
+      const seed = {
+        boundary: { kind: "event" as const, after: 5 },
+        base: { present: true as const, value: 4 },
+        values: [[4], 14] as [readonly number[], number],
+      };
+
+      reservedSeed = seed;
+      let positionedSlot: string | undefined;
+      const codec: RequiredTransferCodec = {
+        encodeValue: (value) => value as ClosedEncodedValue,
+        decodeValue: (value, target) => (target.slot === positionedSlot ? seed : value),
+        encodeFailure() {
+          throw new Error("Unexpected capture failure.");
+        },
+        decodeFailure() {
+          throw new Error("Unexpected adoption failure.");
+        },
+      };
+      const capture = prepareRequiredTransferCapture({
+        graphs: [sender],
+        roots: [],
+        positioned: [checkpoint],
+        codec,
+      });
+      const captured = capture.seal();
+
+      if (!captured) throw new Error("Positioned capture did not seal.");
+      captured.publish();
+      captured.notifications.deliver();
+      await capture.retired;
+      const image = capture.image;
+      const group = image.positioned?.[0];
+
+      if (!group) throw new Error("Missing positioned group.");
+      expect(group.projections).toBe(2);
+      positionedSlot = group.slot;
+      const receiverClaim = preparePassiveTransferClaim(
+        receiver,
+        receiver.api.stream,
+        "item",
+        undefined,
+        { policies, seed, reader },
+      );
+
+      retireClaim = async () => {
+        receiverClaim.discard();
+        await receiverClaim.retired;
+        await receiverClaim.restoration.retired;
+      };
+      const prepare = () =>
+        prepareRequiredTransferAdoption(image, {
+          graphs: [receiver],
+          sources: [{ slot: group.store, claim: receiverClaim }],
+          positioned: [{ slot: group.slot, claim: receiverClaim, seed }],
+          reactive: [],
+          mappedStateWrites: [],
+          codec,
+        });
+
+      expect(() => receiverClaim.store.value.get()).toThrow(
+        "The positioned reader Store is dormant",
+      );
+      expect(opened).toEqual([]);
+
+      if (changeSeed) {
+        seed.values[1] = 99;
+        expect(prepare).toThrow("The positioned Store seed changed after validation.");
+        expect(() => receiverClaim.store.value.get()).toThrow(
+          "The positioned reader Store is dormant",
+        );
+        expect(opened).toEqual([]);
+        expect(released).toEqual([]);
+        seed.values[1] = 14;
+      }
+
+      const adoption = prepare();
+      const cut = adoption.seal();
+
+      if (!cut) throw new Error("Positioned adoption did not seal.");
+      cut.publish();
+      cut.notifications.deliver();
+      await adoption.retired;
+      const [restoredHistory, restoredTotal] = receiverClaim.restoration.projections;
+
+      expect(receiverClaim.store.value.get()).toBe(4);
+      expect(restoredHistory.value.get()).toEqual([4]);
+      expect(restoredTotal.value.get()).toBe(14);
+      receiverClaim.restoration.activate();
+      expect(opened).toEqual([reader]);
+      const suffix = until(restoredTotal.value, (value) => value === 17);
+
+      backend.emit("positioned-suffix", { position: 6, value: 3 });
+      await suffix;
+      expect(restoredHistory.value.get()).toEqual([4, 3]);
+      expect(restoredTotal.value.get()).toBe(17);
+    } finally {
+      receiver.dispose();
+      sender.dispose();
+      await retireClaim?.();
+    }
+
+    expect(released).toEqual([reader]);
+  }
+
+  await transfer(false);
+  await transfer(true);
 });
